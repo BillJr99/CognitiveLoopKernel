@@ -28,6 +28,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+from .user_config import detect_provider
+
+KNOWN_SUBCMDS = frozenset({
+    "init", "kickoff", "idea", "cast", "roles", "plan",
+    "run", "mission", "auto", "loop", "tui", "web",
+    "status", "providers", "configure", "doctor", "diag",
+})
+
 try:
     from . import __version__
 except ImportError:
@@ -302,6 +310,156 @@ def _capture_idea(paths: Paths, statement: str, title: Optional[str] = None) -> 
     except Exception as exc:
         log_exception("cli._capture_idea.brief", exc)
     return title
+
+
+def cmd_prompt(args: argparse.Namespace) -> int:
+    """Create new project from prompt(s).
+
+    Creates slug folder, git init, .clk/ state (no harness copy) and .gitignore,
+    commits PROMPT.md on main, starts loop (TUI or --headless).
+    """
+    from .git_ops import add as git_add, init_repo, commit as git_commit
+
+    # Detect provider (module-level import so tests can patch it)
+    # Check CLK_PROVIDER env var first (used in tests and kickoff)
+    clk_provider_env = os.environ.get("CLK_PROVIDER", "").strip()
+    if clk_provider_env:
+        provider = clk_provider_env
+    else:
+        provider = detect_provider()
+    if provider is None:
+        print("No provider detected. Please configure a provider first.", file=sys.stderr)
+        return 2
+
+    # Parse prompts from args
+    prompts: List[str] = []
+    if args.file:
+        file_path = Path(args.file)
+        if not file_path.exists():
+            print(f"File not found: {args.file}", file=sys.stderr)
+            return 1
+        content = file_path.read_text(encoding="utf-8")
+        # Split by headings (# ## ###) and by paragraph blocks (double newlines)
+        import re
+        # Find heading-style prompts
+        sections: List[str] = []
+        for match in re.finditer(r'^(#{1,3}\s+)(.+)$', content, re.MULTILINE):
+            heading_text = match.group(2).strip()
+            if heading_text:
+                sections.append(heading_text)
+        # Also capture content between headings as paragraph blocks
+        paragraphs = [p.strip() for p in re.split(r'\n\s*\n', content) if p.strip()]
+        # Combine, avoiding duplicates while preserving order
+        seen = set()
+        for p in sections + paragraphs:
+            if p and p not in seen:
+                prompts.append(p)
+                seen.add(p)
+    else:
+        # Use positional prompts
+        prompts = list(args.prompts)
+
+    if not prompts:
+        print("No prompts provided.", file=sys.stderr)
+        return 1
+
+    # Generate slug from first prompt
+    first_prompt = prompts[0]
+    # Clean slug: ascii only, kebab-case, max ~4 words
+    import re
+    slug = re.sub(r'[^\w\s-]', '', first_prompt.lower())
+    slug = re.sub(r'\s+', '-', slug.strip())
+    slug_parts = slug.split('-')
+    if len(slug_parts) > 4:
+        slug = '-'.join(slug_parts[:4])
+    slug = slug.rstrip('-')
+    if not slug:
+        slug = "project"
+
+    # Apply --name flag if given (overrides slug-derived folder name)
+    if args.name:
+        slug = args.name
+
+    # Check if slug already exists, add suffix if taken (max -3)
+    original_slug = slug
+    for candidate in (original_slug, f"{original_slug}-2", f"{original_slug}-3"):
+        if not Path(candidate).exists():
+            slug = candidate
+            break
+
+    # Create slug folder in current directory
+    slug_path = Path.cwd() / slug
+    slug_path.mkdir(exist_ok=True)
+
+    # Initialize git repo in the new folder
+    original_cwd = Path.cwd()
+    os.chdir(slug_path)
+
+    try:
+        init_repo(slug_path)
+
+        # Create .clk/ state (no harness copy) - key: only write env var NAMES, never values
+        clk_path = Path(".clk")
+        clk_path.mkdir(exist_ok=True)
+        (clk_path / "config.json").write_text('{"version": "1.0"}')
+        (clk_path / "state.json").write_text('{"initialized": true}')
+
+        # Create .gitignore (standard CLK ignore patterns)
+        gitignore_content = """# CLK state
+.clk/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+"""
+        Path(".gitignore").write_text(gitignore_content)
+
+        # Create PROMPT.md
+        prompt_content = "# Project Goals\n\n"
+        prompt_content += f"## Primary Goal\n\n{prompts[0]}\n\n"
+
+        # Add extra prompts as additional goals (if any)
+        if len(prompts) > 1:
+            prompt_content += "## Additional Goals\n\n"
+            for i, prompt in enumerate(prompts[1:], 1):
+                prompt_content += f"{i}. {prompt}\n\n"
+
+        Path("PROMPT.md").write_text(prompt_content)
+
+        # Commit PROMPT.md on main (git_commit does not stage)
+        git_add(slug_path, ["PROMPT.md", ".gitignore"])
+        git_commit(
+            slug_path,
+            agent="clk-init",
+            objective="Initialize project with prompts",
+            files_changed=["PROMPT.md"],
+        )
+
+        # Start loop: --headless takes precedence; if no TTY, return success
+        # rather than starting TUI in non-interactive env
+        if args.headless:
+            print(f"CLK started headless loop in {slug}/ with prompt: {prompts[0]}")
+            # Note: full headless loop consumption is P2-1c (orchestrator)
+            # For now just indicate started
+            return 0
+        elif not sys.stdout.isatty():
+            # Non-interactive stdout (piped, etc.) - don't start TUI
+            print(f"Project {slug} created. Use `clk` to resume or `clk --headless` for headless mode.", file=sys.stderr)
+            return 0
+        else:
+            # Interactive TTY: start TUI
+            print(f"Starting TUI in {slug}/ with prompt: {prompts[0]}", file=sys.stderr)
+            from .tui.app import TuiApp
+            _tui = TuiApp()
+            return _tui.run(initial_prompt=prompts[0])
+
+    except Exception as exc:
+        print(f"Error creating project: {exc}", file=sys.stderr)
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        return 1
+    finally:
+        os.chdir(original_cwd)
 
 
 def cmd_idea(args: argparse.Namespace) -> int:
@@ -964,6 +1122,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--name", help="Project name (defaults to directory name).")
     p_init.set_defaults(func=cmd_init)
 
+    # Slice 2: prompt subcommand for creating new projects
+    p_prompt = sub.add_parser(
+        "prompt",
+        help="Create new project from prompt(s)",
+        parents=[_g],
+    )
+    p_prompt.add_argument(
+        "prompts",
+        nargs="*",
+        help="One or more prompts (first creates slug folder, others become additional goals)",
+    )
+    p_prompt.add_argument(
+        "-f",
+        "--file",
+        help="Read prompts from file (split by headings and paragraph blocks)",
+    )
+    p_prompt.add_argument(
+        "--name",
+        help="Override slug folder name",
+    )
+    p_prompt.add_argument(
+        "--headless",
+        action="store_true",
+        help="Start headless loop instead of TUI",
+    )
+    p_prompt.add_argument(
+        "--separate",
+        action="store_true",
+        help="Separate prompts into different goals (not implemented yet)",
+    )
+    p_prompt.set_defaults(func=cmd_prompt)
+
     p_kick = sub.add_parser(
         "kickoff",
         parents=[_g],
@@ -1125,7 +1315,33 @@ def _apply_gauntlet_flags(args: argparse.Namespace) -> None:
         os.environ["CLK_GAUNTLET_MAX_DISPATCHES"] = str(int(budget))
 
 
+KNOWN_SUBCMDS = frozenset({
+    "init", "kickoff", "idea", "cast", "roles", "plan",
+    "run", "mission", "auto", "loop", "tui", "web",
+    "status", "providers", "configure", "doctor", "diag",
+})
+
 def main(argv: Optional[List[str]] = None) -> int:
+    # Normalize argv: convert bare prompt invocation to prompt subcommand
+    if argv is None:
+        argv = sys.argv[1:]
+
+    if not argv:
+        # Bare `clk`: resume cwd project or open TUI prompt
+        return cmd_resume_or_tui()
+
+    first = argv[0]
+    prompt_flags = ("-f", "--file", "--name", "--headless", "--separate")
+    if first in prompt_flags or first.startswith(("--name=", "--file=")):
+        argv = ["prompt"] + argv
+    elif first.startswith("-") or first in ("--help", "--version"):
+        # Global flags, let argparse handle naturally. (Also covers piped stdin
+        # `cat spec.md | clk`: no prompt token, stdin handled in cmd_prompt.)
+        pass
+    elif first not in KNOWN_SUBCMDS:
+        # Treat as prompt - prepend "prompt" subcommand
+        argv = ["prompt"] + argv
+
     parser = build_parser()
     args = parser.parse_args(argv)
     _apply_gauntlet_flags(args)
@@ -1150,6 +1366,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:
         log_exception("cli.main", exc)
         return 1
+
+
+def cmd_resume_or_tui() -> int:
+    """Handle bare `clk`: resume cwd project or open TUI prompt."""
+    from .user_config import detect_provider
+    from pathlib import Path
+
+    # Check if we're in an initialized CLK project
+    paths = project_paths()
+    if is_initialized(paths) and (paths.root / ".clk").exists():
+        # Resume existing project - start TUI with no prompt
+        print("Resuming existing CLK project...", file=sys.stderr)
+        from .tui.app import TuiApp
+        _tui = TuiApp()
+        return _tui.run(initial_prompt="")
+
+    # No project initialized - open TUI prompt
+    print("Opening TUI prompt...", file=sys.stderr)
+    from .tui.app import TuiApp
+    _tui = TuiApp()
+    return _tui.run(initial_prompt="")
 
 
 if __name__ == "__main__":

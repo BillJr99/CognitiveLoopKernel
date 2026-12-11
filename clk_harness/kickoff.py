@@ -1150,6 +1150,11 @@ def _setup_github(io: _SetupIO, script_dir: Path, proj_name: str) -> None:
 
 
 def cmd_kickoff(args: argparse.Namespace) -> int:
+    # Print deprecation warning for kickoff alias
+    print("WARNING: 'clk kickoff' is deprecated and will be removed in the next release.", file=sys.stderr)
+    print("Use 'clk \"prompt\"' instead to create a new project.", file=sys.stderr)
+    print("", file=sys.stderr)
+    
     script_dir = harness_root()
 
     # Early-exit modes (mirror the shell's flag handlers).
