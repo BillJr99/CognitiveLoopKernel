@@ -261,14 +261,14 @@ def activate_provider(providers_path: Path, env: Optional[Mapping[str, str]] = N
         provs.setdefault(cli_provider, {"type": cli_provider})
         provs[cli_provider]["mode"] = "api" if auth_mode == "apikey" else "cli"
     if provider == "claude" and auth_mode == "apikey":
-        provs["claude"]["api_key"] = environ.get("ANTHROPIC_API_KEY", "")
+        provs["claude"].pop("api_key", None)
+        provs["claude"]["api_key_env"] = "ANTHROPIC_API_KEY"
     if provider == "codex" and auth_mode == "apikey":
-        provs["codex"]["api_key"] = environ.get("OPENAI_API_KEY", "")
+        provs["codex"].pop("api_key", None)
+        provs["codex"]["api_key_env"] = "OPENAI_API_KEY"
     if provider == "gemini" and auth_mode == "apikey":
-        provs["gemini"]["api_key"] = (
-            environ.get("GEMINI_API_KEY", "")
-            or environ.get("GOOGLE_API_KEY", "")
-        )
+        provs["gemini"].pop("api_key", None)
+        provs["gemini"]["api_key_env"] = "GEMINI_API_KEY" if environ.get("GEMINI_API_KEY") else "GOOGLE_API_KEY"
     if provider == "ollama":
         provs.setdefault("ollama", {})
         provs["ollama"]["endpoint"] = _dflt("CLK_OLLAMA_ENDPOINT", "http://localhost:11434")
@@ -277,7 +277,11 @@ def activate_provider(providers_path: Path, env: Optional[Mapping[str, str]] = N
         provs.setdefault("openwebui", {"type": "openwebui"})
         provs["openwebui"]["type"] = "openwebui"
         provs["openwebui"]["endpoint"] = _dflt("CLK_OPENWEBUI_ENDPOINT")
-        provs["openwebui"]["api_key"] = _dflt("CLK_OPENWEBUI_API_KEY")
+        provs["openwebui"]["api_key"] = ""
+        provs["openwebui"].pop("api_key_env", None)
+        if _dflt("CLK_OPENWEBUI_API_KEY"):
+            provs["openwebui"].pop("api_key", None)
+            provs["openwebui"]["api_key_env"] = "CLK_OPENWEBUI_API_KEY"
         provs["openwebui"]["model"] = _dflt("CLK_OPENWEBUI_MODEL")
     elif provider == "pi":
         provs.setdefault("pi", {"type": "pi", "command": "pi", "args": []})
@@ -287,7 +291,8 @@ def activate_provider(providers_path: Path, env: Optional[Mapping[str, str]] = N
         if pi_model:
             provs["pi"]["model"] = pi_model
         if pi_key:
-            provs["pi"]["api_key"] = pi_key
+            provs["pi"].pop("api_key", None)
+            provs["pi"]["api_key_env"] = "CLK_PI_API_KEY"
         if pi_key_type:
             provs["pi"]["key_type"] = pi_key_type
     p.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")

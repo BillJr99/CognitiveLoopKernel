@@ -204,6 +204,27 @@ def test_config_overrides_noop_when_file_missing(tmp_path: Path) -> None:
     assert not missing.exists()
 
 
+def test_activate_provider_writes_no_key_values(tmp_path: Path) -> None:
+    """Security fix (clk-simple-startup slice 1): key values never reach disk."""
+    cases = [
+        ({"CLK_PROVIDER": "claude", "CLK_AUTH_MODE": "apikey",
+          "ANTHROPIC_API_KEY": "sk-ant-test123"}, "claude", "ANTHROPIC_API_KEY", "sk-ant-test123"),
+        ({"CLK_PROVIDER": "openwebui", "CLK_OPENWEBUI_API_KEY": "owui-secret-999"},
+         "openwebui", "CLK_OPENWEBUI_API_KEY", "owui-secret-999"),
+        ({"CLK_PROVIDER": "pi", "CLK_PI_API_KEY": "pi-secret-777"},
+         "pi", "CLK_PI_API_KEY", "pi-secret-777"),
+    ]
+    for env, provider, var, secret in cases:
+        prov_path = tmp_path / f"providers-{provider}.json"
+        shutil.copy(GOLDEN / "base_providers.json", prov_path)
+        activate_provider(prov_path, env=env)
+        text = prov_path.read_text(encoding="utf-8")
+        assert secret not in text
+        data = json.loads(text)
+        assert data["providers"][provider]["api_key_env"] == var
+        assert "api_key" not in data["providers"][provider]
+
+
 def test_config_overrides_preserve_unrelated_keys(tmp_path: Path) -> None:
     cfg_path = tmp_path / "clk.config.json"
     cfg_path.write_text(json.dumps({"custom": {"x": 1}, "robustness": {"keep": True}}),
