@@ -33,7 +33,7 @@
       "type": "ollama"
     },
     "openwebui": {
-      "api_key": "owui-golden",
+      "api_key_env": "CLK_OPENWEBUI_API_KEY",
       "description": "OpenWebUI server (OpenAI-compatible HTTP). Set host/key/model on kickoff.",
       "endpoint": "http://localhost:8080",
       "model": "llama3.1",

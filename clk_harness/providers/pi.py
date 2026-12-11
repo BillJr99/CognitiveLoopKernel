@@ -89,7 +89,7 @@ class PiProvider(AgentProvider):
         cmd = [cmd_path, *args, *cap_args]
 
         extra_env: dict = {}
-        api_key = (self.config.get("api_key") or "").strip()
+        api_key = (self.config.get("api_key") or os.environ.get(self.config.get("api_key_env") or "") or "").strip()
         if api_key:
             key_type = (self.config.get("key_type") or "openrouter").strip().lower()
             extra_env[_env_var_for_key_type(key_type)] = api_key

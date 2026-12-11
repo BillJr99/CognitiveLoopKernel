@@ -1,0 +1,116 @@
+"""Tests for the YAML user config loader (clk_harness/user_config.py)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from clk_harness.user_config import (
+    NO_PROVIDER_MESSAGE,
+    ConfigError,
+    detect_provider,
+    load_config,
+    write_starter,
+)
+
+STARTER = """# CLK config starter. Keys are named, never stored here.
+# default_model: claude/sonnet
+# providers:
+#   claude: { type: cli, command: claude }
+# budget: { max_usd: 5, max_iterations: 30, max_hours: 8 }
+"""
+
+
+def _write(path: Path, data) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def test_merge_order(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLK_CONFIG", raising=False)
+    user = _write(
+        home / ".config" / "clk" / "config.yaml",
+        {"default_model": "user/model", "budget": {"max_usd": 1, "max_hours": 2}},
+    )
+    proj = tmp_path / "proj"
+    _write(proj / ".clk" / "config.yaml", {"budget": {"max_usd": 9}})
+    cfg = load_config(proj)
+    assert cfg["default_model"] == "user/model"
+    assert cfg["budget"] == {"max_usd": 9, "max_hours": 2}
+    # $CLK_CONFIG replaces the user file slot.
+    override = _write(tmp_path / "else.yaml", {"default_model": "env/model"})
+    monkeypatch.setenv("CLK_CONFIG", str(override))
+    assert load_config(proj)["default_model"] == "env/model"
+    assert user.is_file()
+
+
+def test_literal_key_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    proj = tmp_path / "proj"
+    _write(
+        proj / ".clk" / "config.yaml",
+        {"providers": {"anthropic": {"type": "anthropic", "api_key": "sk-ant-secretvalue123"}}},
+    )
+    with pytest.raises(ConfigError) as exc:
+        load_config(proj)
+    msg = str(exc.value)
+    assert "sk-ant-secretvalue123" not in msg
+    assert "api_key" in msg
+
+
+def test_key_like_string_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    proj = tmp_path / "proj"
+    _write(
+        proj / ".clk" / "config.yaml",
+        {"providers": {"x": {"type": "openai-compatible", "base_url": "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789"}}},
+    )
+    with pytest.raises(ConfigError) as exc:
+        load_config(proj)
+    assert "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789" not in str(exc.value)
+
+
+def test_env_name_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.delenv("CLK_CONFIG", raising=False)
+    proj = tmp_path / "proj"
+    _write(
+        proj / ".clk" / "config.yaml",
+        {"providers": {"anthropic": {"type": "anthropic", "api_key_env": "ANTHROPIC_API_KEY"}}},
+    )
+    cfg = load_config(proj)
+    assert cfg["providers"]["anthropic"]["api_key_env"] == "ANTHROPIC_API_KEY"
+
+
+def test_detect_order():
+    def which(name):
+        return f"/usr/bin/{name}" if name == "codex" else None
+
+    assert detect_provider(env={}, which=which, ollama_probe=lambda url: False) == "codex"
+    assert detect_provider(
+        env={"OPENAI_API_KEY": "x", "ANTHROPIC_API_KEY": "y"},
+        which=lambda n: None,
+        ollama_probe=lambda url: False,
+    ) == "anthropic"
+    assert detect_provider(env={}, which=lambda n: None, ollama_probe=lambda url: True) == "ollama"
+    assert detect_provider(env={}, which=lambda n: None, ollama_probe=lambda url: False) is None
+
+
+def test_no_provider_message():
+    assert NO_PROVIDER_MESSAGE == (
+        "No provider found. Set ANTHROPIC_API_KEY in your shell, or run `/provider add`."
+    )
+
+
+def test_starter_written_once(tmp_path):
+    target = tmp_path / "config.yaml"
+    assert write_starter(target) is True
+    assert target.read_text(encoding="utf-8") == STARTER
+    target.write_text("custom\n", encoding="utf-8")
+    assert write_starter(target) is False
+    assert target.read_text(encoding="utf-8") == "custom\n"

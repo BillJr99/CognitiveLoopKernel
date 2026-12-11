@@ -11,7 +11,7 @@
       "type": "claude"
     },
     "codex": {
-      "api_key": "sk-oai-golden",
+      "api_key_env": "OPENAI_API_KEY",
       "args": [
         "exec"
       ],

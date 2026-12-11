@@ -20,7 +20,7 @@
       "type": "codex"
     },
     "gemini": {
-      "api_key": "gm-golden",
+      "api_key_env": "GEMINI_API_KEY",
       "args": [],
       "command": "gemini",
       "description": "Google Gemini CLI. Detected via 'gemini' on PATH.",

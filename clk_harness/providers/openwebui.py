@@ -97,7 +97,8 @@ class OpenWebUIProvider(AgentProvider):
         ).rstrip("/")
 
     def _api_key(self) -> str:
-        return os.environ.get("CLK_OPENWEBUI_API_KEY") or self.config.get("api_key") or ""
+        var = self.config.get("api_key_env") or "CLK_OPENWEBUI_API_KEY"
+        return os.environ.get(var) or self.config.get("api_key") or ""
 
     def _model(self) -> str:
         return os.environ.get("CLK_OPENWEBUI_MODEL") or self.config.get("model") or "llama3.1"
