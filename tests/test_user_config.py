@@ -195,3 +195,22 @@ def test_empty_config_returns_schema_defaults(tmp_path, monkeypatch):
     assert cfg["roles"] == {}
     assert cfg["budget"] == {}
     assert cfg["mcp"] == {}
+
+
+def test_normal_base_urls_are_not_key_like(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    proj = tmp_path / "proj"
+    for url in ("https://api.openai.com/v1/responses", "http://127.0.0.1:8080/v1/openai/chat"):
+        _write(proj / ".clk" / "config.yaml", {"providers": {"p": {"type": "x", "base_url": url}}})
+        assert load_config(proj)["providers"]["p"]["base_url"] == url
+
+
+def test_a_returned_config_does_not_leak_into_the_next_load(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.delenv("CLK_CONFIG", raising=False)
+    cfg = load_config(tmp_path / "proj")
+    cfg["providers"]["leaked"] = {"type": "x"}
+    cfg["budget"]["max_usd"] = 99
+    again = load_config(tmp_path / "proj")
+    assert again["providers"] == {}
+    assert again["budget"] == {}
