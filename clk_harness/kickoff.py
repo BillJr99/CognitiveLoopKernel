@@ -765,6 +765,13 @@ class _SetupIO:
         return answer.lower() in ("y", "yes")
 
 
+def _apply_git_identity(env: MutableMapping[str, str]) -> None:
+    """Pass CLK_GIT_NAME/EMAIL to child git commands via GIT_* variables, not the user's global config."""
+    for var, key in (("CLK_GIT_NAME", "NAME"), ("CLK_GIT_EMAIL", "EMAIL")):
+        if env.get(var):
+            env["GIT_AUTHOR_" + key] = env["GIT_COMMITTER_" + key] = env[var]
+
+
 def _load_env_into(target: MutableMapping[str, str], path: Path) -> None:
     """Mimic `set -a; . <file>; set +a`: every assignment is exported."""
     if not path.is_file():
@@ -1182,13 +1189,8 @@ def cmd_kickoff(args: argparse.Namespace) -> int:
         print(f"[kickoff] loading {env_path}")
         _load_env_into(os.environ, env_path)
 
-    # Apply git identity overrides from .env (useful inside Docker).
-    if os.environ.get("CLK_GIT_NAME"):
-        subprocess.run(["git", "config", "--global", "user.name", os.environ["CLK_GIT_NAME"]],
-                       capture_output=True, check=False)
-    if os.environ.get("CLK_GIT_EMAIL"):
-        subprocess.run(["git", "config", "--global", "user.email", os.environ["CLK_GIT_EMAIL"]],
-                       capture_output=True, check=False)
+    # Apply git identity overrides (useful inside Docker). Never --global.
+    _apply_git_identity(os.environ)
 
     def resolve_cfg() -> Dict[str, str]:
         """--arg overrides over env/.env, then built-in defaults."""
