@@ -40,7 +40,7 @@
       "type": "openwebui"
     },
     "pi": {
-      "api_key": "pi-golden",
+      "api_key_env": "CLK_PI_API_KEY",
       "args": [],
       "command": "pi",
       "description": "Pi terminal harness. Cloned to .clk/tools/pi if needed.",

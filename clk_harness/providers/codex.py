@@ -27,7 +27,7 @@ class CodexProvider(AgentProvider):
         return self.config.get("command") or "codex"
 
     def _api_key(self) -> str:
-        return self.config.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
+        return self.config.get("api_key") or os.environ.get(self.config.get("api_key_env") or "OPENAI_API_KEY") or ""
 
     def available(self) -> bool:
         if self._mode() == "api":

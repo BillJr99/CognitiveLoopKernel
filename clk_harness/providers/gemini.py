@@ -67,7 +67,7 @@ class GeminiProvider(AgentProvider):
     def _api_key(self) -> str:
         return (
             self.config.get("api_key")
-            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get(self.config.get("api_key_env") or "GEMINI_API_KEY")
             or os.environ.get("GOOGLE_API_KEY")
             or ""
         )
