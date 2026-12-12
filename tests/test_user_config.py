@@ -12,6 +12,7 @@ from clk_harness.user_config import (
     ConfigError,
     detect_provider,
     load_config,
+    save_config,
     write_starter,
 )
 
@@ -114,3 +115,83 @@ def test_starter_written_once(tmp_path):
     target.write_text("custom\n", encoding="utf-8")
     assert write_starter(target) is False
     assert target.read_text(encoding="utf-8") == "custom\n"
+
+
+def test_save_refuses_literal_key_and_leaves_file_untouched(tmp_path):
+    target = tmp_path / "config.yaml"
+    bad = {"providers": {"a": {"type": "anthropic", "api_key": "sk-ant-secretvalue123"}}}
+    with pytest.raises(ConfigError) as exc:
+        save_config(target, bad)
+    assert "sk-ant-secretvalue123" not in str(exc.value)
+    assert not target.exists()
+    target.write_text("previous\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        save_config(target, bad)
+    assert target.read_text(encoding="utf-8") == "previous\n"
+
+
+def test_save_refuses_key_like_string(tmp_path):
+    target = tmp_path / "config.yaml"
+    bad = {"providers": {"a": {"type": "x", "base_url": "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789"}}}
+    with pytest.raises(ConfigError) as exc:
+        save_config(target, bad)
+    assert "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789" not in str(exc.value)
+    assert not target.exists()
+
+
+def test_model_id_and_long_env_name_load(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    proj = tmp_path / "proj"
+    _write(
+        proj / ".clk" / "config.yaml",
+        {
+            "models": {"smart": {"provider": "claude", "id": "claude-3-7-sonnet-20250219-thinking"}},
+            "providers": {"p": {"type": "openai-compatible", "api_key_env": "MY_LONG_ORG_CUSTOM_OPENAI_API_KEY"}},
+        },
+    )
+    cfg = load_config(proj)
+    assert cfg["models"]["smart"]["id"] == "claude-3-7-sonnet-20250219-thinking"
+    assert cfg["providers"]["p"]["api_key_env"] == "MY_LONG_ORG_CUSTOM_OPENAI_API_KEY"
+
+
+def test_long_mixed_token_still_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    proj = tmp_path / "proj"
+    token = "aB3dE6gH9jK2mN5pQ8rS1tV4wX7yZ0aB3dE6gH9j"
+    _write(proj / ".clk" / "config.yaml", {"providers": {"p": {"type": "x", "base_url": token}}})
+    with pytest.raises(ConfigError) as exc:
+        load_config(proj)
+    assert token not in str(exc.value)
+
+
+def test_env_name_key_like_value_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    proj = tmp_path / "proj"
+    _write(
+        proj / ".clk" / "config.yaml",
+        {"providers": {"p": {"type": "anthropic", "api_key_env": "sk-ant-xxx"}}},
+    )
+    with pytest.raises(ConfigError) as exc:
+        load_config(proj)
+    assert "sk-ant-xxx" not in str(exc.value)
+
+
+def test_embedded_key_like_token_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    proj = tmp_path / "proj"
+    for value in ("Bearer sk-ant-secret1234567890", " sk-ant-secret1234567890"):
+        _write(proj / ".clk" / "config.yaml", {"providers": {"p": {"type": "x", "base_url": value}}})
+        with pytest.raises(ConfigError) as exc:
+            load_config(proj)
+        assert "sk-ant-secret1234567890" not in str(exc.value)
+
+
+def test_empty_config_returns_schema_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.delenv("CLK_CONFIG", raising=False)
+    cfg = load_config(tmp_path / "proj")
+    assert cfg["providers"] == {}
+    assert cfg["models"] == {}
+    assert cfg["roles"] == {}
+    assert cfg["budget"] == {}
+    assert cfg["mcp"] == {}
