@@ -59,21 +59,65 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return out
 
 
-def _check_no_literals(node: Any, path: str, source: Path) -> None:
+import math as _math
+from collections import Counter as _Counter
+
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_KEY_PARTS_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]*")
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counter = _Counter(text)
+    return -sum((c / len(text)) * _math.log2(c / len(text)) for c in counter.values())
+
+
+def _key_like_value(value: str, key: str | None = None, path: str = "") -> bool:
+    is_env_name = key is not None and key.endswith("_env") and bool(_ENV_NAME_RE.match(value))
+    # Per-token key-like check: refuse if any whitespace-split token matches key-like or embedded pattern.
+    for token in value.split():
+        if _KEY_LIKE.match(token):
+            return True
+        # Embedded token such as Bearer sk-ant-... (KEY_LIKE already matches second token)
+        if _KEY_PARTS_RE.search(token):
+            return True
+    # 32+ char arbitrary token with high entropy and mixed alphanumerics
+    if len(value) >= 32:
+        stripped = value.strip()
+        # Exempt genuine env-name values for *_env keys
+        if is_env_name:
+            return False
+        # Token must be a single word without hyphen/underscore separated parts pattern? 
+        # Brief: "no hyphen/underscore-separated words (mixed letters+digits AND Shannon entropy >= 3.5)"
+        # Model id 'claude-3-7-sonnet-20250219-thinking' must pass (hyphen-separated, many parts).
+        # Random mixed token has no hyphens/underscores in most cases, entropy >=3.5.
+        has_digit = any(ch.isdigit() for ch in value)
+        has_letter = any(ch.isalpha() for ch in value)
+        ent = _shannon_entropy(value)
+        # Separator heuristic: if hyphen/underscore separates into 3+ alphanumeric segments, treat as identifier
+        segments = re.split(r"[-_]", value)
+        identifier_like = len(segments) >= 4  # model IDs and long env names have many segments
+        if has_digit and has_letter and ent >= 3.5 and not identifier_like:
+            return True
+    return False
+
+
+def _check_no_literals(node: Any, path: str, source: Path, key: str | None = None) -> None:
     if isinstance(node, dict):
-        for key, value in node.items():
-            dotted = f"{path}.{key}" if path else str(key)
-            if str(key).lower() in _FORBIDDEN_FIELDS:
+        for k, value in node.items():
+            dotted = f"{path}.{k}" if path else str(k)
+            if str(k).lower() in _FORBIDDEN_FIELDS:
                 raise ConfigError(
                     f"{source}: refusing literal key at {dotted}; "
                     "name an environment variable with api_key_env instead"
                 )
-            _check_no_literals(value, dotted, source)
+            _check_no_literals(value, dotted, source, key=str(k))
     elif isinstance(node, (list, tuple)):
         for i, value in enumerate(node):
             _check_no_literals(value, f"{path}[{i}]", source)
     elif isinstance(node, str):
-        if _KEY_LIKE.match(node) or _ENTROPY_RE.match(node):
+        if _key_like_value(node, key, path):
             raise ConfigError(
                 f"{source}: refusing key-like value at {path}; "
                 "name an environment variable with api_key_env instead"
@@ -101,9 +145,12 @@ def project_config_path(project_root: Path) -> Path:
     return Path(project_root) / ".clk" / "config.yaml"
 
 
+_DEFAULTS: Dict[str, Any] = {"providers": {}, "models": {}, "roles": {}, "budget": {}, "mcp": {}}
+
+
 def load_config(project_root: Path) -> Dict[str, Any]:
     """Merge defaults < user file < project file (project wins)."""
-    merged: Dict[str, Any] = {}
+    merged: Dict[str, Any] = dict(_DEFAULTS)
     merged = _deep_merge(merged, _load_file(user_config_path()))
     merged = _deep_merge(merged, _load_file(project_config_path(project_root)))
     return merged
@@ -121,6 +168,7 @@ def write_starter(path: Path) -> bool:
 
 def save_config(path: Path, data: Mapping[str, Any]) -> None:
     target = Path(path)
+    _check_no_literals(dict(data), "", target)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(yaml.safe_dump(dict(data), sort_keys=False), encoding="utf-8")
 
