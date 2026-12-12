@@ -9,10 +9,13 @@ written by CLK.
 
 from __future__ import annotations
 
+import copy
+import math as _math
 import os
 import re
 import shutil
 import urllib.request
+from collections import Counter as _Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
@@ -59,9 +62,6 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return out
 
 
-import math as _math
-from collections import Counter as _Counter
-
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _KEY_PARTS_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]*")
 
@@ -82,23 +82,20 @@ def _key_like_value(value: str, key: str | None = None, path: str = "") -> bool:
         # Embedded token such as Bearer sk-ant-... (KEY_LIKE already matches second token)
         if _KEY_PARTS_RE.search(token):
             return True
-    # 32+ char arbitrary token with high entropy and mixed alphanumerics
-    if len(value) >= 32:
-        stripped = value.strip()
-        # Exempt genuine env-name values for *_env keys
-        if is_env_name:
-            return False
-        # Token must be a single word without hyphen/underscore separated parts pattern? 
-        # Brief: "no hyphen/underscore-separated words (mixed letters+digits AND Shannon entropy >= 3.5)"
-        # Model id 'claude-3-7-sonnet-20250219-thinking' must pass (hyphen-separated, many parts).
-        # Random mixed token has no hyphens/underscores in most cases, entropy >=3.5.
-        has_digit = any(ch.isdigit() for ch in value)
-        has_letter = any(ch.isalpha() for ch in value)
-        ent = _shannon_entropy(value)
-        # Separator heuristic: if hyphen/underscore separates into 3+ alphanumeric segments, treat as identifier
-        segments = re.split(r"[-_]", value)
-        identifier_like = len(segments) >= 4  # model IDs and long env names have many segments
-        if has_digit and has_letter and ent >= 3.5 and not identifier_like:
+    # 32+ char arbitrary token with high entropy and mixed alphanumerics. Only a token that is one
+    # unbroken run of [A-Za-z0-9_-] is considered: a URL, a path or prose carries ':', '/', '.' or
+    # spaces and is never a bare key. Exempt genuine env-name values for *_env keys.
+    if is_env_name:
+        return False
+    for token in value.split():
+        if not _ENTROPY_RE.match(token):
+            continue
+        # Brief: "mixed letters+digits AND Shannon entropy >= 3.5".
+        has_digit = any(ch.isdigit() for ch in token)
+        has_letter = any(ch.isalpha() for ch in token)
+        # A model id ('claude-3-7-sonnet-20250219-thinking') is hyphen-separated into many parts.
+        identifier_like = len(re.split(r"[-_]", token)) >= 4
+        if has_digit and has_letter and _shannon_entropy(token) >= 3.5 and not identifier_like:
             return True
     return False
 
@@ -150,7 +147,7 @@ _DEFAULTS: Dict[str, Any] = {"providers": {}, "models": {}, "roles": {}, "budget
 
 def load_config(project_root: Path) -> Dict[str, Any]:
     """Merge defaults < user file < project file (project wins)."""
-    merged: Dict[str, Any] = dict(_DEFAULTS)
+    merged: Dict[str, Any] = copy.deepcopy(_DEFAULTS)
     merged = _deep_merge(merged, _load_file(user_config_path()))
     merged = _deep_merge(merged, _load_file(project_config_path(project_root)))
     return merged
