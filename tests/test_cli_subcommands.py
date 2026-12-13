@@ -248,6 +248,16 @@ def test_clk_loop_dry_run(workspace: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_clk_unknown_subcommand_exits_nonzero(workspace: Path) -> None:
-    proc = _run_clk("not-a-real-command", cwd=workspace)
+def test_clk_unknown_flag_exits_nonzero(tmp_path: Path) -> None:
+    proc = _run_clk("--not-a-real-flag", cwd=tmp_path)
     assert proc.returncode != 0
+
+
+def test_clk_bare_word_starts_a_prompt_project(tmp_path: Path) -> None:
+    # Slice 2: a non-flag first argument is a prompt (proposal section 2), so an
+    # unknown word names a new project instead of raising an argparse error.
+    proc = _run_clk("not-a-real-command", cwd=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    slug = tmp_path / "not-a-real-command"
+    assert slug.is_dir()
+    assert "not-a-real-command" in (slug / "PROMPT.md").read_text()
