@@ -298,6 +298,18 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "self_reflect_preamble": True,
         "min_debate_rounds": 1,
     },
+    # Crew fleet (firstmate s03): where finished work goes. Every key
+    # optional; a task whose mode is the local-only default defers to
+    # ship_mode, any other task mode wins as its own spec, and the
+    # read-only scout shape always stays local.
+    "crew": {
+        # local-only | direct-pr, plus +modifiers and "key=value" pairs
+        # ("direct-pr+yolo branch=feat/ pr=manual").
+        "ship_mode": "local-only",
+        "yolo": False,            # merge without asking (beats +yolo when set)
+        "branch_prefix": "clk/",  # branch prefix for pushed work
+        "pr_manual": False,        # the crewmate writes the PR title and body
+    },
     # FM2 — machine-checkable completion gate. ACTION:done becomes a *request*;
     # the loop only stops (writes done_granted.md) when every enabled check
     # passes. Adaptive: tests-green is relaxed when no real test command exists.

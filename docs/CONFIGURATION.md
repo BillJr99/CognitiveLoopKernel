@@ -137,6 +137,24 @@ clk run --gauntlet-max-dispatches 100  # tighter session budget (0 = unlimited)
 `/gauntlet quick|standard|rigorous` (TUI) and `/clk-gauntlet <preset>`
 (Pi) change the intensity mid-session; `kickoff.sh --setup` asks about both
 when you run the wizard.
+## Crew ship modes
+
+Finished crew work stays on the machine (`local-only`) or pushes a branch
+and opens a PR (`direct-pr`), per project with a per-task override. The
+read-only `scout` shape always stays local.
+
+| Knob                  | Meaning                                                                                          | Default        |
+|-----------------------|--------------------------------------------------------------------------------------------------|----------------|
+| `crew.ship_mode`      | `local-only` \\| `direct-pr`, plus `+modifiers` and `key=value` pairs (`direct-pr+yolo branch=feat/ pr=manual`). A task whose mode is the `local-only` default defers to this; any other task mode wins. | `local-only`   |
+| `crew.yolo`           | Merge without asking. Beats `+yolo` in the string when set.                                       | `false`        |
+| `crew.branch_prefix`  | Branch prefix for pushed work.                                                                   | `clk/`         |
+| `crew.pr_manual`      | The crewmate writes the PR title and body itself.                                                | `false`        |
+
+Set it per project in `clk.config.json`:
+
+```json
+{ "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
+```
 ## Customization
 
 - Edit prompts in `.clk/prompts/` to change agent behavior.
