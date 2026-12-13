@@ -113,7 +113,7 @@ def test_reconcile_does_not_rewrite_an_already_dead_task(tmp_path: Path) -> None
 
 def test_list_tasks_orders_by_creation_time(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    times = iter(["2026-01-02T00:00:00", "2026-01-01T00:00:00"])
-    create_task(paths, "second", clock=lambda: next(times))
-    create_task(paths, "first", clock=lambda: next(times))
-    assert [t.id for t in list_tasks(paths)] == ["first", "second"]
+    # "a" was created later than "b"; oldest creation must come first, not the id order.
+    create_task(paths, "a", clock=lambda: "2026-01-02T00:00:00")
+    create_task(paths, "b", clock=lambda: "2026-01-01T00:00:00")
+    assert [t.id for t in list_tasks(paths)] == ["b", "a"]
