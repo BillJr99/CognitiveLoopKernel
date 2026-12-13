@@ -146,9 +146,9 @@ read-only `scout` shape always stays local.
 | Knob                  | Meaning                                                                                          | Default        |
 |-----------------------|--------------------------------------------------------------------------------------------------|----------------|
 | `crew.ship_mode`      | `local-only` \\| `direct-pr`, plus `+modifiers` and `key=value` pairs (`direct-pr+yolo branch=feat/ pr=manual`). A task whose mode is the `local-only` default defers to this; any other task mode wins. | `local-only`   |
-| `crew.yolo`           | Merge without asking. Beats `+yolo` in the string when set.                                       | `false`        |
-| `crew.branch_prefix`  | Branch prefix for pushed work.                                                                   | `clk/`         |
-| `crew.pr_manual`      | The crewmate writes the PR title and body itself.                                                | `false`        |
+| `crew.yolo`           | Merge without asking. An explicit non-default fills the knob when the winning spec leaves it unset; defaults never clear packed modifiers. | `false` |
+| `crew.branch_prefix`  | Branch prefix for pushed work (same rule: explicit non-defaults fill unset knobs).               | `clk/`  |
+| `crew.pr_manual`      | The crewmate writes the PR title and body itself (same rule).                                     | `false` |
 
 Set it per project in `clk.config.json`:
 

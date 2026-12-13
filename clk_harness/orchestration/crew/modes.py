@@ -47,15 +47,12 @@ class ShipPolicy:
     pr_manual: bool = DEFAULT_PR_MANUAL
 
 
-def parse_mode(spec: Optional[str]) -> ShipPolicy:
-    """Parse ``'direct-pr+yolo branch=feat/ pr=manual'`` into a policy.
-
-    Unknown modes fall back to ``local-only`` with a warning; unknown
-    modifiers and keys are ignored with a warning.
-    """
+def _parse_with_explicit(spec: Optional[str]) -> tuple[ShipPolicy, set]:
+    """Parse a mode spec, reporting which modifiers the string set itself."""
     policy = ShipPolicy()
+    explicit: set = set()
     if not spec or not spec.strip():
-        return policy
+        return policy, explicit
     tokens = spec.split()
     head, *rest = tokens
     parts = head.split("+")
@@ -64,9 +61,11 @@ def parse_mode(spec: Optional[str]) -> ShipPolicy:
         policy.mode = mode
     else:
         logger.warning("crew: unknown ship mode %r, falling back to %s", parts[0], MODE_LOCAL_ONLY)
+        return policy, explicit
     for modifier in parts[1:]:
         if modifier.lower() == "yolo":
             policy.yolo = True
+            explicit.add("yolo")
         else:
             logger.warning("crew: unknown ship modifier %r, ignoring", modifier)
     for token in rest:
@@ -78,27 +77,40 @@ def parse_mode(spec: Optional[str]) -> ShipPolicy:
         if key == "branch":
             if value:
                 policy.branch_prefix = value
+                explicit.add("branch_prefix")
             else:
                 logger.warning("crew: ignoring empty branch= prefix")
         elif key == "pr":
             if value.lower() == "manual":
                 policy.pr_manual = True
+                explicit.add("pr_manual")
             else:
                 logger.warning("crew: unknown pr= value %r, ignoring", value)
         else:
             logger.warning("crew: unknown ship option %r, ignoring", key)
+    return policy, explicit
+
+
+def parse_mode(spec: Optional[str]) -> ShipPolicy:
+    """Parse ``'direct-pr+yolo branch=feat/ pr=manual'`` into a policy.
+
+    Unknown modes fall back to ``local-only`` with a warning; unknown
+    modifiers and keys are ignored with a warning.
+    """
+    policy, _ = _parse_with_explicit(spec)
     return policy
 
 
 def effective_policy(clk_cfg: Dict[str, Any], task: CrewTask) -> ShipPolicy:
     """The ship policy for one task: project default, task override.
 
-    The project string comes from ``clk_cfg["crew"]["ship_mode"]`` (every
-    key optional); explicit ``yolo`` / ``branch_prefix`` / ``pr_manual``
-    keys beat the same modifiers packed in the string. A task whose mode
-    is empty or the ``local-only`` default defers to the project string;
-    any other task mode wins as its own spec. ``scout`` tasks are
-    read-only investigations and always stay local-only.
+    Layering, weakest first: built-in defaults, then the project
+    ``ship_mode`` string, then project structured keys, then the task spec
+    when it is not the ``local-only`` default. A structured key applies
+    only when it differs from its default (so initialized defaults never
+    clobber packed modifiers) and only for modifiers the winning spec left
+    unset. ``local-only`` always implies no yolo and no manual PR — that
+    clamps unknown modes and read-only ``scout`` tasks alike.
     """
     block = clk_cfg.get("crew") or {}
     if not isinstance(block, dict):
@@ -107,18 +119,29 @@ def effective_policy(clk_cfg: Dict[str, Any], task: CrewTask) -> ShipPolicy:
     raw_ship = block.get("ship_mode", DEFAULT_SHIP_MODE)
     ship_mode = raw_ship if isinstance(raw_ship, str) and raw_ship.strip() else DEFAULT_SHIP_MODE
     task_mode = (task.mode or "").strip()
-    spec = task.mode if task_mode and task_mode.lower() != MODE_LOCAL_ONLY else ship_mode
-    policy = parse_mode(spec)
-    if "yolo" in block:
-        policy.yolo = bool(block["yolo"])
-    if "branch_prefix" in block:
-        prefix = block["branch_prefix"]
-        if isinstance(prefix, str) and prefix:
-            policy.branch_prefix = prefix
+    if task_mode and task_mode.lower() != MODE_LOCAL_ONLY:
+        policy, explicit = _parse_with_explicit(task_mode)
+    else:
+        policy, explicit = _parse_with_explicit(ship_mode)
+    keyed = (
+        ("yolo", "yolo", DEFAULT_YOLO),
+        ("branch_prefix", "branch_prefix", DEFAULT_BRANCH_PREFIX),
+        ("pr_manual", "pr_manual", DEFAULT_PR_MANUAL),
+    )
+    for key, field, default in keyed:
+        if key not in block or block[key] == default or field in explicit:
+            continue
+        value = block[key]
+        if field == "branch_prefix":
+            if not isinstance(value, str) or not value:
+                logger.warning("crew: ignoring empty branch_prefix")
+                continue
+            policy.branch_prefix = value
         else:
-            logger.warning("crew: ignoring empty branch_prefix")
-    if "pr_manual" in block:
-        policy.pr_manual = bool(block["pr_manual"])
+            setattr(policy, field, bool(value))
     if task.shape == "scout":
         policy.mode = MODE_LOCAL_ONLY
+    if policy.mode == MODE_LOCAL_ONLY:
+        policy.yolo = False
+        policy.pr_manual = False
     return policy

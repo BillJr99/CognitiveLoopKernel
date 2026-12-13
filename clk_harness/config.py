@@ -306,9 +306,9 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         # local-only | direct-pr, plus +modifiers and "key=value" pairs
         # ("direct-pr+yolo branch=feat/ pr=manual").
         "ship_mode": "local-only",
-        "yolo": False,            # merge without asking (beats +yolo when set)
-        "branch_prefix": "clk/",  # branch prefix for pushed work
-        "pr_manual": False,        # the crewmate writes the PR title and body
+        "yolo": False,            # merge without asking (applies when non-default and unset by the spec)
+        "branch_prefix": "clk/",  # branch prefix for pushed work (same rule)
+        "pr_manual": False,        # the crewmate writes the PR title and body (same rule)
     },
     # FM2 — machine-checkable completion gate. ACTION:done becomes a *request*;
     # the loop only stops (writes done_granted.md) when every enabled check
