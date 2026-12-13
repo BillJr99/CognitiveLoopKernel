@@ -14,6 +14,7 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -193,13 +194,11 @@ class HeadlessBackend(Backend):
         if pid is None:
             return
         try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
         except OSError as exc:
             raise BackendError(f"headless kill of {handle.task_id} failed: {exc}") from exc
-        finally:
-            self._procs.pop(pid, None)
+        self._procs.pop(pid, None)
         logger.info("crew: headless killed %s", handle.task_id)
 
 
