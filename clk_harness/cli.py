@@ -30,12 +30,6 @@ from typing import List, Optional
 
 from .user_config import detect_provider
 
-KNOWN_SUBCMDS = frozenset({
-    "init", "kickoff", "idea", "cast", "roles", "plan",
-    "run", "mission", "auto", "loop", "tui", "web",
-    "status", "providers", "configure", "doctor", "diag",
-})
-
 try:
     from . import __version__
 except ImportError:
@@ -80,6 +74,12 @@ from .orchestration import (
 )
 from .providers import available_providers
 from .templates import PROMPTS, WORKFLOWS
+
+KNOWN_SUBCMDS = frozenset({
+    "init", "kickoff", "idea", "cast", "roles", "plan",
+    "run", "mission", "auto", "loop", "tui", "web",
+    "status", "providers", "configure", "doctor", "diag",
+})
 
 logger = get_logger(__name__)
 
@@ -318,11 +318,14 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     Creates slug folder, git init, .clk/ state (no harness copy) and .gitignore,
     commits PROMPT.md on main, starts loop (TUI or --headless).
     """
-    from .git_ops import add as git_add, init_repo, commit as git_commit
+    from .git_ops import add as git_add
+    from .git_ops import commit as git_commit
+    from .git_ops import init_repo
 
     # Detect provider (module-level import so tests can patch it)
     # Check CLK_PROVIDER env var first (used in tests and kickoff)
     clk_provider_env = os.environ.get("CLK_PROVIDER", "").strip()
+    provider: Optional[str]
     if clk_provider_env:
         provider = clk_provider_env
     else:
@@ -444,14 +447,17 @@ Thumbs.db
             return 0
         elif not sys.stdout.isatty():
             # Non-interactive stdout (piped, etc.) - don't start TUI
-            print(f"Project {slug} created. Use `clk` to resume or `clk --headless` for headless mode.", file=sys.stderr)
+            print(
+                f"Project {slug} created. Use `clk` to resume or "
+                "`clk --headless` for headless mode.",
+                file=sys.stderr,
+            )
             return 0
         else:
             # Interactive TTY: start TUI
             print(f"Starting TUI in {slug}/ with prompt: {prompts[0]}", file=sys.stderr)
-            from .tui.app import TuiApp
-            _tui = TuiApp()
-            return _tui.run(initial_prompt=prompts[0])
+            from .tui import run as tui_run
+            return tui_run(initial_prompt=prompts[0])
 
     except Exception as exc:
         print(f"Error creating project: {exc}", file=sys.stderr)
@@ -1370,23 +1376,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 def cmd_resume_or_tui() -> int:
     """Handle bare `clk`: resume cwd project or open TUI prompt."""
-    from .user_config import detect_provider
-    from pathlib import Path
 
     # Check if we're in an initialized CLK project
     paths = project_paths()
     if is_initialized(paths) and (paths.root / ".clk").exists():
         # Resume existing project - start TUI with no prompt
         print("Resuming existing CLK project...", file=sys.stderr)
-        from .tui.app import TuiApp
-        _tui = TuiApp()
-        return _tui.run(initial_prompt="")
+        from .tui import run as tui_run
+        return tui_run()
 
     # No project initialized - open TUI prompt
     print("Opening TUI prompt...", file=sys.stderr)
-    from .tui.app import TuiApp
-    _tui = TuiApp()
-    return _tui.run(initial_prompt="")
+    from .tui import run as tui_run
+    return tui_run()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import shutil
 import subprocess
 import sys
 from contextlib import redirect_stderr
@@ -50,6 +51,7 @@ def workdir(tmp_path: Path) -> Path:
 # prompt -> slug folder + git + PROMPT.md
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_prompt_creates_slug_folder_git_main_promptmd(workdir: Path) -> None:
     proc = _run_clk("build a budget app", cwd=workdir)
     assert proc.returncode == 0, proc.stderr

@@ -1154,7 +1154,7 @@ def cmd_kickoff(args: argparse.Namespace) -> int:
     print("WARNING: 'clk kickoff' is deprecated and will be removed in the next release.", file=sys.stderr)
     print("Use 'clk \"prompt\"' instead to create a new project.", file=sys.stderr)
     print("", file=sys.stderr)
-    
+
     script_dir = harness_root()
 
     # Early-exit modes (mirror the shell's flag handlers).
