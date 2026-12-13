@@ -41,6 +41,20 @@ MARK_DEAD = "DEAD"
 # "<iso timestamp> <MARKER> [text]"
 _LINE_RE = re.compile(r"^(?P<ts>\S+)\s+(?P<marker>[A-Z][A-Z_]*)(?:\s+(?P<text>.*))?$")
 
+#: A task id is one path segment of safe slug characters (no separators, no ``.``/``..``).
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+#: A ``status.log`` marker: a leading letter, then capitals and underscores.
+_STATUS_RE = re.compile(r"^[A-Z][A-Z_]*$")
+
+
+def _validate_task_id(task_id: str) -> str:
+    """Reject an id that is empty, a dot segment, or contains a path separator."""
+    if not isinstance(task_id, str) or not task_id or task_id in (".", "..") or not _TASK_ID_RE.match(task_id):
+        raise ValueError(f"invalid crew task id: {task_id!r}")
+    return task_id
+
+
 Clock = Callable[[], str]
 
 
@@ -84,7 +98,7 @@ def crew_dir(paths: Paths) -> Path:
 
 
 def task_dir(paths: Paths, task_id: str) -> Path:
-    return crew_dir(paths) / task_id
+    return crew_dir(paths) / _validate_task_id(task_id)
 
 
 def _clock(clock: Optional[Clock]) -> Clock:
@@ -132,13 +146,13 @@ def list_tasks(paths: Paths) -> List[CrewTask]:
     if not base.is_dir():
         return []
     tasks: List[CrewTask] = []
-    for child in sorted(base.iterdir()):
+    for child in base.iterdir():
         if not child.is_dir():
             continue
         task = load_task(paths, child.name)
         if task is not None:
             tasks.append(task)
-    return tasks
+    return sorted(tasks, key=lambda task: (task.created, task.id))
 
 
 def append_status(
@@ -150,6 +164,11 @@ def append_status(
     clock: Optional[Clock] = None,
 ) -> None:
     """Append one line to the task's append-only ``status.log``."""
+    if not _STATUS_RE.match(status):
+        raise ValueError(f"invalid crew status marker: {status!r}")
+    # A marker line is one line: an embedded newline or carriage return is a space, so a
+    # caller cannot forge a later marker (or corrupt a fold) through the text.
+    text = text.replace("\r", " ").replace("\n", " ")
     directory = task_dir(paths, task_id)
     directory.mkdir(parents=True, exist_ok=True)
     line = f"{_clock(clock)()} {status}" + (f" {text}" if text else "")
@@ -203,6 +222,9 @@ def reconcile(paths: Paths, alive_fn: Callable[[CrewTask], bool]) -> List[CrewTa
     """Adopt the live tasks and mark the dead ones, so the registry matches reality."""
     tasks: List[CrewTask] = []
     for task in list_tasks(paths):
+        if task.status == STATUS_DEAD:
+            tasks.append(task)
+            continue
         if alive_fn(task):
             tasks.append(task)
             continue
