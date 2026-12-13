@@ -40,6 +40,8 @@ def test_unknown_mode_falls_back_local_only_with_warning(caplog) -> None:
     with caplog.at_level(logging.WARNING, logger="clk_harness.orchestration.crew.modes"):
         policy = parse_mode("teleport+yolo")
     assert policy.mode == "local-only"
+    assert policy.yolo is False
+    assert policy.pr_manual is False
     assert any("teleport" in message for message in caplog.messages)
 
 
@@ -50,13 +52,45 @@ def test_task_mode_overrides_project_default() -> None:
 
 
 def test_scout_shape_stays_local_only() -> None:
-    cfg = {"crew": {"ship_mode": "direct-pr+yolo"}}
+    cfg = {"crew": {"ship_mode": "direct-pr+yolo", "pr_manual": True}}
     policy = effective_policy(cfg, _task(mode="direct-pr", shape="scout"))
     assert policy.mode == "local-only"
+    assert policy.yolo is False
+    assert policy.pr_manual is False
 
 
 def test_explicit_crew_keys_beat_string_modifiers() -> None:
-    cfg = {"crew": {"ship_mode": "direct-pr+yolo", "yolo": False}}
+    cfg = {"crew": {"ship_mode": "direct-pr", "yolo": True}}
     policy = effective_policy(cfg, _task())
     assert policy.mode == "direct-pr"
-    assert policy.yolo is False
+    assert policy.yolo is True
+
+
+def test_default_keys_do_not_clobber_string_modifiers() -> None:
+    from clk_harness.config import DEFAULT_CLK_CONFIG
+
+    cfg = {"crew": dict(DEFAULT_CLK_CONFIG["crew"], ship_mode="direct-pr+yolo branch=feat/ pr=manual")}
+    policy = effective_policy(cfg, _task())
+    assert policy.mode == "direct-pr"
+    assert policy.yolo is True
+    assert policy.branch_prefix == "feat/"
+    assert policy.pr_manual is True
+
+
+def test_task_spec_modifiers_survive_project_defaults() -> None:
+    from clk_harness.config import DEFAULT_CLK_CONFIG
+
+    cfg = {"crew": dict(DEFAULT_CLK_CONFIG["crew"])}
+    policy = effective_policy(cfg, _task(mode="direct-pr+yolo branch=hotfix/ pr=manual"))
+    assert policy.mode == "direct-pr"
+    assert policy.yolo is True
+    assert policy.branch_prefix == "hotfix/"
+    assert policy.pr_manual is True
+
+
+def test_project_key_fills_modifier_the_task_spec_leaves_unset() -> None:
+    cfg = {"crew": {"ship_mode": "direct-pr", "yolo": True, "branch_prefix": "feat/"}}
+    policy = effective_policy(cfg, _task(mode="direct-pr"))
+    assert policy.mode == "direct-pr"
+    assert policy.yolo is True
+    assert policy.branch_prefix == "feat/"
