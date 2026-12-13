@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import logging
 
-import pytest
-
 from clk_harness.orchestration.crew.profiles import (
     DispatchProfile,
     resolve_profile,
