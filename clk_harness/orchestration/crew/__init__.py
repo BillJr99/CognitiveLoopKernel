@@ -7,6 +7,10 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+from .profiles import (
+    DispatchProfile,
+    resolve_profile,
+)
 from .state import (
     SHAPES,
     STATUS_DEAD,
@@ -28,6 +32,7 @@ __all__ = [
     "STATUS_DEAD",
     "STATUS_OPEN",
     "CrewTask",
+    "DispatchProfile",
     "append_status",
     "create_task",
     "crew_dir",
@@ -36,5 +41,6 @@ __all__ = [
     "load_task",
     "open_decisions",
     "reconcile",
+    "resolve_profile",
     "task_dir",
 ]

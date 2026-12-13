@@ -298,6 +298,12 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "self_reflect_preamble": True,
         "min_debate_rounds": 1,
     },
+    # Crew fleet (firstmate s08): per-task harness dispatch profiles.
+    # Every key optional; unknown profiles fall back to "default".
+    "crew": {
+        "profiles": {"default": {"launcher": "pi", "provider": None}},
+        "routing": {},
+    },
     # FM2 — machine-checkable completion gate. ACTION:done becomes a *request*;
     # the loop only stops (writes done_granted.md) when every enabled check
     # passes. Adaptive: tests-green is relaxed when no real test command exists.
