@@ -58,18 +58,17 @@ def _task(**kwargs) -> CrewTask:
 
 def test_command_uses_model_from_profile() -> None:
     backend = FakeBackend()
-    launcher = PiLauncher(backend, command="pi", profiles={"deep": "llmproxy/deep"})
-    cmd = launcher.command_for(_task())
+    launcher = PiLauncher(backend, command="pi", profiles={"deep": "example/model"})
+    cmd = launcher.command_for(_task(), env={})
     assert cmd[0] == "pi"
-    assert cmd[1:3] == ["--model", "llmproxy/deep"]
+    assert cmd[1:3] == ["--model", "example/model"]
 
 
 def test_command_has_no_default_model(tmp_path: Path) -> None:
     cmd = PiLauncher(FakeBackend(), command="pi").command_for(
-        _task(profile=None), env={"PATH": str(tmp_path)}
+        _task(profile=None), env={}
     )
     assert "--model" not in cmd
-    assert "llmproxy" not in " ".join(cmd)
 
 
 def test_launch_passes_only_the_task_env_overlay(tmp_path: Path) -> None:
@@ -92,10 +91,10 @@ def test_command_resolves_local_pi_only_when_executable(tmp_path: Path, monkeypa
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     cmd = command_for(
         _task(worktree=str(tmp_path)), workdir=tmp_path,
-        default_model="llmproxy/flagship__free",
+        default_model="example/model",
     )
     assert cmd[0] == str(local)
-    assert cmd[1:3] == ["--model", "llmproxy/flagship__free"]
+    assert cmd[1:3] == ["--model", "example/model"]
 
 
 def test_command_raises_when_pi_is_missing(tmp_path: Path, monkeypatch) -> None:
@@ -127,20 +126,52 @@ def test_brief_contains_marker_paths_and_objective(tmp_path: Path) -> None:
     assert "BLOCKED" in brief
 
 
-def test_default_ship_policy_has_no_private_names(tmp_path: Path) -> None:
-    brief = build_brief(_task())
-    lowered = brief.lower()
-    assert "bill-precheck" not in lowered
-    assert "lane-event" not in lowered
-    assert "marker protocol" in lowered
-    assert "Ship policy (direct-pr)" in build_brief(_task(), ShipPolicy(mode="direct-pr", branch_prefix="feat/"))
+def test_default_ship_policy_is_public(tmp_path: Path) -> None:
+    brief = build_brief(_task(id="marker-task", title="Make the detector pass"))
+    assert "Ship policy:" in brief
+    assert "commit the result on the task branch" in brief
+    assert "Do not merge." in brief
+    assert "marker protocol" in brief.lower()
 
     target = tmp_path / "brief.md"
     target.write_text(brief, encoding="utf-8")
     assert target.read_text(encoding="utf-8") == brief
 
 
-def test_launch_with_fake_pi_script_end_to_end_writes_done(tmp_path: Path) -> None:
+def test_direct_pr_policy_names_the_branch_and_actions() -> None:
+    brief = build_brief(_task(id="feat-1"), ShipPolicy(mode="direct-pr", branch_prefix="feat/"))
+    assert "Ship policy (direct-pr):" in brief
+    assert "push feat/feat-1 and open a PR" in brief
+    assert "do not merge" in brief
+
+
+def test_direct_pr_manual_and_yolo_policy_names_them() -> None:
+    brief = build_brief(
+        _task(id="feat-2"),
+        ShipPolicy(mode="direct-pr", branch_prefix="feat/", pr_manual=True, yolo=True),
+    )
+    assert "push feat/feat-2 and open a PR" in brief
+    assert "write the PR title and body yourself" in brief
+    assert "merge without asking" in brief
+
+
+def test_launch_writes_the_direct_pr_brief(tmp_path: Path) -> None:
+    backend = FakeBackend()
+    launcher = PiLauncher(backend, command=sys.executable)
+    paths = Paths(tmp_path / "project")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    brief = tmp_path / "brief.md"
+    policy = ShipPolicy(mode="direct-pr", branch_prefix="feat/", pr_manual=True)
+    launcher.launch(_task(id="feat-1", worktree=str(worktree)), paths=paths, brief_path=brief, policy=policy)
+    text = brief.read_text(encoding="utf-8")
+    assert "push feat/feat-1 and open a PR" in text
+    assert "write the PR title and body yourself" in text
+    assert "do not merge" in text
+
+
+def test_launch_with_fake_pi_script_end_to_end_writes_done(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("CLK_PI_MODEL", raising=False)
     fake_pi = tmp_path / "fake-pi.py"
     fake_pi.write_text(
         "#!/usr/bin/env python3\n"
@@ -166,6 +197,7 @@ def test_launch_with_fake_pi_script_end_to_end_writes_done(tmp_path: Path) -> No
     while not (crew / "DONE").exists() and time.time() < deadline:
         time.sleep(0.02)
     assert (crew / "DONE").read_text(encoding="utf-8") == "ok"
+    assert (crew / "spawn.txt").read_text(encoding="utf-8") == ""
     assert handle.task_id == "t1"
     cmd, kwargs = runner.commands[-1]
     assert cmd == [str(fake_pi)]
