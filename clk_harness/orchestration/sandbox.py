@@ -40,14 +40,14 @@ class SandboxRefused(Exception):
 def in_container(
     *,
     environ: Optional[Mapping[str, str]] = None,
-    dockerenv_path: str = MARKER_FILE,
+    dockerenv_path: Optional[str] = None,
 ) -> bool:
     """True inside CLK's container: the env marker or the dockerenv file."""
     env = environ if environ is not None else os.environ
     if env.get(MARKER_ENV) == "1":
         return True
     try:
-        return Path(dockerenv_path).exists()
+        return Path(dockerenv_path if dockerenv_path is not None else MARKER_FILE).exists()
     except OSError:
         return False
 
@@ -56,7 +56,7 @@ def require_container(
     *,
     allow_override: bool = False,
     environ: Optional[Mapping[str, str]] = None,
-    dockerenv_path: str = MARKER_FILE,
+    dockerenv_path: Optional[str] = None,
 ) -> Optional[str]:
     """Refuse an overnight run outside the container; None when allowed.
 

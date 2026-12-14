@@ -131,9 +131,12 @@ def _scripted(n: int) -> List[AgentResponse]:
 
 
 def test_refused_outside_container(tmp_path: Path, monkeypatch) -> None:
+    import clk_harness.orchestration.sandbox as sandbox_mod
+
     monkeypatch.delenv("CLK_IN_CONTAINER", raising=False)
     monkeypatch.delenv("CLK_OVERNIGHT_UNSANDBOXED", raising=False)
     missing = str(tmp_path / "nope")
+    monkeypatch.setattr(sandbox_mod, "MARKER_FILE", missing)
     assert in_container(dockerenv_path=missing) is False
     with pytest.raises(SandboxRefused):
         require_container(dockerenv_path=missing)
