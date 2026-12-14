@@ -68,7 +68,7 @@ def command_for(
         resolved = executable
     else:
         resolved = shutil.which(executable) or str(
-            (task.worktree or ".") / ".clk" / "tools" / "pi" / "bin" / "pi"
+            Path(task.worktree or ".") / ".clk" / "tools" / "pi" / "bin" / "pi"
         )
     model = _resolve_model(task.profile or "", profiles, environment)
     return [resolved, "--model", model]
@@ -142,6 +142,8 @@ class PiLauncher:
         brief_path: Optional[Path] = None,
     ) -> BackendHandle:
         active = backend or self.backend
+        if paths is None:
+            raise ValueError("PiLauncher.launch needs Paths to resolve the worktree")
         cwd = Path(task.worktree) if task.worktree else wt_dir(paths, task.id)
         cwd.mkdir(parents=True, exist_ok=True)
         target = brief_path or (task_dir(paths, task.id) / "brief.md" if paths else cwd / "brief.md")
