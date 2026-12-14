@@ -41,12 +41,12 @@ def test_scout_write_action_refused_no_file_created(tmp_path: Path) -> None:
 
 def test_report_saved_with_decisions(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    text = "Found three modules.\n\n## Decisions\n- Use the new parser\n- Ask Bill about the cutoff\n"
+    text = "Found three modules.\n\n## Decisions\n- Use the new parser\n- Ask the reviewer about the cutoff\n"
     report = shapes.save_report(paths, "t1", text)
     assert report == paths.state / "crew" / "t1" / "report.md"
     saved = report.read_text(encoding="utf-8")
     assert "## Decisions" in saved
-    assert shapes.parse_decisions(text) == ["Use the new parser", "Ask Bill about the cutoff"]
+    assert shapes.parse_decisions(text) == ["Use the new parser", "Ask the reviewer about the cutoff"]
     for decision in shapes.parse_decisions(text):
         assert decision in saved
 

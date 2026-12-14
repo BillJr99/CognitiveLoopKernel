@@ -335,9 +335,9 @@ def apply_actions(
     is also accepted). Edit, append, and delete are always rejected for
     ``.clk/``, including blackboard, to preserve post immutability.
     ``run`` commands execute with cwd set to the project root. With
-    ``read_only=True`` (the scout shape) every mutating action —
-    write, edit, append, delete, run — is refused and recorded in
-    ``skipped``; only ``done`` still applies.
+    ``read_only=True`` (the scout shape) every action except ``done``
+    is refused and recorded in ``skipped``; the check sits right after
+    the ``done`` branch so it fails closed for future kinds too.
 
     Returns an ``ActionResult`` that callers should merge into the
     ``files_written`` reported on the AgentRun, so the TUI's per-card
@@ -370,7 +370,9 @@ def apply_actions(
                 log_event(paths, "action_applied", agent=agent_name, kind="done",
                           action="done", reason=action.reason, ok=True)
                 continue
-            if read_only and action.kind in ("write", "edit", "append", "delete", "run"):
+            if read_only:
+                # Fail closed: only "done" reaches here, so any present or
+                # future mutating kind is refused without listing kinds.
                 result.skipped.append(f"{action.kind} {action.path or action.cmd}: read-only shape")
                 log_event(paths, "action_skipped", agent=agent_name,
                           kind=action.kind, path=action.path, reason="read_only")
