@@ -107,7 +107,7 @@ class CrewRunner:
         serial: Optional[Callable[[Any], Any]] = None,
         lock: Optional[threading.Lock] = None,
         timeout: float = 600.0,
-        headless: Optional[Callable[[Any, str], None]] = None,
+        headless: Optional[Callable[[Any], None]] = None,
         agent_name: str = "engineer",
     ) -> None:
         self.paths = paths
