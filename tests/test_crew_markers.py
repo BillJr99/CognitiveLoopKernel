@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from clk_harness.config import Paths
+from clk_harness.orchestration.crew import markers
 from clk_harness.orchestration.crew.markers import (
     HEARTBEAT,
     MARKER_NAMES,
@@ -80,6 +81,55 @@ def test_read_marker_appends_to_status_log(tmp_path: Path) -> None:
     log = (task_dir(paths, "t1") / "status.log").read_text(encoding="utf-8")
     assert "DONE" in log
     assert "shipped" in log
+
+
+def test_read_marker_twice_appends_once(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _task(paths)
+    write_marker(paths, "t1", "DONE", "shipped")
+    read_marker(paths, "t1")
+    read_marker(paths, "t1")
+    lines = (task_dir(paths, "t1") / "status.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2  # CREATED plus a single DONE
+    assert lines[1].split(None, 2)[1] == "DONE"
+
+
+def test_read_marker_appends_when_note_changes(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _task(paths)
+    write_marker(paths, "t1", "DONE", "shipped v1")
+    read_marker(paths, "t1")
+    write_marker(paths, "t1", "DONE", "shipped v2")
+    read_marker(paths, "t1")
+    lines = (task_dir(paths, "t1") / "status.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3  # CREATED plus one line per changed note
+    assert lines[2].endswith("shipped v2")
+
+
+def test_write_marker_removes_tmp_on_replace_failure(tmp_path: Path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    _task(paths)
+
+    def fail_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    try:
+        write_marker(paths, "t1", "BLOCKED", "waiting")
+    except OSError:
+        pass
+    leftovers = [
+        p for p in task_dir(paths, "t1").iterdir()
+        if p.suffix == ".tmp" or p.name.startswith(".BLOCKED")
+    ]
+    assert leftovers == []
+
+
+def test_no_personal_name_in_markers(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths)
+    assert "Bill" not in instructions_text(task)
+    assert "Bill" not in (markers.__doc__ or "")
 
 
 def test_marker_atomic_write(tmp_path: Path, monkeypatch) -> None:
