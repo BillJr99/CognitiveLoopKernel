@@ -323,7 +323,10 @@ def test_dirty_tree_refused(tmp_path: Path) -> None:
 
 
 @needs_git
-def test_success_commits_and_appends_notes(tmp_path: Path) -> None:
+def test_success_commits_and_appends_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLK_IN_CONTAINER", "1")
     root = tmp_path / "proj"
     _repo(root)
     paths = Paths(root)

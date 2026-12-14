@@ -45,6 +45,7 @@ from .overnight_wait import (
     wait_until,
 )
 from .ralph_loop import IterationOutcome, RalphLoop
+from .sandbox import require_container
 
 logger = get_logger(__name__)
 
@@ -73,6 +74,7 @@ class OvernightConfig:
     max_consecutive_failures: int = 3
     max_wait_h: float = 8.0
     stop_file: Optional[str] = None
+    allow_unsandboxed: bool = False
 
 
 @dataclass
@@ -250,6 +252,7 @@ class OvernightRun:
         self._completed = 0
         self._stop: Optional[str] = None
         self._stop_status = "aborted"
+        self._unsandboxed_warning: Optional[str] = None
         self._branch: Optional[str] = None
         self._base_sha: Optional[str] = None
         self._run_start = 0.0
@@ -422,6 +425,7 @@ class OvernightRun:
             "elapsed_s": round(self.clock() - self._run_start, 1),
             "last_sha": self.git.head_sha(),
             "started_at": datetime.now().isoformat(timespec="seconds"),
+            "unsandboxed_override": self._unsandboxed_warning,
         }
         (self._dir / END_STATE_FILE).write_text(json.dumps(end, indent=2) + "\n", encoding="utf-8")
 
@@ -431,6 +435,13 @@ class OvernightRun:
             raise OvernightError(f"overnight: {self.paths.root} is not a git repository")
         if not self.git.is_clean():
             raise OvernightError("overnight: refusing to start on a dirty tree; commit or stash first")
+        # Hands-off mode may only run live inside the container. Dry runs
+        # neither commit nor apply actions, so the guard skips them.
+        self._unsandboxed_warning = None
+        if not dry_run:
+            self._unsandboxed_warning = require_container(
+                allow_override=self.config.allow_unsandboxed
+            )
         branch = (
             self.config.branch
             or self._resume_branch()
@@ -439,6 +450,10 @@ class OvernightRun:
         self.git.ensure_branch(branch)
         self._branch = branch
         self._base_sha = self.git.head_sha()
+        if self._unsandboxed_warning is not None:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            with (self._dir / NOTES_FILE).open("a", encoding="utf-8") as fh:
+                fh.write(f"## Unsandboxed override\n{self._unsandboxed_warning}\n")
         self._run_start = self.clock()
         loop = RalphLoop(
             self.paths,
