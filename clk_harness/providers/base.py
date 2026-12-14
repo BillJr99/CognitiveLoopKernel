@@ -223,7 +223,10 @@ def run_streaming(
         progress("end", f"launch_failed: {exc}")
         return -2, "", str(exc)
     if hook is not None:
-        hook[0](proc.pid)
+        try:
+            hook[0](proc.pid, proc)
+        except TypeError:
+            hook[0](proc.pid)
     try:
         progress("start", f"pid={proc.pid} cmd={cmd_display}")
 

@@ -233,6 +233,7 @@ class InterruptHandler:
         self.graceful = False
         self._force = False
         self._pgids: List[int] = []
+        self._pgid_procs: Dict[int, Any] = {}
         self._kill_pg = kill_pg or self._default_kill_pg
         self.stop_file = Path(stop_file) if stop_file is not None else None
 
@@ -241,15 +242,27 @@ class InterruptHandler:
         with contextlib.suppress(OSError, ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
 
-    def note_pgid(self, pgid: int) -> None:
-        """Remember a provider process group to kill on force-stop."""
+    def note_pgid(self, pgid: int, proc: Any = None) -> None:
+        """Remember a provider process group (and optional Popen handle) to kill on force-stop."""
         if pgid not in self._pgids:
             self._pgids.append(pgid)
+        if proc is not None:
+            self._pgid_procs[pgid] = proc
 
     def forget_pgid(self, pgid: int) -> None:
         """Drop a reaped group so a later force-stop cannot kill a recycled PID."""
         if pgid in self._pgids:
             self._pgids.remove(pgid)
+        self._pgid_procs.pop(pgid, None)
+
+    def _prune_exited_pgids(self) -> None:
+        """Drop any tracked process whose retained handle now confirms exit."""
+        for pgid, proc in list(self._pgid_procs.items()):
+            try:
+                if proc.poll() is not None:
+                    self.forget_pgid(pgid)
+            except Exception:
+                continue
 
     @property
     def force_requested(self) -> bool:
@@ -264,7 +277,8 @@ class InterruptHandler:
             logger.info("overnight: interrupt received; finishing the current iteration")
             return "graceful"
         self._force = True
-        for pgid in self._pgids:
+        self._prune_exited_pgids()
+        for pgid in list(self._pgids):
             try:
                 self._kill_pg(pgid)
             except Exception as exc:  # keep killing the rest; run still ends
@@ -273,6 +287,7 @@ class InterruptHandler:
 
     def poll(self) -> Optional[str]:
         """'force' / 'graceful' / None from flags and the STOP file."""
+        self._prune_exited_pgids()
         if self._force:
             return "force"
         if self.graceful:
