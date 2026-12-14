@@ -82,7 +82,7 @@ def _env_name_list(cfg: Mapping[str, Any], env_names: Optional[Sequence[str]]) -
     single characters); ``None`` falls back to ``overnight.container.env_names``.
     """
     container = _container_cfg(cfg)
-    raw = container.get("env_names") or [] if env_names is None else env_names
+    raw = container.get("env_names", []) if env_names is None else env_names
     if isinstance(raw, (str, bytes)) or not isinstance(raw, _SequenceABC):
         raise SandboxLauncherError(
             "provider variable names must be a sequence of strings (a bare string or scalar is not a list)"
