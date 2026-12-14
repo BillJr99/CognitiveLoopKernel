@@ -12,7 +12,9 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import glob
 import json
+import os
 import subprocess
 import threading
 import time
@@ -51,6 +53,19 @@ def load_plan(paths: Paths) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _expand_files(files: List[Any], root: Optional[Path]) -> set:
+    """Each file pattern as a normalized path: the glob's matches when it has any, else the pattern."""
+    out: set = set()
+    for pattern in files:
+        text = str(pattern)
+        matches = glob.glob(str(root / text), recursive=True) if root is not None else []
+        if matches:
+            out.update(os.path.normpath(match) for match in matches)
+        else:
+            out.add(os.path.normpath(text))
+    return out
+
+
 def split_check(plan: Optional[Dict[str, Any]], root: Optional[Path] = None) -> str:
     """``"crew"`` when at least two slices have pairwise disjoint file sets, else ``"single"``.
 
@@ -60,16 +75,16 @@ def split_check(plan: Optional[Dict[str, Any]], root: Optional[Path] = None) -> 
     slices = (plan or {}).get("slices") or []
     if len(slices) < 2:
         return "single"
-    seen: Dict[str, str] = {}
+    sets: List[set] = []
     for slice_spec in slices:
         files = slice_spec.get("files") or []
         if not files:
             return "single"
-        for pattern in files:
-            key = str(pattern)
-            if key in seen and seen[key] != slice_spec.get("id"):
+        sets.append(_expand_files(files, root))
+    for i in range(len(sets)):
+        for j in range(i + 1, len(sets)):
+            if sets[i] & sets[j]:
                 return "single"
-            seen[key] = str(slice_spec.get("id"))
     return "crew"
 
 
@@ -92,6 +107,8 @@ class CrewRunner:
         serial: Optional[Callable[[Any], Any]] = None,
         lock: Optional[threading.Lock] = None,
         timeout: float = 600.0,
+        headless: Optional[Callable[[Any, str], None]] = None,
+        agent_name: str = "engineer",
     ) -> None:
         self.paths = paths
         self.agent_runner = agent_runner
@@ -106,6 +123,8 @@ class CrewRunner:
         self.serial = serial
         self._lock = lock or threading.Lock()
         self.timeout = timeout
+        self.headless = headless
+        self.agent_name = agent_name
 
     def _load_plan(self) -> Optional[Dict[str, Any]]:
         return load_plan(self.paths)
@@ -114,6 +133,7 @@ class CrewRunner:
         """The crew results when a disjoint plan is present, else ``None`` (today's behaviour)."""
         if not self.enabled or not self.auto_split:
             return None
+        logger.debug("crew: maybe_run for phase %s", getattr(plan_phase, "id", plan_phase))
         plan = self._load_plan()
         if plan is None or split_check(plan, self.paths.root) != "crew":
             return None
@@ -121,6 +141,8 @@ class CrewRunner:
 
     def run(self, plan: Dict[str, Any]) -> List[Any]:
         """Create a task and worktree per slice, launch up to the cap, then merge in order."""
+        if split_check(plan, self.paths.root) != "crew":
+            return []
         slices = plan.get("slices") or []
         tasks = []
         for index, slice_spec in enumerate(slices):
@@ -136,17 +158,27 @@ class CrewRunner:
             append_status(self.paths, task_id, "STARTED", task.title)
             tasks.append(task)
 
+        finished: Dict[str, bool] = {}
         with ThreadPoolExecutor(max_workers=self.max_parallel) as pool:
             futures = {pool.submit(self._launch_and_wait, task): task for task in tasks}
             for future in as_completed(futures):
-                future.result()
+                task = futures[future]
+                finished[task.id] = bool(future.result())
 
-        return [self.merge_task(task) for task in tasks]
+        results: List[Any] = []
+        for task in tasks:
+            if not finished.get(task.id):
+                append_status(self.paths, task.id, "TIMEOUT", "did not report DONE")
+                results.append("timeout")
+                continue
+            results.append(self.merge_task(task))
+        return results
 
     def _launch_and_wait(self, task: Any) -> bool:
         if self.launcher is None:
-            raise RuntimeError("crew: no launcher configured for a split plan")
-        self.launcher.launch(task, backend=self.backend, paths=self.paths)
+            self._headless(task)
+        else:
+            self.launcher.launch(task, backend=self.backend, paths=self.paths)
         deadline = self.clock() + self.timeout
         while self.clock() < deadline:
             if (task_dir(self.paths, task.id) / "DONE").is_file():
@@ -154,6 +186,22 @@ class CrewRunner:
             time.sleep(0.02)
         logger.warning("crew: task %s did not report DONE in %.0fs", task.id, self.timeout)
         return False
+
+    def _headless(self, task: Any) -> None:
+        """The headless fallback: the existing AgentRunner ACTION loop on the worktree Paths."""
+        if self.headless is not None:
+            self.headless(task)
+            return
+        if self.agent_runner is None:
+            raise RuntimeError("crew: no launcher and no agent runner for a split plan")
+        from ..agent.runner import AgentRunner
+
+        worktree_paths = Paths(root=Path(task.worktree))
+        agent_runner = AgentRunner(
+            worktree_paths, self.agent_runner.agents_cfg, self.agent_runner.providers_cfg,
+            self.agent_runner.clk_cfg, self.agent_runner.observer,
+        )
+        agent_runner.run(self.agent_name, task.title)
 
     def merge_task(self, task: Any) -> Any:
         """Merge one finished slice; a conflict gets one repair, then the serial fallback."""

@@ -205,8 +205,15 @@ class MissionRunner:
         self.runner = runner
         self.evaluator = evaluator
         # Parallel crew (firstmate s09): on by default; a split plan runs the crew, otherwise the
-        # phase falls through to its normal engine exactly as before.
-        self.crew = CrewRunner(self.paths, self.runner)
+        # phase falls through to its normal engine exactly as before. The merge gate is the
+        # mission's own evaluator on the slice worktree; a conflict dispatches the slice back
+        # through the agent runner, then falls back to running it serially on the merged tree.
+        self.crew = CrewRunner(
+            self.paths, self.runner,
+            gauntlet=self._crew_gauntlet,
+            repair=self._crew_repair,
+            serial=self._crew_serial,
+        )
 
     # -- config accessors --------------------------------------------------
 
@@ -409,6 +416,24 @@ class MissionRunner:
         commit_trace(self.paths.root, kind="plan", summary=f"{len(phases)} phases",
                      meta={"phases": [p.id for p in phases]})
         return plan
+
+    def _crew_gauntlet(self, worktree: Path) -> List[str]:
+        """The mission's checks on one slice's worktree: empty when they pass."""
+        evaluator = Evaluator(
+            worktree, default_checks=self.evaluator.default_checks,
+            timeout=self.evaluator.timeout, auto_derive=self.evaluator.auto_derive,
+        )
+        result = evaluator.run()
+        return [] if result.ok else [f"gauntlet failed: {result}"]
+
+    def _crew_repair(self, task: Any) -> None:
+        """One repair dispatch for a slice that conflicted."""
+        self.runner.run("engineer", f"Repair the merge conflict for {task.title}")
+
+    def _crew_serial(self, task: Any) -> Any:
+        """Fall back to running one slice serially on the merged tree."""
+        self.runner.run("engineer", task.title)
+        return "serial"
 
     def _run_phase(self, phase: PhaseSpec, tel: CycleTelemetry, dry_run: bool) -> List[Any]:
         engine = (phase.engine or "workflow").lower()

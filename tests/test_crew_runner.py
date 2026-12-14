@@ -258,10 +258,20 @@ def test_timeout_does_not_merge(repo: Path) -> None:
             backend.spawn(task.id, ["python", "-c", "pass"], task.worktree, {})
             return backend.handles[task.id]
 
-    r = _runner(repo, paths, NoDone(repo, paths), timeout=0.05)
-    _write_plan(paths, [{"id": "alpha", "objective": "alpha", "files": ["a.txt"]}])
-    assert r.run(r._load_plan()) == ["timeout"]
+    class HalfDone(FakeLauncher):
+        def launch(self, task, *, backend, paths=None, brief_path=None, policy=None):  # noqa: ANN001
+            if task.id != "beta":
+                return backend.spawn(task.id, ["python", "-c", "pass"], task.worktree, {})
+            return super().launch(task, backend=backend, paths=paths, brief_path=brief_path, policy=policy)
+
+    r = _runner(repo, paths, HalfDone(repo, paths), timeout=0.05)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+    assert r.run(r._load_plan()) == ["timeout", "merged"]
     assert not (repo / "alpha.txt").exists()
+    assert (repo / "beta.txt").exists()
 
 
 @pytest.mark.skipif(not GIT, reason="git needed")
@@ -269,18 +279,21 @@ def test_no_launcher_uses_headless_fallback(repo: Path) -> None:
     paths = _paths(repo)
     launched: list = []
 
-    def headless(worktree, objective):  # noqa: ANN001
-        launched.append(objective)
-        (Path(worktree) / "alpha.txt").write_text("alpha\n", encoding="utf-8")
-        _git(Path(worktree), "add", ".")
-        _git(Path(worktree), "commit", "-m", "headless")
-        (paths.state / "crew" / "alpha" / "DONE").write_text("done\n", encoding="utf-8")
+    def headless(task):  # noqa: ANN001
+        launched.append(task.title)
+        (Path(task.worktree) / f"{task.id}.txt").write_text(task.id + "\n", encoding="utf-8")
+        _git(Path(task.worktree), "add", ".")
+        _git(Path(task.worktree), "commit", "-m", "headless")
+        (paths.state / "crew" / task.id / "DONE").write_text("done\n", encoding="utf-8")
 
     r = runner.CrewRunner(paths, None, launcher=None, backend=FakeBackend(), headless=headless,
                           gauntlet=lambda wt: [])
-    _write_plan(paths, [{"id": "alpha", "objective": "alpha", "files": ["a.txt"]}])
-    assert r.run(r._load_plan()) == ["merged"]
-    assert launched == ["alpha"]
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+    assert r.run(r._load_plan()) == ["merged", "merged"]
+    assert launched == ["alpha", "beta"]
 
 
 @pytest.mark.skipif(not GIT, reason="git needed")
@@ -292,7 +305,7 @@ def test_run_rechecks_overlapping_plan(repo: Path) -> None:
         {"id": "alpha", "objective": "alpha", "files": ["same.txt"]},
         {"id": "beta", "objective": "beta", "files": ["same.txt"]},
     ]}
-    assert r.run(plan) is None
+    assert r.run(plan) == []
     assert launcher.max_active == 0
 
 
