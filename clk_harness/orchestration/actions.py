@@ -371,8 +371,8 @@ def apply_actions(
                           action="done", reason=action.reason, ok=True)
                 continue
             if read_only:
-                # Fail closed: only "done" reaches here, so any present or
-                # future mutating kind is refused without listing kinds.
+                # Fail closed: "done" continued above, so every kind reaching
+                # here (present or future) is refused without listing kinds.
                 result.skipped.append(f"{action.kind} {action.path or action.cmd}: read-only shape")
                 log_event(paths, "action_skipped", agent=agent_name,
                           kind=action.kind, path=action.path, reason="read_only")

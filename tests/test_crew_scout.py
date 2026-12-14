@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from clk_harness.config import Paths
@@ -84,7 +85,16 @@ def test_scout_all_mutating_kinds_refused(tmp_path: Path) -> None:
     assert len(result.skipped) == 5
 
 
-def test_scout_future_kind_refused_as_read_only(tmp_path: Path) -> None:
+def test_scout_future_kind_refused_as_read_only(tmp_path: Path, monkeypatch: Any) -> None:
+    # The production ACTION regex only accepts known kinds, so widen it for
+    # this test to inject the synthetic future kind the dispatch loop would
+    # see. The old five-kind guard recorded "unknown action: future" here;
+    # the fail-closed guard must record the read-only reason instead.
+    widened = re.compile(
+        r"^\s*ACTION\s*:\s*(write|edit|append|delete|run|done|future)\s*$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    monkeypatch.setattr(actions, "_HEAD_RE", widened)
     paths = _paths(tmp_path)
     text = "ACTION: future\nPATH: sample\nEND_ACTION\n"
     assert [a.kind for a in actions.parse_actions(text)] == ["future"]
