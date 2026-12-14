@@ -98,7 +98,10 @@ def _unsandboxed_run(
 def test_override_flag_allows_and_records_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import clk_harness.orchestration.sandbox as sandbox_mod
+
     _clear_guard_env(monkeypatch)
+    monkeypatch.setattr(sandbox_mod, "MARKER_FILE", str(tmp_path / "no-dockerenv"))
     paths = _unsandboxed_run(tmp_path, "ovr", allow_unsandboxed=True)
     notes = (paths.state / "overnight" / "ovr" / "notes.md").read_text(encoding="utf-8")
     assert "UNSANDBOXED" in notes
@@ -108,7 +111,10 @@ def test_override_flag_allows_and_records_warning(
 def test_override_env_allows_and_records_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import clk_harness.orchestration.sandbox as sandbox_mod
+
     _clear_guard_env(monkeypatch)
+    monkeypatch.setattr(sandbox_mod, "MARKER_FILE", str(tmp_path / "no-dockerenv"))
     monkeypatch.setenv("CLK_OVERNIGHT_UNSANDBOXED", "1")
     paths = _unsandboxed_run(tmp_path, "ovr2", allow_unsandboxed=False)
     notes = (paths.state / "overnight" / "ovr2" / "notes.md").read_text(encoding="utf-8")
