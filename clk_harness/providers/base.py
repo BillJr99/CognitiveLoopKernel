@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -332,7 +333,31 @@ def run_streaming(
         return rc, "".join(out_buf), "".join(err_buf)
     finally:
         if hook is not None and hook[1] is not None:
-            hook[1](proc.pid)
+            exited = False
+            try:
+                exited = proc.poll() is not None
+            except Exception:
+                exited = False
+            if not exited:
+                # Best-effort cleanup if the child is still alive on exit; only drop
+                # tracking once exit is confirmed so a second interrupt can still stop it.
+                try:
+                    if isolated:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception as _exc:
+                    logger.debug("final cleanup kill failed for pid %s: %s", proc.pid, _exc)
+                try:
+                    proc.wait(timeout=1)
+                except Exception as _exc:
+                    logger.debug("final cleanup wait failed for pid %s: %s", proc.pid, _exc)
+                try:
+                    exited = proc.poll() is not None
+                except Exception:
+                    exited = False
+            if exited:
+                hook[1](proc.pid)
 
 
 class AgentProvider:
