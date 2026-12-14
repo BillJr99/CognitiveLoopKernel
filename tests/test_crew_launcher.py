@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 from clk_harness.config import Paths
+from clk_harness.orchestration.crew.backends import HeadlessBackend
 from clk_harness.orchestration.crew.launchers import PiLauncher, build_brief
 from clk_harness.orchestration.crew.state import CrewTask
 
@@ -74,6 +76,7 @@ def test_brief_contains_marker_paths_and_objective(tmp_path: Path) -> None:
 def test_launch_with_fake_pi_script_end_to_end_writes_done(tmp_path: Path) -> None:
     fake_pi = tmp_path / "fake-pi.py"
     fake_pi.write_text(
+        "#!/usr/bin/env python3\n"
         "import os, pathlib, sys\n"
         "d = pathlib.Path(os.environ['CLK_CREW_DIR'])\n"
         "d.mkdir(parents=True, exist_ok=True)\n"
@@ -83,17 +86,23 @@ def test_launch_with_fake_pi_script_end_to_end_writes_done(tmp_path: Path) -> No
     )
     fake_pi.chmod(fake_pi.stat().st_mode | stat.S_IEXEC)
 
-    backend = FakeBackend()
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    runner = FakeRunner()
+    backend = HeadlessBackend(runner=runner)
     launcher = PiLauncher(backend, command=str(fake_pi), profiles=None)
     paths = Paths(tmp_path / "project")
-    handle = launcher.launch(_task(), paths=paths)
+    handle = launcher.launch(_task(worktree=str(worktree)), paths=paths)
 
     crew = paths.root / ".clk" / "state" / "crew" / "t1"
+    deadline = time.time() + 5.0
+    while not (crew / "DONE").exists() and time.time() < deadline:
+        time.sleep(0.02)
     assert (crew / "DONE").read_text(encoding="utf-8") == "ok"
     assert "--model" in (crew / "spawn.txt").read_text(encoding="utf-8").splitlines()
     assert handle.task_id == "t1"
-    spawned = backend.spawned[-1]
-    assert spawned["task_id"] == "t1"
-    assert spawned["env"]["CLK_TASK_ID"] == "t1"
-    assert spawned["env"]["CLK_CREW_DIR"] == str(crew)
-    assert spawned["cwd"] == paths.root
+    cmd, kwargs = runner.commands[-1]
+    assert cmd == [str(fake_pi), "--model", "llmproxy/flagship__free"]
+    assert kwargs["cwd"] == str(worktree)
+    assert kwargs["env"]["CLK_TASK_ID"] == "t1"
+    assert kwargs["env"]["CLK_CREW_DIR"] == str(crew)
