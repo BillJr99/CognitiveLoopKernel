@@ -20,7 +20,7 @@ import os
 import re
 import signal
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -69,7 +69,7 @@ _USAGE_RES = [
     re.compile(r"\bcapacity\b"),
     re.compile(r"5\s*-?\s*hour"),
     re.compile(r"\bthrottl"),
-    re.compile(r"hourly|daily\s+limit"),
+    re.compile(r"(?:hourly|daily)\s+limit"),
 ]
 
 _RETRYABLE_RES = [
@@ -145,7 +145,7 @@ def _next_clock_time(hour: int, minute: int, now: float) -> float:
     current = datetime.fromtimestamp(now).astimezone()
     candidate = current.replace(hour=hour % 24, minute=minute, second=0, microsecond=0)
     if candidate.timestamp() <= now:
-        candidate = candidate.replace(day=candidate.day + 1)
+        candidate = candidate + timedelta(days=1)
     return candidate.timestamp()
 
 
@@ -221,19 +221,26 @@ class InterruptHandler:
 
     Call :meth:`handle_sigint` directly in tests — no real signal is ever
     sent here. Production installs it as the SIGINT handler for the run.
+
+    Limitation: once a provider session leader exits and is reaped, group
+    liveness is checked by numeric session/group ID; PID wraparound reuse
+    of that ID after the group empties is an accepted limitation.
     """
 
     def __init__(
         self,
         *,
         kill_pg: Optional[Callable[[int], None]] = None,
+        pgid_alive: Optional[Callable[[int], bool]] = None,
         stop_file: Optional[Path | str] = None,
     ) -> None:
         self.interrupts = 0
         self.graceful = False
         self._force = False
         self._pgids: List[int] = []
+        self._pgid_procs: Dict[int, Any] = {}
         self._kill_pg = kill_pg or self._default_kill_pg
+        self._pgid_alive = pgid_alive or self._default_pgid_alive
         self.stop_file = Path(stop_file) if stop_file is not None else None
 
     @staticmethod
@@ -241,10 +248,62 @@ class InterruptHandler:
         with contextlib.suppress(OSError, ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
 
-    def note_pgid(self, pgid: int) -> None:
-        """Remember a provider process group to kill on force-stop."""
+    @staticmethod
+    def _default_pgid_alive(pgid: int) -> bool:
+        """True when at least one live non-zombie process belongs to session/group ``pgid``."""
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+                except OSError:
+                    continue
+                rparen = stat.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                if len(fields) >= 4 and fields[0] != "Z":
+                    try:
+                        if int(fields[2]) == pgid and int(fields[3]) == pgid:
+                            return True
+                    except ValueError:
+                        continue
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+
+    def note_pgid(self, pgid: int, proc: Any = None) -> None:
+        """Remember a provider process group (and optional Popen handle) to kill on force-stop."""
         if pgid not in self._pgids:
             self._pgids.append(pgid)
+        if proc is not None:
+            self._pgid_procs[pgid] = proc
+
+    def forget_pgid(self, pgid: int) -> None:
+        """Drop a group only once no live members remain in that session/group."""
+        if self._pgid_alive(pgid):
+            return
+        if pgid in self._pgids:
+            self._pgids.remove(pgid)
+        self._pgid_procs.pop(pgid, None)
+
+    def _prune_exited_pgids(self) -> None:
+        """Drop any tracked process whose leader exited and whose session/group is now empty."""
+        for pgid, proc in list(self._pgid_procs.items()):
+            try:
+                if proc.poll() is not None and not self._pgid_alive(pgid):
+                    if pgid in self._pgids:
+                        self._pgids.remove(pgid)
+                    self._pgid_procs.pop(pgid, None)
+            except Exception:
+                continue
 
     @property
     def force_requested(self) -> bool:
@@ -259,7 +318,8 @@ class InterruptHandler:
             logger.info("overnight: interrupt received; finishing the current iteration")
             return "graceful"
         self._force = True
-        for pgid in self._pgids:
+        self._prune_exited_pgids()
+        for pgid in list(self._pgids):
             try:
                 self._kill_pg(pgid)
             except Exception as exc:  # keep killing the rest; run still ends
@@ -268,6 +328,7 @@ class InterruptHandler:
 
     def poll(self) -> Optional[str]:
         """'force' / 'graceful' / None from flags and the STOP file."""
+        self._prune_exited_pgids()
         if self._force:
             return "force"
         if self.graceful:

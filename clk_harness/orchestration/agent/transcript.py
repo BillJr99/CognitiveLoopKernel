@@ -491,6 +491,7 @@ class TranscriptMixin:
             text,
             agent_name=run.agent,
             clk_cfg=self.clk_cfg,
+            read_only=bool(extra.get("shape") == "scout"),
         )
         # Record how many file mutations actually landed (drives the no-op
         # guard even when ACTION blocks were present but all skipped).
