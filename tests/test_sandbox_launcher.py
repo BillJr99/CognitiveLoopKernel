@@ -162,3 +162,11 @@ def test_trailing_newline_name_is_rejected() -> None:
 def test_env_names_reject_invalid_names(name: str) -> None:
     with pytest.raises(SandboxLauncherError):
         build_docker_command(_cfg(), "/tmp/wt", [name], ["clk", "overnight"])
+
+
+@pytest.mark.parametrize("bad", ["", False, 0, {}])
+def test_malformed_configured_env_names_are_rejected(bad: Any) -> None:
+    runner = FakeRunner()
+    with pytest.raises(SandboxLauncherError):
+        launch(runner, _cfg(env_names=bad), "/tmp/wt", None, ["clk"])
+    assert runner.commands == []
