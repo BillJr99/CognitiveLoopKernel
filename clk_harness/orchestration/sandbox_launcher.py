@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence as _SequenceABC
 from typing import Any, Callable, List, Mapping, Optional, Sequence
 
 from ..log import get_logger
@@ -51,18 +52,42 @@ def resolve_image(cfg: Mapping[str, Any]) -> str:
     return str(_container_cfg(cfg).get("image") or DEFAULT_IMAGE)
 
 
-def _validated_env_names(names: Sequence[str]) -> List[str]:
-    """Check every provider variable name; a value or invalid name is refused."""
+def _validated_env_names(names: Sequence[Any]) -> List[str]:
+    """Check every provider variable name; a value or invalid name is refused.
+
+    The exception names the offending index, never the item, so a rejected
+    value cannot reach a traceback or the log.
+    """
     out: List[str] = []
-    for name in names:
-        text = str(name)
-        if not _ENV_NAME_RE.match(text):
+    for index, name in enumerate(names):
+        if not isinstance(name, str):
             raise SandboxLauncherError(
-                f"invalid provider variable name {text!r}: expected a bare environment "
-                "variable name (no '=' or spaces), so no value reaches the command line"
+                f"invalid provider variable at index {index}: expected a string "
+                f"environment variable name, got {type(name).__name__}"
             )
-        out.append(text)
+        if _ENV_NAME_RE.fullmatch(name) is None:
+            raise SandboxLauncherError(
+                f"invalid provider variable name at index {index}: expected a bare "
+                "environment variable name (no '=' or spaces), so no value reaches "
+                "the command line"
+            )
+        out.append(name)
     return out
+
+
+def _env_name_list(cfg: Mapping[str, Any], env_names: Optional[Sequence[str]]) -> List[str]:
+    """The provider variable names to pass, validated as a collection of strings.
+
+    A bare string is a malformed collection (it would otherwise iterate into
+    single characters); ``None`` falls back to ``overnight.container.env_names``.
+    """
+    container = _container_cfg(cfg)
+    raw = container.get("env_names") or [] if env_names is None else env_names
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, _SequenceABC):
+        raise SandboxLauncherError(
+            "provider variable names must be a sequence of strings (a bare string or scalar is not a list)"
+        )
+    return _validated_env_names(list(raw))
 
 
 def build_docker_command(
@@ -79,8 +104,7 @@ def build_docker_command(
     and the limits from ``overnight.container``, and always ``--rm``.
     """
     container = _container_cfg(cfg)
-    raw = list(env_names) if env_names is not None else list(container.get("env_names") or [])
-    names = _validated_env_names(raw)
+    names = _env_name_list(cfg, env_names)
     cmd = [
         "docker", "run", "--rm",
         "--cap-drop", "ALL",
