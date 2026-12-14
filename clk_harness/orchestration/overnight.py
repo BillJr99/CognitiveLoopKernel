@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, cast
 
 from ..config import Paths
 from ..log import get_logger
+from ..providers.base import track_spawned_processes
 from .agent import AgentRun, AgentRunner
 from .overnight_wait import (
     DEFAULT_USAGE_WAIT_S,
@@ -339,7 +340,9 @@ class OvernightRun:
             now=self.clock,
             sleep=self.sleep,
             heartbeat=self._heartbeat,
-            stop=lambda: self.interrupts.force_requested,
+            # Any stop (graceful SIGINT/STOP file as well as force) ends the
+            # wait at once; the loop honors it on the next iteration check.
+            stop=lambda: self.interrupts.poll() is not None,
         )
         return None
 
@@ -445,7 +448,10 @@ class OvernightRun:
                 previous_sigint = signal.signal(signal.SIGINT, self.interrupts.handle_sigint)
             except (ValueError, OSError, RuntimeError):
                 previous_sigint = None  # not on the main thread; STOP file still works
-            loop.run(dry_run=dry_run)
+            # Track provider process groups for the whole loop so a second
+            # interrupt (force-stop) kills the in-flight provider subtree.
+            with track_spawned_processes(self.interrupts.note_pgid):
+                loop.run(dry_run=dry_run)
         except OvernightForceStop as exc:
             reason = f"force-stopped: {exc}"
             self._write_end_state("aborted", reason)

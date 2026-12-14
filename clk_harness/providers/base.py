@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -14,6 +15,29 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..log import get_logger
+
+_spawn_state = threading.local()
+
+
+@contextlib.contextmanager
+def track_spawned_processes(notify: Callable[[int], None]):  # noqa: ANN001
+    """Route provider process groups spawned inside the block to ``notify``.
+
+    The overnight loop wraps its run in this with its interrupt handler's
+    ``note_pgid`` so a force-stop can kill the in-flight provider group.
+    Outside a tracking block provider launches behave exactly as before.
+    """
+    prev = getattr(_spawn_state, "hook", None)
+    _spawn_state.hook = notify
+    try:
+        yield notify
+    finally:
+        _spawn_state.hook = prev
+
+
+def current_spawn_hook() -> Optional[Callable[[int], None]]:
+    """The active spawn notifier, or None outside a tracking block."""
+    return getattr(_spawn_state, "hook", None)
 
 logger = get_logger(__name__)
 
@@ -120,6 +144,10 @@ def run_streaming(
 
     Returns ``(returncode, stdout, stderr)``. ``returncode`` is -1 on
     total timeout, -2 on launch failure, -3 on no-output timeout.
+
+    Inside :func:`track_spawned_processes` the child starts in its own
+    session (``start_new_session=True``) and its pid is reported to the
+    tracking hook so the tracked owner can kill exactly this subtree.
     """
     progress = on_progress or (lambda kind, msg: None)
     cmd_display = shlex.join(cmd)
@@ -164,6 +192,11 @@ def run_streaming(
     if extra_env:
         proc_env = {**os.environ, **extra_env}
 
+    # Inside a track_spawned_processes block (the overnight loop) the child
+    # gets its own session/process group so a force-stop can kill exactly
+    # the provider subtree; the pid (== pgid) is reported for that. Outside
+    # such a block launches behave exactly as before (shared group).
+    isolated = current_spawn_hook() is not None
     try:
         proc = subprocess.Popen(
             cmd,
@@ -174,10 +207,15 @@ def run_streaming(
             cwd=str(cwd) if cwd else None,
             env=proc_env,
             bufsize=1,  # line-buffered
+            start_new_session=isolated,
         )
     except FileNotFoundError as exc:
         progress("end", f"launch_failed: {exc}")
         return -2, "", str(exc)
+    if isolated:
+        hook = current_spawn_hook()
+        if hook is not None:
+            hook(proc.pid)
     progress("start", f"pid={proc.pid} cmd={cmd_display}")
 
     out_buf: List[str] = []
