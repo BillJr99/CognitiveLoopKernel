@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -332,7 +333,6 @@ def test_spawn_tracking_isolates_group_and_registers_pgid(monkeypatch: Any) -> N
 
 def test_failed_shutdown_keeps_pgid_tracked(monkeypatch: Any) -> None:
     """If shutdown fails and the child has not exited, its pgid stays tracked for force-stop."""
-    import subprocess
     import clk_harness.providers.base as provider_base
 
     class _StubbornProc(_FakeProc):
