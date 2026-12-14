@@ -126,5 +126,8 @@ def resolve_profile(
                 except (TypeError, ValueError):
                     logger.warning("crew: ignoring bad pinned timeout_s %r", pin[field])
                     continue
+            elif not isinstance(value, str) or not value:
+                logger.warning("crew: ignoring bad pinned %s %r", field, value)
+                continue
             setattr(profile, field, value)
     return profile
