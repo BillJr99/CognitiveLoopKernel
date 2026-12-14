@@ -175,6 +175,8 @@ def test_wait_capped_then_abort(tmp_path: Path) -> None:
         evaluator=_FakeEval(ok=True),
         git=FakeGit(),
         clock=clock,
+        # Reset text is relative to the fake clock, so keep the wall with it.
+        wall_clock=clock,
         sleep=sleep.__call__,
     )
     result = run.run(dry_run=True)
@@ -373,7 +375,7 @@ def test_overnight_run_registers_provider_spawns(tmp_path: Path) -> None:
         def invoke(self, req):  # noqa: ANN001
             hook = provider_base.current_spawn_hook()
             if hook is not None:
-                hook(4242)
+                hook[0](4242)
             return super().invoke(req)
 
     provider = _SpawningProvider(_scripted(1))

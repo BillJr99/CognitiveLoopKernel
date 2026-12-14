@@ -220,6 +220,7 @@ class OvernightRun:
         evaluator: Any,
         git: Optional[OvernightGit] = None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         interrupts: Optional[InterruptHandler] = None,
     ) -> None:
@@ -229,6 +230,9 @@ class OvernightRun:
         self.evaluator = evaluator
         self.git = git if git is not None else OvernightGit(paths.root)
         self.clock = clock
+        # Wall clock (epoch seconds) for parsing absolute reset moments;
+        # ``clock`` is monotonic uptime for sleeps and elapsed time.
+        self.wall_clock = wall_clock
         self.sleep = sleep
         self._dir = paths.state / RUNS_DIRNAME / config.run_name
         self.interrupts = interrupts or InterruptHandler()
@@ -319,21 +323,23 @@ class OvernightRun:
         """Sleep to a usage reset; abort when it lies beyond max_wait_h."""
         if self.interrupts.poll() is not None:
             return None
-        now = self.clock()
+        mono_now = self.clock()
+        wall_now = self.wall_clock()
         cap_s = self.config.max_wait_h * 3600
-        reset = parse_reset(err, now)
-        if reset is not None and reset - now > cap_s:
+        reset = parse_reset(err, wall_now)
+        if reset is not None and reset - wall_now > cap_s:
             self._stop = (
                 f"usage reset is beyond max_wait_h "
                 f"({self.config.max_wait_h}h); aborting"
             )
             return "stop"
-        target = min(reset, now + cap_s) if reset is not None else now + min(
+        wait_s = min(reset - wall_now, cap_s) if reset is not None else min(
             DEFAULT_USAGE_WAIT_S, cap_s
         )
+        target = mono_now + max(wait_s, 0.0)
         logger.info(
             "overnight: usage limit; waiting until reset (%.0fs)",
-            target - now,
+            target - mono_now,
         )
         wait_until(
             target,
@@ -450,7 +456,11 @@ class OvernightRun:
                 previous_sigint = None  # not on the main thread; STOP file still works
             # Track provider process groups for the whole loop so a second
             # interrupt (force-stop) kills the in-flight provider subtree.
-            with track_spawned_processes(self.interrupts.note_pgid):
+            # Groups are forgotten as their child exits, so killpg never
+            # sees a recycled pid.
+            with track_spawned_processes(
+                self.interrupts.note_pgid, self.interrupts.forget_pgid
+            ):
                 loop.run(dry_run=dry_run)
         except OvernightForceStop as exc:
             reason = f"force-stopped: {exc}"

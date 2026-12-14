@@ -20,7 +20,7 @@ import os
 import re
 import signal
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -69,7 +69,7 @@ _USAGE_RES = [
     re.compile(r"\bcapacity\b"),
     re.compile(r"5\s*-?\s*hour"),
     re.compile(r"\bthrottl"),
-    re.compile(r"hourly|daily\s+limit"),
+    re.compile(r"(?:hourly|daily)\s+limit"),
 ]
 
 _RETRYABLE_RES = [
@@ -145,7 +145,7 @@ def _next_clock_time(hour: int, minute: int, now: float) -> float:
     current = datetime.fromtimestamp(now).astimezone()
     candidate = current.replace(hour=hour % 24, minute=minute, second=0, microsecond=0)
     if candidate.timestamp() <= now:
-        candidate = candidate.replace(day=candidate.day + 1)
+        candidate = candidate + timedelta(days=1)
     return candidate.timestamp()
 
 
@@ -245,6 +245,11 @@ class InterruptHandler:
         """Remember a provider process group to kill on force-stop."""
         if pgid not in self._pgids:
             self._pgids.append(pgid)
+
+    def forget_pgid(self, pgid: int) -> None:
+        """Drop a reaped group so a later force-stop cannot kill a recycled PID."""
+        if pgid in self._pgids:
+            self._pgids.remove(pgid)
 
     @property
     def force_requested(self) -> bool:
