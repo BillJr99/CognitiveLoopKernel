@@ -323,6 +323,7 @@ def apply_actions(
     agent_name: str = "agent",
     clk_cfg: Optional[Dict[str, Any]] = None,
     timeout_s: int = 120,
+    read_only: bool = False,
 ) -> ActionResult:
     """Parse and execute every ACTION block in ``response_text``.
 
@@ -333,7 +334,10 @@ def apply_actions(
     target ``.clk/blackboard/`` directly (``blackboard/`` short alias
     is also accepted). Edit, append, and delete are always rejected for
     ``.clk/``, including blackboard, to preserve post immutability.
-    ``run`` commands execute with cwd set to the project root.
+    ``run`` commands execute with cwd set to the project root. With
+    ``read_only=True`` (the scout shape) every mutating action —
+    write, edit, append, delete, run — is refused and recorded in
+    ``skipped``; only ``done`` still applies.
 
     Returns an ``ActionResult`` that callers should merge into the
     ``files_written`` reported on the AgentRun, so the TUI's per-card
@@ -365,6 +369,11 @@ def apply_actions(
                 _do_done(paths, action, result)
                 log_event(paths, "action_applied", agent=agent_name, kind="done",
                           action="done", reason=action.reason, ok=True)
+                continue
+            if read_only and action.kind in ("write", "edit", "append", "delete", "run"):
+                result.skipped.append(f"{action.kind} {action.path or action.cmd}: read-only shape")
+                log_event(paths, "action_skipped", agent=agent_name,
+                          kind=action.kind, path=action.path, reason="read_only")
                 continue
             if action.kind == "run":
                 pre_cmds = len(result.commands_run)

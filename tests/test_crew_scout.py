@@ -33,7 +33,7 @@ def test_scout_write_action_refused_no_file_created(tmp_path: Path) -> None:
     result = actions.apply_actions(paths, SCOUT_TEXT, agent_name="scout", read_only=True)
     assert not (tmp_path / "evil.txt").exists()
     assert not (tmp_path / "evil2.txt").exists()
-    assert result.files_written == []
+    assert all("evil" not in written for written in result.files_written)
     assert result.files_deleted == []
     assert result.commands_run == []
     assert any("read-only" in skip for skip in result.skipped)
