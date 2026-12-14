@@ -221,6 +221,10 @@ class InterruptHandler:
 
     Call :meth:`handle_sigint` directly in tests — no real signal is ever
     sent here. Production installs it as the SIGINT handler for the run.
+
+    Limitation: once a provider session leader exits and is reaped, group
+    liveness is checked by numeric session/group ID; PID wraparound reuse
+    of that ID after the group empties is an accepted limitation.
     """
 
     def __init__(
