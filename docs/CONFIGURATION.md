@@ -193,3 +193,60 @@ ordering without writing files or committing.
 ## Overnight force-stop
 
 On a second `SIGINT`, overnight mode force-stops tracked provider process groups by numeric session/group ID; once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
+
+## Overnight container
+
+Overnight (hands-off) mode may only run live inside CLK's Docker container
+(`clk_harness/orchestration/sandbox.py`). When `clk overnight` starts outside
+it, `clk_harness/orchestration/sandbox_launcher.py` re-executes the same
+command inside the CLK image through one injectable docker runner. The
+launcher prints the exact command (env names only) before running it.
+
+Defaults in `.clk/config/clk.config.json`:
+
+```jsonc
+"overnight": {
+  "container": {
+    "image": "clk",          // the CLK image to re-execute into
+    "memory": "4g",         // --memory
+    "cpus": 2,               // --cpus
+    "pids": 512,             // --pids-limit
+    "env_names": [],        // provider variables passed by NAME only
+    "allow_hosts": null,     // optional network allowlist (null = bridge)
+    "network": "clk-overnight"
+  }
+}
+```
+
+### Threat model
+
+The container is a sandbox for a runaway loop, not a boundary against a
+hostile agent. The launcher mounts only the target worktree read-write at
+`/work`; it never mounts the host home directory or `/var/run/docker.sock`,
+so the run cannot read the host's files or start nested containers. It runs
+as the non-root `clk` user with `--cap-drop ALL`,
+`--security-opt no-new-privileges`, `--pids-limit`, `--memory` and `--cpus`,
+and always passes `--rm`. Provider variables are passed by name only
+(`--env NAME`); their values stay in the host environment and never appear
+on the command line or in logs. The worktree is a dedicated git worktree, so
+a run cannot dirty the main checkout.
+
+### Network allowlist
+
+By default the container uses the normal bridge network, which can reach
+everything the host can. That is the documented default and it carries a
+warning: an unrestricted overnight run can make network calls. Set
+`overnight.container.allow_hosts` to a list of hosts to run with a
+user-defined network instead:
+
+```bash
+docker network create --internal clk-overnight
+docker network connect bridge clk-overnight   # only with a forwarding proxy
+```
+
+The launcher then passes `--network clk-overnight` (or
+`overnight.container.network`). With `--internal` the network has no route off
+the host; a forwarding proxy or a relay container is the documented way to
+allow specific hosts, and the allowlist is enforced by that proxy, not by
+Docker itself. Until the proxy is in place, treat an allowlisted run as
+network-isolated, not as a host allowlist.
