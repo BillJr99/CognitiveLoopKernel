@@ -228,8 +228,12 @@ class HeadlessBackend(Backend):
             )
             with contextlib.suppress(OSError):
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            try:
                 proc.wait(timeout=KILL_GRACE_S)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise BackendError(
+                    f"headless kill of {handle.task_id} did not reap the child: {exc}"
+                ) from exc
         self._procs.pop(pid, None)
         logger.info("crew: headless killed %s", handle.task_id)
 
