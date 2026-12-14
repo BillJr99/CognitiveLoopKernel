@@ -28,9 +28,11 @@ from ...config import Paths, load_json, save_json
 from ...log import get_logger
 from .shapes import parse_decisions
 from .state import (
+    MARK_DEAD,
     STATUS_DEAD,
     STATUS_LOG,
     STATUS_OPEN,
+    CrewTask,
     crew_dir,
     fold_status,
     list_tasks,
@@ -83,7 +85,9 @@ class Mode:
         return {"quiet": self.quiet, "afk": self.afk}
 
     @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "Mode":
+    def from_dict(cls, raw: Any) -> "Mode":
+        if not isinstance(raw, dict):
+            return cls()
         return cls(
             quiet=bool(raw.get("quiet", False)),
             afk=bool(raw.get("afk", False)),
@@ -158,10 +162,15 @@ def _last_status(paths: Paths, task_id: str) -> Dict[str, str]:
     return {"ts": "", "marker": "", "text": ""}
 
 
-def _needs_reason(status: str, reasons: List[str], last: Dict[str, str]) -> str:
+def _is_dead(status: str, task: CrewTask) -> bool:
+    """True for a reconciled dead task: the ``status.log`` marker or the ``meta.json`` status."""
+    return status == MARK_DEAD or task.status == STATUS_DEAD
+
+
+def _needs_reason(status: str, reasons: List[str], last: Dict[str, str], dead: bool) -> str:
     if status == "BLOCKED":
         return last.get("text") or "blocked"
-    if status == STATUS_DEAD:
+    if dead:
         return "no live backend"
     return "; ".join(reasons)
 
@@ -184,6 +193,7 @@ def bearings(paths: Paths) -> Bearings:
         reasons = [str(reason) for reason in folded.get("open_decisions") or []]
         last = _last_status(paths, task.id)
         title = task.title or task.id
+        dead = _is_dead(status, task)
 
         fleet.append(
             {
@@ -196,13 +206,13 @@ def bearings(paths: Paths) -> Bearings:
             }
         )
 
-        if status == "BLOCKED" or status == STATUS_DEAD or reasons:
+        if status == "BLOCKED" or dead or reasons:
             needs_you.append(
                 {
                     "id": task.id,
                     "title": title,
-                    "reason": _needs_reason(status, reasons, last),
-                    "impact": IMPACT_BLOCKED if status in ("BLOCKED", STATUS_DEAD) else IMPACT_NEEDS_DECISION,
+                    "reason": _needs_reason(status, reasons, last, dead),
+                    "impact": IMPACT_BLOCKED if status == "BLOCKED" or dead else IMPACT_NEEDS_DECISION,
                 }
             )
         elif status == "DONE":
@@ -322,7 +332,8 @@ def open_decisions(paths: Paths) -> List[Dict[str, Any]]:
     blocked > needs-decision > scout questions. A blocked task is one
     whose newest marker is ``BLOCKED``; a needs-decision task still has a
     ``NEEDS_DECISION`` reason no ``DECISION_MADE`` closed; a scout's open
-    questions are the bullets in its report's Decisions section.
+    questions are the bullets in its report's Decisions section, read for a
+    finished (``DONE``) scout too. Dead tasks are skipped.
     """
     entries: List[Dict[str, Any]] = []
     for task in list_tasks(paths):
@@ -331,7 +342,7 @@ def open_decisions(paths: Paths) -> List[Dict[str, Any]]:
         reasons = [str(reason) for reason in folded.get("open_decisions") or []]
         title = task.title or task.id
 
-        if status in ("DONE", STATUS_DEAD):
+        if _is_dead(status, task):
             continue
         if status == "BLOCKED":
             entries.append(
@@ -342,7 +353,8 @@ def open_decisions(paths: Paths) -> List[Dict[str, Any]]:
                     "text": _last_status(paths, task.id).get("text") or "blocked",
                 }
             )
-        elif reasons:
+            continue
+        if reasons:
             entries.append(
                 {
                     "impact": IMPACT_NEEDS_DECISION,
@@ -351,7 +363,8 @@ def open_decisions(paths: Paths) -> List[Dict[str, Any]]:
                     "text": "; ".join(reasons),
                 }
             )
-        elif task.shape == "scout":
+            continue
+        if task.shape == "scout":
             report = task_dir(paths, task.id) / REPORT_FILE
             try:
                 text = report.read_text(encoding="utf-8")
