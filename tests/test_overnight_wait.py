@@ -14,17 +14,17 @@ import pytest
 from clk_harness.config import DEFAULT_CLK_CONFIG, Paths
 from clk_harness.orchestration.agent.runner import AgentRunner
 from clk_harness.orchestration.overnight import OvernightConfig, OvernightRun, load_end_state
-from clk_harness.orchestration.sandbox import (
-    SandboxRefused,
-    in_container,
-    require_container,
-)
 from clk_harness.orchestration.overnight_wait import (
     InterruptHandler,
     OvernightForceStop,
     classify_error,
     parse_reset,
     wait_until,
+)
+from clk_harness.orchestration.sandbox import (
+    SandboxRefused,
+    in_container,
+    require_container,
 )
 from clk_harness.providers.base import AgentResponse
 
