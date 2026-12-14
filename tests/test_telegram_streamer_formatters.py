@@ -7,11 +7,9 @@ cases, tail's generator and zero-n edges, and load_allowlist's per-source and de
 No network, no tmux, no model call.
 """
 
-import asyncio
-
-from clk_harness.integrations.telegram.auth import is_allowed, load_allowlist, _parse_ids
+from clk_harness.integrations.telegram.auth import _parse_ids, is_allowed, load_allowlist
 from clk_harness.integrations.telegram.formatters import TELEGRAM_MAX, chunk, code_block, redact_token, tail
-from clk_harness.integrations.telegram.streamer import Coalescer, format_event, INTERESTING_EVENTS
+from clk_harness.integrations.telegram.streamer import INTERESTING_EVENTS, Coalescer, format_event
 
 
 # ---- format_event: the fallbacks ---------------------------------------------------------------
