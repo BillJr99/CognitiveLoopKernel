@@ -353,8 +353,7 @@ def open_decisions(paths: Paths) -> List[Dict[str, Any]]:
                     "text": _last_status(paths, task.id).get("text") or "blocked",
                 }
             )
-            continue
-        if reasons:
+        elif reasons:
             entries.append(
                 {
                     "impact": IMPACT_NEEDS_DECISION,
@@ -363,7 +362,6 @@ def open_decisions(paths: Paths) -> List[Dict[str, Any]]:
                     "text": "; ".join(reasons),
                 }
             )
-            continue
         if task.shape == "scout":
             report = task_dir(paths, task.id) / REPORT_FILE
             try:
