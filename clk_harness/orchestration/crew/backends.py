@@ -30,6 +30,21 @@ logger = get_logger(__name__)
 #: Log lines kept by a tail read.
 TAIL_LINES = 50
 
+#: Seconds to wait for SIGTERM before escalating to SIGKILL in kill().
+KILL_GRACE_S = 5.0
+
+
+def _safe_task_id(task_id: str) -> bool:
+    """Whether ``task_id`` is safe to use as a log file stem."""
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    return (
+        Path(task_id).name == task_id
+        and "/" not in task_id
+        and "\\" not in task_id
+        and "\x00" not in task_id
+    )
+
 
 class BackendError(Exception):
     """A backend operation failed."""
@@ -117,6 +132,8 @@ class HeadlessBackend(Backend):
         cwd: Path | str,
         env: Optional[Dict[str, str]] = None,
     ) -> BackendHandle:
+        if not _safe_task_id(task_id):
+            raise BackendError(f"headless: refusing unsafe task_id {task_id!r}")
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log = self.log_dir / f"{task_id}.log"
         merged = dict(os.environ)
@@ -193,13 +210,37 @@ class HeadlessBackend(Backend):
         pid = proc.pid if proc is not None else handle.pid
         if pid is None:
             return
+        if proc is None:
+            self._kill_group(pid, handle.task_id)
+            self._procs.pop(pid, None)
+            logger.info("crew: headless killed %s", handle.task_id)
+            return
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stdin.close()
+        self._kill_group(pid, handle.task_id)
+        try:
+            proc.wait(timeout=KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "crew: headless %s ignored SIGTERM, sending SIGKILL", handle.task_id
+            )
+            with contextlib.suppress(OSError):
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                proc.wait(timeout=KILL_GRACE_S)
+        self._procs.pop(pid, None)
+        logger.info("crew: headless killed %s", handle.task_id)
+
+    @staticmethod
+    def _kill_group(pid: int, task_id: str) -> None:
+        """Best-effort SIGTERM to a process group; missing groups are fine."""
         try:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
         except OSError as exc:
-            raise BackendError(f"headless kill of {handle.task_id} failed: {exc}") from exc
-        self._procs.pop(pid, None)
-        logger.info("crew: headless killed %s", handle.task_id)
+            raise BackendError(f"headless kill of {task_id} failed: {exc}") from exc
 
 
 class TmuxBackend(Backend):
@@ -249,7 +290,7 @@ class TmuxBackend(Backend):
                 text=True,
                 check=True,
             )
-        except OSError as exc:
+        except (OSError, subprocess.CalledProcessError) as exc:
             raise BackendError(f"tmux spawn failed: {exc}") from exc
         logger.info("crew: tmux spawned %s in %s", task_id, self.session)
         return BackendHandle(kind=self.kind, task_id=task_id, target=self._target(task_id))
@@ -270,12 +311,18 @@ class TmuxBackend(Backend):
             raise BackendError(f"tmux task {handle.task_id} has no window")
         try:
             self.runner.run(
-                ["tmux", "send-keys", "-t", handle.target, text, "Enter"],
+                ["tmux", "send-keys", "-t", handle.target, "-l", "--", text],
                 capture_output=True,
                 text=True,
                 check=True,
             )
-        except OSError as exc:
+            self.runner.run(
+                ["tmux", "send-keys", "-t", handle.target, "Enter"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
             raise BackendError(f"tmux send to {handle.task_id} failed: {exc}") from exc
 
     def capture_tail(self, handle: BackendHandle) -> str:
@@ -339,7 +386,7 @@ class HerdrBackend(Backend):
                 text=True,
                 check=True,
             )
-        except OSError as exc:
+        except (OSError, subprocess.CalledProcessError) as exc:
             raise BackendError(f"herdr spawn failed: {exc}") from exc
         logger.info("crew: herdr spawned %s", task_id)
         return BackendHandle(kind=self.kind, task_id=task_id, target=task_id)
@@ -361,7 +408,7 @@ class HerdrBackend(Backend):
                 text=True,
                 check=True,
             )
-        except OSError as exc:
+        except (OSError, subprocess.CalledProcessError) as exc:
             raise BackendError(f"herdr send to {handle.task_id} failed: {exc}") from exc
 
     def capture_tail(self, handle: BackendHandle) -> str:

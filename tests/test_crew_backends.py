@@ -186,7 +186,9 @@ def test_herdr_adapter_command_shape() -> None:
 
 
 def test_headless_kill_reaps_closes_stdin_and_pops(tmp_path: Path) -> None:
-    runner = FakeRunner()
+    FakePopen._next_pid = 2**30  # no such pid: the ps fallback must agree
+    ps_probe = ("ps", "-p", str(2**30 + 1))
+    runner = FakeRunner(run_map={ps_probe: (1, "", "")})
     backend = HeadlessBackend(log_dir=tmp_path, runner=runner)
     handle = backend.spawn("t1", ["sleep", "60"], tmp_path, {})
     proc = runner.popens[0]
