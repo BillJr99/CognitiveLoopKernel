@@ -208,8 +208,12 @@ class MissionRunner:
         # phase falls through to its normal engine exactly as before. The merge gate is the
         # mission's own evaluator on the slice worktree; a conflict dispatches the slice back
         # through the agent runner, then falls back to running it serially on the merged tree.
+        crew_cfg = (getattr(self.runner, "clk_cfg", None) or {}).get("crew") or {}
         self.crew = CrewRunner(
             self.paths, self.runner,
+            enabled=bool(crew_cfg.get("enabled", True)),
+            auto_split=bool(crew_cfg.get("auto_split", True)),
+            max_parallel=int(crew_cfg.get("max_parallel", 3)),
             gauntlet=self._crew_gauntlet,
             repair=self._crew_repair,
             serial=self._crew_serial,
@@ -455,9 +459,10 @@ class MissionRunner:
                 return []
         # default: workflow engine. A disjoint CREW plan takes over the phase; otherwise today's
         # behaviour is unchanged.
-        crew_results = self.crew.maybe_run(phase)
-        if crew_results is not None:
-            return list(crew_results)
+        if not dry_run:
+            crew_results = self.crew.maybe_run(phase)
+            if crew_results is not None:
+                return list(crew_results)
         wf_name = phase.workflow or phase.id
         wf_path = self.paths.workflows / f"{wf_name}.yaml"
         if not wf_path.exists():

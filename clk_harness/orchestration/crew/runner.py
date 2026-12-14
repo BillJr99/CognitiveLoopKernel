@@ -62,7 +62,9 @@ def _expand_files(files: List[Any], root: Optional[Path]) -> set:
         if matches:
             out.update(os.path.normpath(match) for match in matches)
         else:
-            out.add(os.path.normpath(text))
+            # Normalize a literal path against the same root as the glob matches, so a literal and
+            # a glob that resolves to the same file compare equal.
+            out.add(os.path.normpath(str(root / text)) if root is not None else os.path.normpath(text))
     return out
 
 
@@ -77,6 +79,8 @@ def split_check(plan: Optional[Dict[str, Any]], root: Optional[Path] = None) -> 
         return "single"
     sets: List[set] = []
     for slice_spec in slices:
+        if slice_spec.get("depends_on"):
+            return "single"
         files = slice_spec.get("files") or []
         if not files:
             return "single"
@@ -177,6 +181,9 @@ class CrewRunner:
     def _launch_and_wait(self, task: Any) -> bool:
         if self.launcher is None:
             self._headless(task)
+            # The headless fallback runs to completion; mark it done so this poll returns instead of
+            # waiting out the timeout for a marker the fallback never writes.
+            (task_dir(self.paths, task.id) / "DONE").write_text("done\n", encoding="utf-8")
         else:
             self.launcher.launch(task, backend=self.backend, paths=self.paths)
         deadline = self.clock() + self.timeout
@@ -215,8 +222,18 @@ class CrewRunner:
                 self._git(["merge", "--no-ff", f"clk/{task.id}", "-m", f"[crew] {task.id}: {task.title}"])
             except MergeConflict as exc:
                 logger.warning("crew: merge of %s conflicted: %s", task.id, exc)
+                # Leave the main repo clean before a repair or the serial fallback.
+                self._abort_merge()
                 if self.repair is not None:
                     self.repair(task)
+                    try:
+                        self._git(["merge", "--no-ff", f"clk/{task.id}",
+                                   "-m", f"[crew] {task.id}: {task.title}"])
+                    except MergeConflict:
+                        self._abort_merge()
+                    else:
+                        append_status(self.paths, task.id, "MERGED", task.title)
+                        return "merged"
                 if self.serial is not None:
                     append_status(self.paths, task.id, "SERIAL", "conflict fell back to serial")
                     return self.serial(task)
@@ -224,6 +241,13 @@ class CrewRunner:
                 return "failed"
             append_status(self.paths, task.id, "MERGED", task.title)
             return "merged"
+
+    def _abort_merge(self) -> None:
+        """Best-effort `git merge --abort`; a failed abort is ignored."""
+        try:
+            self._git(["merge", "--abort"])
+        except MergeConflict:
+            pass
 
     def _git(self, args: List[str]) -> str:
         try:
