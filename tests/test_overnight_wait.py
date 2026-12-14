@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -413,6 +416,34 @@ def test_delayed_exit_prunes_surviving_pgid_before_force_stop(monkeypatch: Any) 
     with pytest.raises(OvernightForceStop):
         handler.handle_sigint()
     assert killed == []
+
+
+def test_force_stop_kills_surviving_descendant_after_leader_exits() -> None:
+    """When a session leader exits between interrupts while a descendant still runs, force-stop kills its group."""
+    leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])",
+        ],
+        start_new_session=True,
+    )
+    try:
+        leader.wait(timeout=5)
+        assert leader.poll() == 0
+        killed: List[int] = []
+        handler = InterruptHandler(kill_pg=killed.append)
+        handler.note_pgid(leader.pid, leader)
+        # No intervening handler.poll(); second interrupt must still signal the live descendant's group.
+        assert handler.handle_sigint() == "graceful"
+        with pytest.raises(OvernightForceStop):
+            handler.handle_sigint()
+        assert killed == [leader.pid]
+    finally:
+        try:
+            os.killpg(leader.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def test_next_clock_time_month_end() -> None:
