@@ -365,6 +365,56 @@ def test_failed_shutdown_keeps_pgid_tracked(monkeypatch: Any) -> None:
     assert handler._pgids == [4242]
 
 
+def test_delayed_exit_prunes_surviving_pgid_before_force_stop(monkeypatch: Any) -> None:
+    """A surviving child whose exit arrives later is pruned before force-stop can signal a recycled PID."""
+    import clk_harness.providers.base as provider_base
+
+    class _DelayedExitProc(_FakeProc):
+        def __init__(self, pid: int = 4242) -> None:
+            super().__init__(pid=pid)
+            self.exit_code: int | None = None
+
+        def poll(self) -> int | None:
+            return self.exit_code
+
+        def kill(self) -> None:
+            raise PermissionError("cannot kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired(cmd=["sleep"], timeout=timeout or 1)
+
+    proc = _DelayedExitProc(pid=4242)
+    t = {"v": 0.0}
+
+    def _fake_mono() -> float:
+        t["v"] += 10.0
+        return t["v"]
+
+    monkeypatch.setattr(provider_base.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(provider_base.time, "monotonic", _fake_mono)
+    monkeypatch.setattr(provider_base.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(provider_base.os, "killpg", lambda _p, _s: (_ for _ in ()).throw(PermissionError("denied")))
+
+    killed: List[int] = []
+    handler = InterruptHandler(kill_pg=killed.append)
+    with provider_base.track_spawned_processes(handler.note_pgid, handler.forget_pgid):
+        rc, _out, _err = provider_base.run_streaming(
+            ["sleep", "99"], stdin_text=None, timeout_s=5
+        )
+    assert rc == -1
+    # Still alive right after run_streaming returns: kept tracked.
+    assert handler._pgids == [4242]
+
+    # Child exits later: poll + force-stop must prune it and never signal 4242.
+    proc.exit_code = 0
+    assert handler.poll() is None
+    assert handler._pgids == []
+    assert handler.handle_sigint() == "graceful"
+    with pytest.raises(OvernightForceStop):
+        handler.handle_sigint()
+    assert killed == []
+
+
 def test_next_clock_time_month_end() -> None:
     """Clock-time resets rolling past midnight work on the last day of a month."""
     from clk_harness.orchestration.overnight_wait import _next_clock_time
