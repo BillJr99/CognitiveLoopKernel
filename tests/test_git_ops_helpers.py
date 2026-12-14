@@ -4,12 +4,17 @@ Real temporary repositories, local only. No network, no pushing, no model calls.
 """
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from clk_harness import git_ops
+
+# The precheck container is python:3.12-slim, which has no git. The real-repo tests
+# skip there; the pure checks and the have_git probes still run.
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
 
 def run(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -34,8 +39,8 @@ def commit(root: Path, name: str, text: str, message: str) -> str:
     return run(root, "rev-parse", "HEAD").stdout.strip()
 
 
-def test_have_git_finds_the_binary():
-    assert git_ops.have_git() is True
+def test_have_git_matches_which():
+    assert git_ops.have_git() == (shutil.which("git") is not None)
 
 
 def test_have_git_false_when_which_finds_nothing(monkeypatch):
@@ -43,6 +48,7 @@ def test_have_git_false_when_which_finds_nothing(monkeypatch):
     assert git_ops.have_git() is False
 
 
+@needs_git
 def test_status_porcelain_clean_dirty_and_untracked(repo: Path):
     assert git_ops.status_porcelain(repo) == ""
     (repo / "a.txt").write_text("one\n", encoding="utf-8")
@@ -57,6 +63,7 @@ def test_status_porcelain_outside_a_repo_is_empty(tmp_path: Path):
     assert git_ops.status_porcelain(tmp_path) == ""
 
 
+@needs_git
 def test_has_remote(repo: Path):
     assert git_ops.has_remote(repo) is False
     run(repo, "remote", "add", "origin", "file:///tmp/clk-no-such-remote.git")
@@ -68,11 +75,13 @@ def test_has_remote_outside_a_repo_is_false(tmp_path: Path):
     assert git_ops.has_remote(tmp_path) is False
 
 
+@needs_git
 def test_commits_ahead_without_an_upstream_is_zero(repo: Path):
     commit(repo, "a.txt", "one\n", "add a")
     assert git_ops.commits_ahead(repo) == 0
 
 
+@needs_git
 def test_commits_ahead_counts_local_commits(repo: Path):
     base = commit(repo, "a.txt", "one\n", "base")
     run(repo, "remote", "add", "origin", "file:///tmp/clk-no-such-remote.git")
@@ -86,6 +95,7 @@ def test_commits_ahead_counts_local_commits(repo: Path):
     assert git_ops.commits_ahead(repo) == 0
 
 
+@needs_git
 def test_changed_files_since_lists_the_diff(repo: Path):
     base = commit(repo, "a.txt", "one\n", "base")
     (repo / "a.txt").write_text("changed\n", encoding="utf-8")
@@ -95,6 +105,7 @@ def test_changed_files_since_lists_the_diff(repo: Path):
     assert set(git_ops.changed_files_since(repo, base)) == {"a.txt", "b.txt"}
 
 
+@needs_git
 def test_changed_files_since_a_missing_ref_is_empty(repo: Path):
     commit(repo, "a.txt", "one\n", "base")
     assert git_ops.changed_files_since(repo, "0" * 40) == []
@@ -107,6 +118,7 @@ def test_filter_internal():
         assert git_ops._filter_internal(path) is False
 
 
+@needs_git
 def test_ensure_local_identity_sets_defaults(tmp_path: Path):
     root = tmp_path / "fresh"
     root.mkdir()
@@ -119,6 +131,7 @@ def test_ensure_local_identity_sets_defaults(tmp_path: Path):
     assert run(root, "config", "user.email").stdout.strip() == "clk@local.invalid"
 
 
+@needs_git
 def test_ensure_local_identity_keeps_existing_values(repo: Path):
     run(repo, "config", "user.name", "Custom Name")
     run(repo, "config", "user.email", "custom@local.invalid")
