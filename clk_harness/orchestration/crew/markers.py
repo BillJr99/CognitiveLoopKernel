@@ -131,9 +131,15 @@ def _latest_entry(paths: Paths, task_id: str) -> Optional[Tuple[str, str]]:
         logger.warning("crew: cannot read %s: %s", path, exc)
         return None
     for line in reversed(content.splitlines()):
-        parts = line.split(None, 2)
-        if len(parts) >= 2 and _MARKER_LINE_RE.match(parts[1]):
-            return parts[1], parts[2] if len(parts) > 2 else ""
+        # Split on the two literal space delimiters append_status writes
+        # (``<ts> <MARKER>[ <note>]``), so a note's own leading spaces
+        # survive the round trip and dedup keeps working for them.
+        _, sep, rest = line.partition(" ")
+        if not sep:
+            continue
+        marker, sep2, note = rest.partition(" ")
+        if _MARKER_LINE_RE.match(marker):
+            return marker, note if sep2 else ""
     return None
 
 

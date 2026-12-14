@@ -145,11 +145,11 @@ def test_write_marker_removes_tmp_on_replace_failure(tmp_path: Path, monkeypatch
     assert leftovers == []
 
 
-def test_no_personal_name_in_markers(tmp_path: Path) -> None:
+def test_neutral_operator_wording_in_markers(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     task = _task(paths)
-    assert "Bill" not in instructions_text(task)
-    assert "Bill" not in (markers.__doc__ or "")
+    assert "call from the operator" in instructions_text(task)
+    assert "call from the operator" in (markers.__doc__ or "")
 
 
 def test_marker_atomic_write(tmp_path: Path, monkeypatch) -> None:
