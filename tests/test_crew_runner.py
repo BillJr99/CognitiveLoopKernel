@@ -231,3 +231,76 @@ def test_disabled_flag_is_todays_behavior(repo: Path) -> None:
         {"id": "alpha", "objective": "a", "files": ["a.txt"]},
         {"id": "beta", "objective": "b", "files": ["b.txt"]},
     ]}, repo) == "crew"
+
+
+# ---- fix-round-1 findings ------------------------------------------------------------------------
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_glob_overlap_falls_back_single(repo: Path) -> None:
+    paths = _paths(repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    r = _runner(repo, paths, FakeLauncher(repo, paths))
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["src/*.py"]},
+        {"id": "beta", "objective": "beta", "files": ["src/a.py"]},
+    ])
+    assert r.maybe_run() is None
+    assert not (repo / "alpha.txt").exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_timeout_does_not_merge(repo: Path) -> None:
+    paths = _paths(repo)
+
+    class NoDone(FakeLauncher):
+        def launch(self, task, *, backend, paths=None, brief_path=None, policy=None):  # noqa: ANN001
+            backend.spawn(task.id, ["python", "-c", "pass"], task.worktree, {})
+            return backend.handles[task.id]
+
+    r = _runner(repo, paths, NoDone(repo, paths), timeout=0.05)
+    _write_plan(paths, [{"id": "alpha", "objective": "alpha", "files": ["a.txt"]}])
+    assert r.run(r._load_plan()) == ["timeout"]
+    assert not (repo / "alpha.txt").exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_no_launcher_uses_headless_fallback(repo: Path) -> None:
+    paths = _paths(repo)
+    launched: list = []
+
+    def headless(worktree, objective):  # noqa: ANN001
+        launched.append(objective)
+        (Path(worktree) / "alpha.txt").write_text("alpha\n", encoding="utf-8")
+        _git(Path(worktree), "add", ".")
+        _git(Path(worktree), "commit", "-m", "headless")
+        (paths.state / "crew" / "alpha" / "DONE").write_text("done\n", encoding="utf-8")
+
+    r = runner.CrewRunner(paths, None, launcher=None, backend=FakeBackend(), headless=headless,
+                          gauntlet=lambda wt: [])
+    _write_plan(paths, [{"id": "alpha", "objective": "alpha", "files": ["a.txt"]}])
+    assert r.run(r._load_plan()) == ["merged"]
+    assert launched == ["alpha"]
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_run_rechecks_overlapping_plan(repo: Path) -> None:
+    paths = _paths(repo)
+    launcher = FakeLauncher(repo, paths)
+    r = _runner(repo, paths, launcher)
+    plan = {"slices": [
+        {"id": "alpha", "objective": "alpha", "files": ["same.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["same.txt"]},
+    ]}
+    assert r.run(plan) is None
+    assert launcher.max_active == 0
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_mission_wires_gauntlet_repair_serial(repo: Path) -> None:
+    from clk_harness.orchestration.mission import MissionRunner
+
+    m = MissionRunner(_paths(repo), object(), object())
+    assert m.crew.gauntlet is not None
+    assert m.crew.repair is not None
+    assert m.crew.serial is not None
