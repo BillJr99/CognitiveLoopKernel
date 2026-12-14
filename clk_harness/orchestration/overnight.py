@@ -19,6 +19,7 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -28,7 +29,21 @@ from typing import Any, Callable, Dict, List, Optional, cast
 
 from ..config import Paths
 from ..log import get_logger
+from ..providers.base import track_spawned_processes
 from .agent import AgentRun, AgentRunner
+from .overnight_wait import (
+    DEFAULT_USAGE_WAIT_S,
+    PERMANENT,
+    RETRY_BASE_S,
+    RETRY_CAP_S,
+    RETRYABLE,
+    USAGE_LIMIT,
+    InterruptHandler,
+    OvernightForceStop,
+    classify_error,
+    parse_reset,
+    wait_until,
+)
 from .ralph_loop import IterationOutcome, RalphLoop
 
 logger = get_logger(__name__)
@@ -56,6 +71,8 @@ class OvernightConfig:
     max_tokens: int = 200_000
     max_hours: float = 8.0
     max_consecutive_failures: int = 3
+    max_wait_h: float = 8.0
+    stop_file: Optional[str] = None
 
 
 @dataclass
@@ -139,11 +156,17 @@ class OvernightGit:
 
 
 class _CountingRunner:
-    """Wraps a runner and sums reported ``total_tokens`` per dispatch."""
+    """Wraps a runner: sums ``total_tokens`` and keeps the latest error."""
 
     def __init__(self, inner: Any, on_tokens: Callable[[int], None]) -> None:
         self._inner = inner
         self._on_tokens = on_tokens
+        self._last_error = ""
+
+    def take_last_error(self) -> str:
+        """The latest failed response's error text, cleared on read."""
+        err, self._last_error = self._last_error, ""
+        return err
 
     def run(
         self,
@@ -154,13 +177,18 @@ class _CountingRunner:
         dry_run: Optional[bool] = None,
     ) -> AgentRun:
         result = self._inner.run(agent_name, objective, extra=extra, dry_run=dry_run)
-        usage = getattr(getattr(result, "response", None), "usage", None) or {}
+        response = getattr(result, "response", None)
+        usage = getattr(response, "usage", None) or {}
         try:
             total = int(usage.get("total_tokens") or 0)
         except (TypeError, ValueError):
             total = 0
         if total > 0:
             self._on_tokens(total)
+        if response is not None and not response.ok:
+            err = getattr(response, "error", None)
+            if err:
+                self._last_error = str(err)
         return result
 
     def __getattr__(self, name: str) -> Any:
@@ -192,6 +220,9 @@ class OvernightRun:
         evaluator: Any,
         git: Optional[OvernightGit] = None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        interrupts: Optional[InterruptHandler] = None,
     ) -> None:
         self.paths = paths
         self.config = config
@@ -199,11 +230,26 @@ class OvernightRun:
         self.evaluator = evaluator
         self.git = git if git is not None else OvernightGit(paths.root)
         self.clock = clock
+        # Wall clock (epoch seconds) for parsing absolute reset moments;
+        # ``clock`` is monotonic uptime for sleeps and elapsed time.
+        self.wall_clock = wall_clock
+        self.sleep = sleep
         self._dir = paths.state / RUNS_DIRNAME / config.run_name
+        self.interrupts = interrupts or InterruptHandler()
+        stop_file = (
+            Path(config.stop_file)
+            if config.stop_file is not None
+            else self._dir / "STOP"
+        )
+        if self.interrupts.stop_file is None:
+            self.interrupts.stop_file = stop_file
+        self._counting = _CountingRunner(self.runner, self._count_tokens)
         self._tokens = 0
         self._fail_streak = 0
+        self._retry_streak = 0
         self._completed = 0
         self._stop: Optional[str] = None
+        self._stop_status = "aborted"
         self._branch: Optional[str] = None
         self._base_sha: Optional[str] = None
         self._run_start = 0.0
@@ -248,13 +294,87 @@ class OvernightRun:
         notes = self._read_notes()
         return {"overnight_notes": notes} if notes.strip() else {}
 
-    def _on_outcome(self, outcome: IterationOutcome) -> Optional[str]:
-        self._completed += 1
-        if outcome.improved:
-            self._fail_streak = 0
-            self._append_notes(outcome)
-        else:
-            self._fail_streak += 1
+    @staticmethod
+    def _short(text: str, limit: int = 160) -> str:
+        flat = " ".join(str(text or "").split())
+        return flat if len(flat) <= limit else flat[:limit] + "..."
+
+    def _interrupt_state(self) -> Optional[str]:
+        """Force-stop raises; graceful stop returns "stop"; else None."""
+        state = self.interrupts.poll()
+        if state == "force":
+            raise OvernightForceStop("force-stop requested during iteration")
+        if state == "graceful":
+            self._stop = (
+                f"stop requested; finishing after iteration {self._completed}"
+            )
+            self._stop_status = "complete"
+            return "stop"
+        return None
+
+    def _heartbeat(self, elapsed: float, remaining: float) -> None:
+        logger.info(
+            "overnight: waiting on usage reset (%.0fs elapsed, %.0fs left)",
+            elapsed,
+            remaining,
+        )
+
+    def _wait_for_reset(self, err: str) -> Optional[str]:
+        """Sleep to a usage reset; abort when it lies beyond max_wait_h."""
+        if self.interrupts.poll() is not None:
+            return None
+        mono_now = self.clock()
+        wall_now = self.wall_clock()
+        cap_s = self.config.max_wait_h * 3600
+        reset = parse_reset(err, wall_now)
+        if reset is not None and reset - wall_now > cap_s:
+            self._stop = (
+                f"usage reset is beyond max_wait_h "
+                f"({self.config.max_wait_h}h); aborting"
+            )
+            return "stop"
+        wait_s = min(reset - wall_now, cap_s) if reset is not None else min(
+            DEFAULT_USAGE_WAIT_S, cap_s
+        )
+        target = mono_now + max(wait_s, 0.0)
+        logger.info(
+            "overnight: usage limit; waiting until reset (%.0fs)",
+            target - mono_now,
+        )
+        wait_until(
+            target,
+            now=self.clock,
+            sleep=self.sleep,
+            heartbeat=self._heartbeat,
+            # Any stop (graceful SIGINT/STOP file as well as force) ends the
+            # wait at once; the loop honors it on the next iteration check.
+            stop=lambda: self.interrupts.poll() is not None,
+        )
+        return None
+
+    def _backoff(self) -> None:
+        """Sleep an exponential beat before the next iteration."""
+        self._retry_streak += 1
+        delay = min(RETRY_BASE_S * 2 ** (self._retry_streak - 1), RETRY_CAP_S)
+        logger.info("overnight: retryable error; backing off %.0fs", delay)
+        self.sleep(delay)
+
+    def _handle_failure(self, outcome: IterationOutcome) -> Optional[str]:
+        """Classify a failed iteration: wait, back off, abort, or count it."""
+        err = self._counting.take_last_error() or outcome.eval_summary
+        kind = classify_error(err)
+        if kind == USAGE_LIMIT:
+            self._retry_streak = 0
+            return self._wait_for_reset(err)
+        if kind == RETRYABLE:
+            self._backoff()
+        elif kind == PERMANENT:
+            self._stop = f"permanent provider error; aborting: {self._short(err)}"
+            return "stop"
+        self._fail_streak += 1
+        return None
+
+    def _check_caps(self) -> Optional[str]:
         if self._fail_streak >= self.config.max_consecutive_failures:
             self._stop = (
                 f"{self._fail_streak} consecutive failures; aborting "
@@ -273,6 +393,21 @@ class OvernightRun:
             )
             return "stop"
         return None
+
+    def _on_outcome(self, outcome: IterationOutcome) -> Optional[str]:
+        self._completed += 1
+        if outcome.improved:
+            self._fail_streak = 0
+            self._retry_streak = 0
+            self._append_notes(outcome)
+        else:
+            stop = self._handle_failure(outcome)
+            if stop is not None:
+                return stop
+        interrupted = self._interrupt_state()
+        if interrupted is not None:
+            return interrupted
+        return self._check_caps()
 
     def _write_end_state(self, status: str, reason: str) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -307,21 +442,43 @@ class OvernightRun:
         self._run_start = self.clock()
         loop = RalphLoop(
             self.paths,
-            cast(AgentRunner, _CountingRunner(self.runner, self._count_tokens)),
+            cast(AgentRunner, self._counting),
             self.evaluator,
             max_iterations=self.config.max_iterations,
             on_outcome=self._on_outcome,
             prompt_extra=self._prompt_extra,
         )
+        previous_sigint = None
         try:
-            loop.run(dry_run=dry_run)
+            try:
+                previous_sigint = signal.signal(signal.SIGINT, self.interrupts.handle_sigint)
+            except (ValueError, OSError, RuntimeError):
+                previous_sigint = None  # not on the main thread; STOP file still works
+            # Track provider process groups for the whole loop so a second
+            # interrupt (force-stop) kills the in-flight provider subtree.
+            # Groups are forgotten as their child exits, so killpg never
+            # sees a recycled pid.
+            with track_spawned_processes(
+                self.interrupts.note_pgid, self.interrupts.forget_pgid
+            ):
+                loop.run(dry_run=dry_run)
+        except OvernightForceStop as exc:
+            reason = f"force-stopped: {exc}"
+            self._write_end_state("aborted", reason)
+            return self._result("aborted", reason)
         except Exception as exc:
             reason = f"provider error: {exc}"
             self._write_end_state("aborted", reason)
             raise
+        finally:
+            if previous_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, previous_sigint)
+                except (ValueError, OSError, RuntimeError):
+                    pass
         if self._stop is not None:
-            self._write_end_state("aborted", self._stop)
-            return self._result("aborted", self._stop)
+            self._write_end_state(self._stop_status, self._stop)
+            return self._result(self._stop_status, self._stop)
         self._write_end_state("complete", "loop ended")
         return self._result("complete", "loop ended")
 

@@ -168,3 +168,7 @@ Set it per project in `clk.config.json`:
 Every loop and workflow command accepts `--dry-run`. Providers honor it
 and skip side effects. Use it to preview prompt rendering and stage
 ordering without writing files or committing.
+
+## Overnight force-stop
+
+On a second `SIGINT`, overnight mode force-stops tracked provider process groups by numeric session/group ID; once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
