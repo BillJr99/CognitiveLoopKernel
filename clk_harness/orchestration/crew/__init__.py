@@ -7,6 +7,15 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+from .backends import (
+    Backend,
+    BackendError,
+    BackendHandle,
+    HeadlessBackend,
+    HerdrBackend,
+    TmuxBackend,
+    select_backend,
+)
 from .profiles import (
     DispatchProfile,
     resolve_profile,
@@ -31,8 +40,14 @@ __all__ = [
     "SHAPES",
     "STATUS_DEAD",
     "STATUS_OPEN",
+    "Backend",
+    "BackendError",
+    "BackendHandle",
     "CrewTask",
     "DispatchProfile",
+    "HeadlessBackend",
+    "HerdrBackend",
+    "TmuxBackend",
     "append_status",
     "create_task",
     "crew_dir",
@@ -42,5 +57,6 @@ __all__ = [
     "open_decisions",
     "reconcile",
     "resolve_profile",
+    "select_backend",
     "task_dir",
 ]

@@ -79,6 +79,30 @@ class Paths:
         # so paths.workspace == paths.root. Old call sites keep working.
         self.workspace = self.root
 
+    @classmethod
+    def for_worktree(cls, paths: "Paths", wt: Path | str) -> "Paths":
+        """A Paths rooted at a worktree whose ``.clk`` tree stays on the main project.
+
+        The crew worktree holds the checkout; state, logs, runs and config
+        keep pointing at the project the task was created from.
+        """
+        inst = cls(Path(wt))
+        inst.clk = paths.clk
+        inst.config = paths.config
+        inst.workflows = paths.workflows
+        inst.prompts = paths.prompts
+        inst.state = paths.state
+        inst.logs = paths.logs
+        inst.tools = paths.tools
+        inst.venv = paths.venv
+        inst.runs = paths.runs
+        inst.backups = paths.backups
+        inst.cache = paths.cache
+        inst.blackboard = paths.blackboard
+        inst.harness = paths.harness
+        inst.workspace = inst.root
+        return inst
+
     def ensure(self) -> None:
         """Create all directories. Idempotent."""
         for p in [
@@ -298,11 +322,19 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "self_reflect_preamble": True,
         "min_debate_rounds": 1,
     },
-    # Crew fleet (firstmate s08): per-task harness dispatch profiles.
-    # Every key optional; unknown profiles fall back to "default".
+    # Crew fleet (firstmate s08/s03): per-task dispatch profiles and where
+    # finished work goes. Every profile key is optional; unknown profiles fall
+    # back to "default". ship_mode alone carries the s03 defaults; structured
+    # keys (yolo, branch_prefix, pr_manual) stay absent unless set explicitly.
+    # A task whose mode is the local-only default defers to ship_mode, any
+    # other task mode wins as its own spec, and the read-only scout shape
+    # always stays local.
     "crew": {
         "profiles": {"default": {"launcher": "pi", "provider": None}},
         "routing": {},
+        # local-only | direct-pr, plus +modifiers and "key=value" pairs
+        # ("direct-pr+yolo branch=feat/ pr=manual").
+        "ship_mode": "local-only",
     },
     # FM2 — machine-checkable completion gate. ACTION:done becomes a *request*;
     # the loop only stops (writes done_granted.md) when every enabled check

@@ -100,7 +100,15 @@ class PromptsMixin:
             # where ``extra`` would otherwise carry no agent name.
             merged = {**(extra or {}), "agent": (extra or {}).get("agent") or agent.name}
             ctx = self._collect_context(objective, merged)
-            return self._safe_substitute(template, ctx)
+            rendered = self._safe_substitute(template, ctx)
+            notes = (extra or {}).get("overnight_notes")
+            if isinstance(notes, str) and notes.strip():
+                rendered += (
+                    "\n\nShared overnight memory "
+                    "(notes from earlier iterations; build on them, "
+                    "do not repeat completed work):\n" + notes.strip() + "\n"
+                )
+            return rendered
         except Exception as exc:
             log_exception("orchestration.agent.render_prompt", exc)
             return objective
@@ -516,9 +524,12 @@ class PromptsMixin:
         # ``telemetry`` is a live counter object threaded through ``extra`` for
         # the dispatch hooks — it is not a template variable, so keep it out of
         # the prompt context (otherwise it would be str()'d into the prompt).
+        # ``overnight_notes`` is handled the same way: it is appended as a
+        # shared-memory section after substitution (so ``$`` in notes text is
+        # never mangled), never interpolated into the template.
         ctx.update({
             k: v for k, v in extra.items()
-            if k not in ctx and k != "telemetry"
+            if k not in ctx and k not in ("telemetry", "overnight_notes")
         })
         return ctx
 

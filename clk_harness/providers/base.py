@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -14,6 +16,34 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..log import get_logger
+
+_spawn_state = threading.local()
+
+
+@contextlib.contextmanager
+def track_spawned_processes(
+    note: Callable[[int], None],  # noqa: ANN001
+    forget: Optional[Callable[[int], None]] = None,  # noqa: ANN001
+):
+    """Route provider process groups spawned inside the block to ``note``.
+
+    The overnight loop wraps its run in this with its interrupt handler's
+    ``note_pgid``/``forget_pgid`` so a force-stop kills only the in-flight
+    provider group: ``run_streaming`` calls ``note`` with the child pid
+    (its own pgid) at launch and ``forget`` once the child exits. Outside a
+    tracking block provider launches behave exactly as before.
+    """
+    prev = getattr(_spawn_state, "hook", None)
+    _spawn_state.hook = (note, forget)
+    try:
+        yield note
+    finally:
+        _spawn_state.hook = prev
+
+
+def current_spawn_hook() -> Optional[Any]:
+    """The active ``(note, forget)`` spawn-hook pair, or None outside a block."""
+    return getattr(_spawn_state, "hook", None)
 
 logger = get_logger(__name__)
 
@@ -120,6 +150,12 @@ def run_streaming(
 
     Returns ``(returncode, stdout, stderr)``. ``returncode`` is -1 on
     total timeout, -2 on launch failure, -3 on no-output timeout.
+
+    Inside :func:`track_spawned_processes` the child starts in its own
+    session (``start_new_session=True``); its pid is reported to the
+    tracking hook at launch and forgotten once the child exits, so the
+    tracked owner kills exactly the in-flight subtree and never a
+    recycled pid.
     """
     progress = on_progress or (lambda kind, msg: None)
     cmd_display = shlex.join(cmd)
@@ -164,6 +200,13 @@ def run_streaming(
     if extra_env:
         proc_env = {**os.environ, **extra_env}
 
+    # Inside a track_spawned_processes block (the overnight loop) the child
+    # gets its own session/process group so a force-stop can kill exactly
+    # the provider subtree; the pid (== pgid) is reported for that, and
+    # forgotten once the child exits so a stale pid is never killed later.
+    # Outside such a block launches behave exactly as before (shared group).
+    hook = current_spawn_hook()
+    isolated = hook is not None
     try:
         proc = subprocess.Popen(
             cmd,
@@ -174,116 +217,150 @@ def run_streaming(
             cwd=str(cwd) if cwd else None,
             env=proc_env,
             bufsize=1,  # line-buffered
+            start_new_session=isolated,
         )
     except FileNotFoundError as exc:
         progress("end", f"launch_failed: {exc}")
         return -2, "", str(exc)
-    progress("start", f"pid={proc.pid} cmd={cmd_display}")
-
-    out_buf: List[str] = []
-    err_buf: List[str] = []
-    start_time = time.monotonic()
-    last_output = [start_time]
-    last_tick = start_time
-
-    def _sample_process() -> str:
+    if hook is not None:
         try:
-            r = subprocess.run(
-                ["ps", "-p", str(proc.pid), "-o", "%cpu=", "-o", "rss="],
-                capture_output=True,
-                text=True,
-                timeout=1,
-            )
-            parts = (r.stdout or "").strip().split()
-            if len(parts) >= 2:
-                return f"cpu={parts[0]} rss_kb={parts[1]}"
-        except Exception as _exc:
-            logger.debug("resource sample failed for pid %s: %s", proc.pid, _exc)
-        return "cpu=? rss_kb=?"
+            hook[0](proc.pid, proc)
+        except TypeError:
+            hook[0](proc.pid)
+    try:
+        progress("start", f"pid={proc.pid} cmd={cmd_display}")
 
-    def _kill(reason: str, rc_value: int) -> int:
-        progress("timeout", f"{reason}; killing pid={proc.pid}")
-        try:
-            proc.kill()
-            progress("killed", f"pid={proc.pid} reason={reason}")
-        except Exception as exc:
-            progress("killed", f"pid={proc.pid} reason={reason} kill_error={exc}")
-        try:
-            proc.wait(timeout=5)
-        except Exception as _exc:
-            logger.debug("wait after kill failed for pid %s: %s", proc.pid, _exc)
-        return rc_value
+        out_buf: List[str] = []
+        err_buf: List[str] = []
+        start_time = time.monotonic()
+        last_output = [start_time]
+        last_tick = start_time
 
-    def _feed_stdin() -> None:
-        try:
-            if stdin_text is not None and proc.stdin is not None:
-                proc.stdin.write(stdin_text)
-                proc.stdin.flush()
-        except Exception as _exc:
-            logger.debug("stdin feed to pid %s failed: %s", proc.pid, _exc)
-        finally:
+        def _sample_process() -> str:
             try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
+                r = subprocess.run(
+                    ["ps", "-p", str(proc.pid), "-o", "%cpu=", "-o", "rss="],
+                    capture_output=True,
+                    text=True,
+                    timeout=1,
+                )
+                parts = (r.stdout or "").strip().split()
+                if len(parts) >= 2:
+                    return f"cpu={parts[0]} rss_kb={parts[1]}"
             except Exception as _exc:
-                logger.debug("stdin close for pid %s failed: %s", proc.pid, _exc)
+                logger.debug("resource sample failed for pid %s: %s", proc.pid, _exc)
+            return "cpu=? rss_kb=?"
 
-    def _read_stream(stream, buf: List[str], kind: str) -> None:
-        try:
-            for line in stream:
-                buf.append(line)
-                last_output[0] = time.monotonic()
-                progress(kind, line.rstrip())
-        except Exception as _exc:
-            logger.debug("%s stream reader stopped: %s", kind, _exc)
+        def _kill(reason: str, rc_value: int) -> int:
+            progress("timeout", f"{reason}; killing pid={proc.pid}")
+            try:
+                proc.kill()
+                progress("killed", f"pid={proc.pid} reason={reason}")
+            except Exception as exc:
+                progress("killed", f"pid={proc.pid} reason={reason} kill_error={exc}")
+            try:
+                proc.wait(timeout=5)
+            except Exception as _exc:
+                logger.debug("wait after kill failed for pid %s: %s", proc.pid, _exc)
+            return rc_value
 
-    threads = [
-        threading.Thread(target=_feed_stdin, name=f"clk-stdin-{proc.pid}", daemon=True),
-        threading.Thread(target=_read_stream, args=(proc.stdout, out_buf, "stdout_line"),
-                         name=f"clk-stdout-{proc.pid}", daemon=True),
-        threading.Thread(target=_read_stream, args=(proc.stderr, err_buf, "stderr_line"),
-                         name=f"clk-stderr-{proc.pid}", daemon=True),
-    ]
-    for t in threads:
-        t.start()
+        def _feed_stdin() -> None:
+            try:
+                if stdin_text is not None and proc.stdin is not None:
+                    proc.stdin.write(stdin_text)
+                    proc.stdin.flush()
+            except Exception as _exc:
+                logger.debug("stdin feed to pid %s failed: %s", proc.pid, _exc)
+            finally:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception as _exc:
+                    logger.debug("stdin close for pid %s failed: %s", proc.pid, _exc)
 
-    rc: int
-    rc = -1
-    while True:
-        polled = proc.poll()
-        if polled is not None:
-            rc = int(polled)
-            break
-        now = time.monotonic()
-        if now - last_tick >= 5.0:
-            idle = now - last_output[0]
-            elapsed = now - start_time
-            progress(
-                "tick",
-                f"pid={proc.pid} elapsed_s={elapsed:.1f} idle_s={idle:.1f} {_sample_process()}",
-            )
-            last_tick = now
-        if timeout_s > 0 and now - start_time >= timeout_s:
-            rc = _kill(f"after {timeout_s}s", -1)
-            break
-        if no_output_timeout_s > 0 and now - last_output[0] >= no_output_timeout_s:
-            if _is_pid_alive(proc.pid):
-                # Process still alive — it's waiting for a model response, not dead.
-                # Reset the silence timer so we check again after another interval.
-                last_output[0] = now
+        def _read_stream(stream, buf: List[str], kind: str) -> None:
+            try:
+                for line in stream:
+                    buf.append(line)
+                    last_output[0] = time.monotonic()
+                    progress(kind, line.rstrip())
+            except Exception as _exc:
+                logger.debug("%s stream reader stopped: %s", kind, _exc)
+
+        threads = [
+            threading.Thread(target=_feed_stdin, name=f"clk-stdin-{proc.pid}", daemon=True),
+            threading.Thread(target=_read_stream, args=(proc.stdout, out_buf, "stdout_line"),
+                             name=f"clk-stdout-{proc.pid}", daemon=True),
+            threading.Thread(target=_read_stream, args=(proc.stderr, err_buf, "stderr_line"),
+                             name=f"clk-stderr-{proc.pid}", daemon=True),
+        ]
+        for t in threads:
+            t.start()
+
+        rc: int
+        rc = -1
+        while True:
+            polled = proc.poll()
+            if polled is not None:
+                rc = int(polled)
+                break
+            now = time.monotonic()
+            if now - last_tick >= 5.0:
+                idle = now - last_output[0]
+                elapsed = now - start_time
                 progress(
                     "tick",
-                    f"pid={proc.pid} no_output_extended elapsed_s={now - start_time:.1f} "
-                    f"process_alive=true {_sample_process()}",
+                    f"pid={proc.pid} elapsed_s={elapsed:.1f} idle_s={idle:.1f} {_sample_process()}",
                 )
-            else:
-                rc = _kill(f"no output for {no_output_timeout_s}s (process dead)", -3)
+                last_tick = now
+            if timeout_s > 0 and now - start_time >= timeout_s:
+                rc = _kill(f"after {timeout_s}s", -1)
                 break
-        time.sleep(0.25)
-    for t in threads:
-        t.join(timeout=2.0)
-    progress("end", f"rc={rc}")
-    return rc, "".join(out_buf), "".join(err_buf)
+            if no_output_timeout_s > 0 and now - last_output[0] >= no_output_timeout_s:
+                if _is_pid_alive(proc.pid):
+                    # Process still alive — it's waiting for a model response, not dead.
+                    # Reset the silence timer so we check again after another interval.
+                    last_output[0] = now
+                    progress(
+                        "tick",
+                        f"pid={proc.pid} no_output_extended elapsed_s={now - start_time:.1f} "
+                        f"process_alive=true {_sample_process()}",
+                    )
+                else:
+                    rc = _kill(f"no output for {no_output_timeout_s}s (process dead)", -3)
+                    break
+            time.sleep(0.25)
+        for t in threads:
+            t.join(timeout=2.0)
+        progress("end", f"rc={rc}")
+        return rc, "".join(out_buf), "".join(err_buf)
+    finally:
+        if hook is not None and hook[1] is not None:
+            exited = False
+            try:
+                exited = proc.poll() is not None
+            except Exception:
+                exited = False
+            if not exited:
+                # Best-effort cleanup if the child is still alive on exit; only drop
+                # tracking once exit is confirmed so a second interrupt can still stop it.
+                try:
+                    if isolated:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception as _exc:
+                    logger.debug("final cleanup kill failed for pid %s: %s", proc.pid, _exc)
+                try:
+                    proc.wait(timeout=1)
+                except Exception as _exc:
+                    logger.debug("final cleanup wait failed for pid %s: %s", proc.pid, _exc)
+                try:
+                    exited = proc.poll() is not None
+                except Exception:
+                    exited = False
+            if exited:
+                hook[1](proc.pid)
 
 
 class AgentProvider:

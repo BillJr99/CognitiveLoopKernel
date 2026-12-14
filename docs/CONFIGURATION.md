@@ -157,6 +157,25 @@ profile names warn and fall back to `default`.
     "routing": { "ship": "fast" }
 } }
 ```
+
+## Crew ship modes
+
+Finished crew work stays on the machine (`local-only`) or pushes a branch
+and opens a PR (`direct-pr`), per project with a per-task override. The
+read-only `scout` shape always stays local.
+
+| Knob                  | Meaning                                                                                          | Default        |
+|-----------------------|--------------------------------------------------------------------------------------------------|----------------|
+| `crew.ship_mode`      | `local-only` \\| `direct-pr`, plus `+modifiers` and `key=value` pairs (`direct-pr+yolo branch=feat/ pr=manual`). A task whose mode is the `local-only` default defers to this; any other task mode wins. | `local-only`   |
+| `crew.yolo`           | Merge without asking. A present key overrides the `ship_mode` string; a modifier named in the task string overrides both. Absent unless the project sets it. | `false` |
+| `crew.branch_prefix`  | Branch prefix for pushed work (same rule: a present key beats the string, the task string beats both). | `clk/`  |
+| `crew.pr_manual`      | The crewmate writes the PR title and body itself (same rule).                                     | `false` |
+
+Set it per project in `clk.config.json`:
+
+```json
+{ "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
+```
 ## Customization
 
 - Edit prompts in `.clk/prompts/` to change agent behavior.
@@ -170,3 +189,7 @@ profile names warn and fall back to `default`.
 Every loop and workflow command accepts `--dry-run`. Providers honor it
 and skip side effects. Use it to preview prompt rendering and stage
 ordering without writing files or committing.
+
+## Overnight force-stop
+
+On a second `SIGINT`, overnight mode force-stops tracked provider process groups by numeric session/group ID; once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
