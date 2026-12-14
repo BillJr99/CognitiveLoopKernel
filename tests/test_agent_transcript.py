@@ -250,15 +250,19 @@ def test_route_blocking_depth_cap_precedes_the_target_checks(
 
 
 def test_route_blocking_respects_the_depth_cap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(transcript, "log_event", lambda *a, **k: None)
+    events: list[str] = []
+    monkeypatch.setattr(transcript, "log_event", lambda paths, event, **k: events.append(event))
     host = _Host(
         _paths(tmp_path),
         agents_cfg={"agents": {"b": {}}},
         clk_cfg={"robustness": {"max_qa_depth": 1}},
     )
     q = _post("q1", post_type="question", target="b", urgency="blocking")
-    host._route_blocking_questions(_run("a", ""), [q], {"qa_chain": ["b"]})
+    # A non-cycle chain: the target is known and absent from the chain, so only
+    # the depth cap can block the dispatch.
+    host._route_blocking_questions(_run("a", ""), [q], {"qa_chain": ["c"]})
     assert host.dispatched == []
+    assert events == ["qa_chain_capped"]
 
 
 def test_route_blocking_counts_the_telemetry_exchange(
