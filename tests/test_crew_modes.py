@@ -94,3 +94,32 @@ def test_project_key_fills_modifier_the_task_spec_leaves_unset() -> None:
     assert policy.mode == "direct-pr"
     assert policy.yolo is True
     assert policy.branch_prefix == "feat/"
+
+
+def test_explicit_yolo_false_beats_string_yolo() -> None:
+    cfg = {"crew": {"ship_mode": "direct-pr+yolo", "yolo": False}}
+    policy = effective_policy(cfg, _task())
+    assert policy.mode == "direct-pr"
+    assert policy.yolo is False
+
+
+def test_explicit_branch_prefix_beats_string_branch() -> None:
+    cfg = {"crew": {"ship_mode": "direct-pr branch=feat/", "branch_prefix": "rel/"}}
+    policy = effective_policy(cfg, _task())
+    assert policy.mode == "direct-pr"
+    assert policy.branch_prefix == "rel/"
+
+
+def test_task_string_leaves_unmentioned_project_modifiers_alone() -> None:
+    cfg = {"crew": {"ship_mode": "direct-pr+yolo"}}
+    policy = effective_policy(cfg, _task(mode="direct-pr pr=manual"))
+    assert policy.mode == "direct-pr"
+    assert policy.yolo is True
+    assert policy.pr_manual is True
+
+
+def test_task_yolo_beats_project_yolo_false() -> None:
+    cfg = {"crew": {"ship_mode": "direct-pr", "yolo": False}}
+    policy = effective_policy(cfg, _task(mode="direct-pr+yolo"))
+    assert policy.mode == "direct-pr"
+    assert policy.yolo is True
