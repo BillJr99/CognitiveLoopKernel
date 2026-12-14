@@ -84,6 +84,15 @@ def test_scout_all_mutating_kinds_refused(tmp_path: Path) -> None:
     assert len(result.skipped) == 5
 
 
+def test_scout_future_kind_refused_as_read_only(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    text = "ACTION: future\nPATH: sample\nEND_ACTION\n"
+    assert [a.kind for a in actions.parse_actions(text)] == ["future"]
+    result = actions.apply_actions(paths, text, agent_name="scout", read_only=True)
+    assert "future sample: read-only shape" in result.skipped
+    assert not (tmp_path / "sample").exists()
+
+
 def test_shape_wiring_through_apply_actions(tmp_path: Path) -> None:
     from clk_harness.orchestration.agent.transcript import AgentRun, TranscriptMixin
     from clk_harness.providers.base import AgentResponse
