@@ -1,0 +1,174 @@
+# Configuration
+
+Part of the [CLK documentation](../README.md). Cost guardrails, customization points, and dry-run mode. Provider/`.env` setup lives in [QUICKSTART](QUICKSTART.md), [WEBUI](WEBUI.md), and [KICKOFF](KICKOFF.md).
+
+## Cost guardrails
+
+Title-bar dollar cost is computed from the per-provider table in
+`clk_harness/pricing.py`:
+
+| Provider | Default $/1k in | Default $/1k out |
+|---|---|---|
+| claude (sonnet-4-5)  | $0.003   | $0.015  |
+| claude (haiku-latest)| $0.0008  | $0.004  |
+| claude (opus-latest) | $0.015   | $0.075  |
+| codex (gpt-4o)       | $0.0025  | $0.010  |
+| codex (gpt-4o-mini)  | $0.00015 | $0.0006 |
+| codex (o1)           | $0.015   | $0.060  |
+| gemini (1.5-pro)     | $0.00125 | $0.005  |
+| gemini (1.5-flash)   | $0.000075| $0.0003 |
+| pi                   | $0.003   | $0.015  (blended default; override per route) |
+| ollama / shell       | $0.00    | $0.00   |
+
+**Override per project** by adding to `.clk/config/providers.json`:
+
+```jsonc
+"providers": {
+  "pi": {
+    "type": "pi",
+    "pricing": { "input_per_1k": 0.002, "output_per_1k": 0.008 }
+  }
+}
+```
+
+Or per model:
+
+```jsonc
+"pricing_by_model": { "openrouter/free": { "input_per_1k": 0.0, "output_per_1k": 0.0 } }
+```
+
+`/status` prints the per-provider breakdown so you can see which
+provider is eating the budget. Updated lazily from the same numbers
+the title bar shows.
+
+### Robustness-loop multipliers
+
+The robustness loops (see **Robustness loops**) trade tokens for
+quality. Use this table to pick a regime:
+
+| Knob                                   | Worst-case multiplier per affected dispatch                              | Recommended starting point |
+|----------------------------------------|--------------------------------------------------------------------------|----------------------------|
+| `robustness.auto_consensus`            | `off` → ×1; `on_careful` → ×(N+1) on careful stages only; `always` → ×(N+1) on every dispatch (where N = `consensus.max_samples`, default 6) | `on_careful` (default)     |
+| `robustness.auto_refine`               | `off` → ×1; `careful_only` → ×(1 + 1 worker revision + 1 critic) on careful stages; `all` → that on every producing stage | `all` (default — every producing stage refines) |
+| `robustness.max_quality_retries`       | At most this many extra dispatches when a response fails the quality check; 0 disables | 4 (default)                |
+| `robustness.refine_max_rounds`         | Cap on critic↔worker round-trips inside a refine loop                    | 10 (default)               |
+| `robustness.debate`                    | `off` → ×1; `careful_only` → an adversarial panel (one critic per lens) on careful stages; `all` → on every producing stage | `careful_only` (default)   |
+| `robustness.debate_lenses`             | Adversarial lenses (one parallel critic each) — more lenses = more critic dispatches per round | `[correctness, security, simplicity]` |
+| `robustness.debate_max_rounds`         | Cap on debate rounds (panel critique + worker revision) per stage        | 2 (default)                |
+| `robustness.max_qa_depth`              | Cap on inter-agent Q&A chain depth (each peer answer can ask one peer)   | 3 (default)                |
+| `robustness.max_delegate_depth`        | Cap on DELEGATE sub-agent nesting; 1 = a worker may spawn one isolated child, but that child cannot itself delegate (each level can add a bounded child dispatch) | 1 (default)                |
+| `robustness.plateau_window`            | How many no-improvement Ralph/autoresearch iterations before escalation  | 3 (default)                |
+| `robustness.plateau_action`            | `off` disables adaptive loop termination entirely                        | `escalate_then_reframe`    |
+| `gauntlet.enabled` / `gauntlet.preset` | `false` → ×1; `true` → ~×2 extra dispatches on a clean pass (critique + verification), up to ~×(2·rounds + 2) when the critic keeps asking for revisions. Rounds: `quick`=1, `standard`=3, `rigorous`=5 | `true`, `standard` (default) |
+
+Cost-minimal regime (closest to legacy CLK behavior, no extra tokens):
+
+```jsonc
+"robustness": {
+  "auto_consensus": "off",
+  "auto_refine": "off",
+  "max_quality_retries": 0,
+  "plateau_action": "off"
+},
+"gauntlet": { "enabled": false }
+```
+
+Or, without editing any file: `clk --no-gauntlet <cmd>`, `GAUNTLET_LOOP=False`,
+or `/gauntlet off` in the TUI.
+
+Cost-maximal "lean into the loop" regime (every dispatch fans out,
+critic gates every careful stage, plateau detection on, Q&A protocol
+fully open):
+
+```jsonc
+"robustness": {
+  "auto_consensus": "always",
+  "auto_refine": "all",
+  "max_quality_retries": 3,
+  "refine_max_rounds": 4,
+  "plateau_action": "escalate_then_reframe"
+},
+"gauntlet": { "enabled": true, "preset": "rigorous", "supersede_auto_refine": false }
+```
+
+## Gauntlet loop
+
+The gauntlet (layer 12 — see **Robustness loops**) wraps every agent and
+sub-agent dispatch: acceptance criteria are written down before the work is
+judged, a critic attacks the result against them, the agent revises, and a
+final pass verifies. It is **on by default**.
+
+| Knob                             | Meaning                                                                                          | Default      |
+|----------------------------------|--------------------------------------------------------------------------------------------------|--------------|
+| `gauntlet.enabled`               | Master switch. `false` restores the pre-gauntlet dispatch path exactly.                            | `true`       |
+| `gauntlet.preset`                | Round cap and critique lenses: `quick` (1) \| `standard` (3) \| `rigorous` (5).                    | `standard`   |
+| `gauntlet.max_rounds`            | Critique/revision rounds per dispatch, overriding the preset. `0` = derive from the preset, so this resolves to 3. | `0` (→ 3)    |
+| `gauntlet.max_dispatches`        | Total gauntlet dispatches for the whole session. The round cap bounds one dispatch and resets on the next, so only this bounds a long run. `0` = unlimited. | `500`        |
+| `gauntlet.scope`                 | Which dispatches are wrapped: `all` \| `careful_only` \| `producing_only`.                         | `all`        |
+| `gauntlet.exclude_agents`        | Agents the gauntlet skips — the critic must not be put through its own gauntlet.                  | `["critic"]` |
+| `gauntlet.critic`                | Role used to critique and verify. Falls back to `critic`, then `qa`, then a self-audit.           | `critic`     |
+| `gauntlet.answer_key`            | Spend one dispatch deriving criteria when the worker emitted no `ANSWER_KEY` block.               | `true`       |
+| `gauntlet.final_verification`    | Run the closing verification pass (plus one bounded repair).                                      | `true`       |
+| `gauntlet.accept_threshold`      | Score at or above which a critic's `accept` verdict is believed.                                  | `0.8`        |
+| `gauntlet.supersede_auto_refine` | Retire the `auto_refine` critic pass while the gauntlet runs, so work is not critiqued twice.     | `true`       |
+| `gauntlet.focus`                 | Extra critique lenses layered on the preset's.                                                    | `[]`         |
+
+Every knob has a `CLK_GAUNTLET_*` environment variable (see `.env.example`);
+`GAUNTLET_LOOP` and `CLK_ROBUSTNESS_GAUNTLET` both map to
+`gauntlet.enabled`, with `GAUNTLET_LOOP` winning when both are set.
+
+**Turning it off**, in precedence order:
+
+```bash
+clk --no-gauntlet run          # or: clk run --no-gauntlet
+GAUNTLET_LOOP=False clk run    # or: CLK_ROBUSTNESS_GAUNTLET=off
+/gauntlet off                  # TUI, at runtime
+/clk-gauntlet off              # Pi extension, at runtime
+```
+
+**Retuning it** without editing config:
+
+```bash
+clk run --gauntlet-preset rigorous     # 5 rounds instead of 3
+clk run --gauntlet-rounds 2            # exact round cap, ignoring the preset
+clk run --gauntlet-max-dispatches 100  # tighter session budget (0 = unlimited)
+```
+
+`/gauntlet quick|standard|rigorous` (TUI) and `/clk-gauntlet <preset>`
+(Pi) change the intensity mid-session; `kickoff.sh --setup` asks about both
+when you run the wizard.
+## Crew ship modes
+
+Finished crew work stays on the machine (`local-only`) or pushes a branch
+and opens a PR (`direct-pr`), per project with a per-task override. The
+read-only `scout` shape always stays local.
+
+| Knob                  | Meaning                                                                                          | Default        |
+|-----------------------|--------------------------------------------------------------------------------------------------|----------------|
+| `crew.ship_mode`      | `local-only` \\| `direct-pr`, plus `+modifiers` and `key=value` pairs (`direct-pr+yolo branch=feat/ pr=manual`). A task whose mode is the `local-only` default defers to this; any other task mode wins. | `local-only`   |
+| `crew.yolo`           | Merge without asking. A present key overrides the `ship_mode` string; a modifier named in the task string overrides both. Absent unless the project sets it. | `false` |
+| `crew.branch_prefix`  | Branch prefix for pushed work (same rule: a present key beats the string, the task string beats both). | `clk/`  |
+| `crew.pr_manual`      | The crewmate writes the PR title and body itself (same rule).                                     | `false` |
+
+Set it per project in `clk.config.json`:
+
+```json
+{ "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
+```
+## Customization
+
+- Edit prompts in `.clk/prompts/` to change agent behavior.
+- Edit `.clk/config/agents.json` to bind specific agents to specific
+  providers (e.g. `engineer` -> `claude`, `researcher` -> `ollama`).
+- Edit `.clk/config/workflows/*.yaml` to add new stages or new
+  workflows. Reference any new workflow with `clk run --workflow NAME`.
+- `clk configure --set key=value` updates `.clk/config/clk.config.json`.
+## Dry-run mode
+
+Every loop and workflow command accepts `--dry-run`. Providers honor it
+and skip side effects. Use it to preview prompt rendering and stage
+ordering without writing files or committing.
+
+## Overnight force-stop
+
+On a second `SIGINT`, overnight mode force-stops tracked provider process groups by numeric session/group ID; once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.

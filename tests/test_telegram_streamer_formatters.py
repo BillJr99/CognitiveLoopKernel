@@ -11,7 +11,6 @@ from clk_harness.integrations.telegram.auth import _parse_ids, is_allowed, load_
 from clk_harness.integrations.telegram.formatters import TELEGRAM_MAX, chunk, code_block, redact_token, tail
 from clk_harness.integrations.telegram.streamer import INTERESTING_EVENTS, Coalescer, format_event
 
-
 # ---- format_event: the fallbacks ---------------------------------------------------------------
 
 def test_format_event_falls_back_to_from_then_path_then_summary():

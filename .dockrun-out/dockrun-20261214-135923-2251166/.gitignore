@@ -1,0 +1,56 @@
+# CLK local-only artifacts
+.clk/venv/
+.clk/node/
+.clk/tools/
+.clk/logs/
+.clk/runs/
+.clk/state/agent_memory.jsonl
+.clk/state/experiments.jsonl
+.clk/backups/
+.clk/cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.benchmarks/
+.mypy_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+
+# Env
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Kickoff workspace (kickoff dirs created by kickoff.sh land here)
+workspace/
+
+# Context-offload scratch space: agents park large command output / generated
+# data / logs here and read back only slices (grep/head/sed). Disposable
+# working memory, never a deliverable — kept out of git so it can't pollute
+# history via the per-run `git add -A` auto-commit.
+scratch/
+
+# Local env overrides (kickoff.sh reads .env if present)
+.env
+
+# Web UI: dependencies and the built bundle (CI builds the bundle before
+# packaging; locally use `clk web --build`). Source lives in webui/.
+webui/node_modules/
+clk_harness/webui_dist/
