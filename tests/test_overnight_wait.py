@@ -250,6 +250,27 @@ def test_second_interrupt_force_stops_and_writes_end_state(tmp_path: Path) -> No
     assert load_end_state(paths, "force")["status"] == "aborted"
 
 
+def test_wait_until_heartbeats_and_honors_stop() -> None:
+    clock = FakeClock()
+    beats: List[Any] = []
+    polls = {"n": 0}
+
+    def stop() -> bool:
+        polls["n"] += 1
+        return polls["n"] >= 2
+
+    done = wait_until(
+        clock.t + 1000,
+        now=clock,
+        sleep=FakeSleep(clock),
+        heartbeat=lambda elapsed, remaining: beats.append((elapsed, remaining)),
+        heartbeat_every=60.0,
+        stop=stop,
+    )
+    assert done is False
+    assert len(beats) >= 1
+
+
 def test_classify_error_tiers() -> None:
     assert classify_error("Usage limit reached, resets at 7pm") == "usage_limit"
     assert classify_error("HTTP 429 too many requests", status=429) == "usage_limit"
