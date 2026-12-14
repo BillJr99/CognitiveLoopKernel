@@ -7,6 +7,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_overnight_core import _repo
+from test_overnight_wait import (
+    FakeGit,
+    _FakeEval,
+    _FakeProvider,
+    _make_runner,
+    _scripted,
+)
 
 from clk_harness.config import Paths
 from clk_harness.orchestration.overnight import (
@@ -21,14 +29,6 @@ from clk_harness.orchestration.sandbox import (
     require_container,
 )
 from clk_harness.providers.base import AgentResponse
-from test_overnight_core import _repo
-from test_overnight_wait import (
-    FakeGit,
-    _FakeEval,
-    _FakeProvider,
-    _make_runner,
-    _scripted,
-)
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
 
