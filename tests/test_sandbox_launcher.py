@@ -103,3 +103,19 @@ def test_launch_prints_and_runs_the_command(tmp_path) -> None:
 def test_resolve_image_default_and_config() -> None:
     assert resolve_image({}) == "clk"
     assert resolve_image(_cfg(image="clk:nightly")) == "clk:nightly"
+
+
+def test_env_names_from_config() -> None:
+    cmd = build_docker_command(_cfg(env_names=["ANTHROPIC_API_KEY"]), "/tmp/wt", None, ["clk", "overnight"])
+    assert _values(cmd, "--env") == ["ANTHROPIC_API_KEY"]
+
+
+def test_env_names_reject_a_value_on_the_command_line() -> None:
+    with pytest.raises(SandboxLauncherError):
+        build_docker_command(_cfg(), "/tmp/wt", ["KEY=secret"], ["clk", "overnight"])
+
+
+@pytest.mark.parametrize("name", ["1BAD", "BAD NAME", "BAD-NAME", ""])
+def test_env_names_reject_invalid_names(name: str) -> None:
+    with pytest.raises(SandboxLauncherError):
+        build_docker_command(_cfg(), "/tmp/wt", [name], ["clk", "overnight"])
