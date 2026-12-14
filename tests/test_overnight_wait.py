@@ -311,13 +311,54 @@ def test_spawn_tracking_isolates_group_and_registers_pgid(monkeypatch: Any) -> N
 
     monkeypatch.setattr(provider_base.subprocess, "Popen", _fake_popen)
     handler = InterruptHandler()
-    with provider_base.track_spawned_processes(handler.note_pgid):
+    with provider_base.track_spawned_processes(handler.note_pgid, handler.forget_pgid):
         rc, _out, _err = provider_base.run_streaming(
             ["echo", "hi"], stdin_text=None, timeout_s=10
         )
     assert rc == 0
     assert seen_kwargs.get("start_new_session") is True
-    assert handler._pgids == [4242]
+    # Unregistered once the child exits: no stale pgid left for killpg.
+    assert handler._pgids == []
+
+
+def test_next_clock_time_month_end() -> None:
+    """Clock-time resets rolling past midnight work on the last day of a month."""
+    from clk_harness.orchestration.overnight_wait import _next_clock_time
+
+    jan31 = datetime(2024, 1, 31, 23, 45).astimezone().timestamp()
+    assert _next_clock_time(23, 30, jan31) == datetime(2024, 2, 1, 23, 30).astimezone().timestamp()
+    feb29 = datetime(2024, 2, 29, 23, 45).astimezone().timestamp()
+    assert _next_clock_time(23, 30, feb29) == datetime(2024, 3, 1, 23, 30).astimezone().timestamp()
+
+
+def test_absolute_reset_uses_wall_clock(tmp_path: Path) -> None:
+    """An epoch reset is measured against the wall clock, not monotonic uptime."""
+    paths = Paths(tmp_path)
+    mono = FakeClock(start=100.0)
+    wall = FakeClock(start=1_700_000_000.0)
+    sleep = FakeSleep(mono)
+    usage = AgentResponse(ok=False, text="", error=f"Usage limit reached. reset {int(wall.t + 120)}.")
+    provider = _FakeProvider([usage] + _scripted(1))
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="wall", max_iterations=2),
+        runner=_make_runner(paths, provider),
+        evaluator=_FakeEval(ok=True),
+        git=FakeGit(),
+        clock=mono,
+        wall_clock=wall,
+        sleep=sleep.__call__,
+    )
+    result = run.run(dry_run=True)
+    assert result.status == "complete"
+    assert 115 <= sum(sleep.calls) <= 125
+
+
+def test_bare_hourly_is_not_a_usage_limit() -> None:
+    """Only an hourly/daily LIMIT names a usage window; bare 'hourly' does not."""
+    assert classify_error("hourly digest of runs") != "usage_limit"
+    assert classify_error("Usage limit reached: hourly limit") == "usage_limit"
+    assert classify_error("daily limit exceeded") == "usage_limit"
 
 
 def test_overnight_run_registers_provider_spawns(tmp_path: Path) -> None:
