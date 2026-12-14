@@ -422,18 +422,19 @@ class OvernightRun:
 
     def run(self, *, dry_run: bool = False) -> OvernightResult:
         """Run the loop; always writes ``end-state.json`` first on the way out."""
-        # Hands-off mode may only run live inside the container. Dry runs
-        # neither commit nor apply actions, so the guard skips them.
-        if dry_run:
-            self._unsandboxed_warning = None
-        else:
-            self._unsandboxed_warning = require_container(
-                allow_override=self.config.allow_unsandboxed
-            )
+        # Preflight first: a missing repo or dirty tree is more actionable
+        # than the sandbox refusal, and neither can be caused by a run.
         if not self.git.is_repo():
             raise OvernightError(f"overnight: {self.paths.root} is not a git repository")
         if not self.git.is_clean():
             raise OvernightError("overnight: refusing to start on a dirty tree; commit or stash first")
+        # Hands-off mode may only run live inside the container. Dry runs
+        # neither commit nor apply actions, so the guard skips them.
+        self._unsandboxed_warning = None
+        if not dry_run:
+            self._unsandboxed_warning = require_container(
+                allow_override=self.config.allow_unsandboxed
+            )
         branch = (
             self.config.branch
             or self._resume_branch()
