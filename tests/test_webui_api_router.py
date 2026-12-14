@@ -25,7 +25,6 @@ from clk_harness.webui_api.router import (
     _unmask_provider_block,
 )
 
-
 # ---------------------------------------------------------------------------
 # _safe_ws_file (edges not covered by test_webui_api_files.py)
 # ---------------------------------------------------------------------------
