@@ -278,3 +278,104 @@ def test_classify_error_tiers() -> None:
     assert classify_error("Invalid API key") == "permanent"
     assert classify_error("insufficient credit, add funds") == "permanent"
     assert classify_error("gate FAIL") == "unknown"
+
+
+class _FakeProc:
+    """Minimal stand-in for subprocess.Popen for run_streaming tests."""
+
+    def __init__(self, pid: int = 4242) -> None:
+        self.pid = pid
+        self.stdin = None
+        self.stdout: List[str] = []
+        self.stderr: List[str] = []
+
+    def poll(self) -> int:
+        return 0
+
+    def kill(self) -> None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+def test_spawn_tracking_isolates_group_and_registers_pgid(monkeypatch: Any) -> None:
+    """Tracked provider spawns get their own process group, registered for force-stop."""
+    import clk_harness.providers.base as provider_base
+
+    seen_kwargs: Dict[str, Any] = {}
+
+    def _fake_popen(cmd: Any, **kwargs: Any) -> _FakeProc:
+        seen_kwargs.update(kwargs)
+        return _FakeProc(pid=4242)
+
+    monkeypatch.setattr(provider_base.subprocess, "Popen", _fake_popen)
+    handler = InterruptHandler()
+    with provider_base.track_spawned_processes(handler.note_pgid):
+        rc, _out, _err = provider_base.run_streaming(
+            ["echo", "hi"], stdin_text=None, timeout_s=10
+        )
+    assert rc == 0
+    assert seen_kwargs.get("start_new_session") is True
+    assert handler._pgids == [4242]
+
+
+def test_overnight_run_registers_provider_spawns(tmp_path: Path) -> None:
+    """A provider spawn during a real OvernightRun lands in the run's handler."""
+    import clk_harness.providers.base as provider_base
+
+    paths = Paths(tmp_path)
+    clock = FakeClock()
+    sleep = FakeSleep(clock)
+
+    class _SpawningProvider(_FakeProvider):
+        def invoke(self, req):  # noqa: ANN001
+            hook = provider_base.current_spawn_hook()
+            if hook is not None:
+                hook(4242)
+            return super().invoke(req)
+
+    provider = _SpawningProvider(_scripted(1))
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="spawnreg", max_iterations=1),
+        runner=_make_runner(paths, provider),
+        evaluator=_FakeEval(ok=True),
+        git=FakeGit(),
+        clock=clock,
+        sleep=sleep.__call__,
+    )
+    result = run.run(dry_run=True)
+    assert result.status == "complete"
+    assert run.interrupts._pgids == [4242]
+
+
+def test_graceful_interrupt_shortens_usage_wait(tmp_path: Path) -> None:
+    """A graceful SIGINT arriving mid usage-wait ends the wait instead of sleeping it out."""
+    paths = Paths(tmp_path)
+    clock = FakeClock()
+
+    class _InterruptMidWait(FakeSleep):
+        fired = False
+
+        def __call__(self, seconds: float) -> None:
+            super().__call__(seconds)
+            if not self.fired:
+                self.fired = True
+                run.interrupts.handle_sigint()
+
+    sleep = _InterruptMidWait(clock)
+    usage = AgentResponse(ok=False, text="", error="Usage limit reached, retry in 3600 seconds.")
+    provider = _FakeProvider([usage] + _scripted(2))
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="gracewait", max_iterations=2),
+        runner=_make_runner(paths, provider),
+        evaluator=_FakeEval(ok=True),
+        git=FakeGit(),
+        clock=clock,
+        sleep=sleep.__call__,
+    )
+    result = run.run(dry_run=True)
+    assert result.status == "complete"
+    assert sum(sleep.calls) < 3600
