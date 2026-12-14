@@ -322,13 +322,16 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "self_reflect_preamble": True,
         "min_debate_rounds": 1,
     },
-    # Crew fleet (firstmate s03): where finished work goes. ship_mode alone
-    # carries the defaults; structured keys (yolo, branch_prefix, pr_manual)
-    # stay absent unless the project sets them, so presence means explicit.
+    # Crew fleet (firstmate s08/s03): per-task dispatch profiles and where
+    # finished work goes. Every profile key is optional; unknown profiles fall
+    # back to "default". ship_mode alone carries the s03 defaults; structured
+    # keys (yolo, branch_prefix, pr_manual) stay absent unless set explicitly.
     # A task whose mode is the local-only default defers to ship_mode, any
     # other task mode wins as its own spec, and the read-only scout shape
     # always stays local.
     "crew": {
+        "profiles": {"default": {"launcher": "pi", "provider": None}},
+        "routing": {},
         # local-only | direct-pr, plus +modifiers and "key=value" pairs
         # ("direct-pr+yolo branch=feat/ pr=manual").
         "ship_mode": "local-only",

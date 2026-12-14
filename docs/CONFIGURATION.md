@@ -137,6 +137,27 @@ clk run --gauntlet-max-dispatches 100  # tighter session budget (0 = unlimited)
 `/gauntlet quick|standard|rigorous` (TUI) and `/clk-gauntlet <preset>`
 (Pi) change the intensity mid-session; `kickoff.sh --setup` asks about both
 when you run the wizard.
+## Crew dispatch profiles
+
+Each crew task runs through a named profile: which provider and model, which
+launcher, which backend, and how long to wait. `crew.routing` maps a task kind
+(`ship`, `scout`, `review`, `docs`, `overnight`, `default`) to a profile; an
+explicit override wins, then the routed profile, then `default`, then built-ins.
+An `agents.json` per-agent provider pin still wins over the profile. Unknown
+profile names warn and fall back to `default`.
+
+| Knob                 | Meaning                                                                                           | Default                          |
+|----------------------|---------------------------------------------------------------------------------------------------|----------------------------------|
+| `crew.profiles`      | Maps a profile name to `{provider, model, launcher, backend, timeout_s}`.                         | `{default: {launcher: pi}}`      |
+| `crew.routing`       | Maps a task kind to a profile name.                                                               | `{}`                             |
+
+```json
+{ "crew": {
+    "profiles": { "default": {"launcher": "pi"}, "fast": {"launcher": "tmux", "provider": "codex"} },
+    "routing": { "ship": "fast" }
+} }
+```
+
 ## Crew ship modes
 
 Finished crew work stays on the machine (`local-only`) or pushes a branch

@@ -16,6 +16,10 @@ from .backends import (
     TmuxBackend,
     select_backend,
 )
+from .profiles import (
+    DispatchProfile,
+    resolve_profile,
+)
 from .state import (
     SHAPES,
     STATUS_DEAD,
@@ -40,6 +44,7 @@ __all__ = [
     "BackendError",
     "BackendHandle",
     "CrewTask",
+    "DispatchProfile",
     "HeadlessBackend",
     "HerdrBackend",
     "TmuxBackend",
@@ -51,6 +56,7 @@ __all__ = [
     "load_task",
     "open_decisions",
     "reconcile",
+    "resolve_profile",
     "select_backend",
     "task_dir",
 ]
