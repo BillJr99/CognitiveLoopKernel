@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from clk_harness.orchestration.crew.backends import (
+    BackendError,
     BackendHandle,
     HeadlessBackend,
     HerdrBackend,
@@ -25,12 +31,16 @@ class FakeCompleted:
 class FakeStdin:
     def __init__(self):
         self.written = ""
+        self.closed = False
 
     def write(self, text):
         self.written += text
 
     def flush(self):
         pass
+
+    def close(self):
+        self.closed = True
 
 
 class FakePopen:
@@ -44,18 +54,36 @@ class FakePopen:
         self.pid = FakePopen._next_pid
         self.stdin = FakeStdin()
         self._alive = True
+        self.wait_calls = []
 
     def poll(self):
         return None if self._alive else 0
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        self._alive = False
+        return 0
+
+
+class StubbornPopen(FakePopen):
+    """Ignores the first wait (SIGTERM), dies on the second (SIGKILL)."""
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        if len(self.wait_calls) == 1:
+            raise subprocess.TimeoutExpired(cmd=self.cmd, timeout=timeout)
+        self._alive = False
+        return 0
 
 
 class FakeRunner:
     """Records subprocess calls; never shells out."""
 
-    def __init__(self, run_map=None):
+    def __init__(self, run_map=None, popen_cls=None):
         self.calls = []
         self.run_map = run_map or {}
         self.popens = []
+        self.popen_cls = popen_cls or FakePopen
 
     def run(self, cmd, **kwargs):
         self.calls.append(("run", list(cmd)))
@@ -67,9 +95,17 @@ class FakeRunner:
 
     def popen(self, cmd, **kwargs):
         self.calls.append(("popen", list(cmd)))
-        proc = FakePopen(cmd, kwargs.get("cwd"), kwargs.get("env"))
+        proc = self.popen_cls(cmd, kwargs.get("cwd"), kwargs.get("env"))
         self.popens.append(proc)
         return proc
+
+
+class FailingRunner(FakeRunner):
+    """Every run() raises CalledProcessError, like check=True on failure."""
+
+    def run(self, cmd, **kwargs):
+        self.calls.append(("run", list(cmd)))
+        raise subprocess.CalledProcessError(1, list(cmd))
 
 
 def test_select_falls_back_to_headless_when_tmux_missing() -> None:
@@ -147,3 +183,65 @@ def test_herdr_adapter_command_shape() -> None:
     assert ["herdr", "log", "t1"] in shapes
     assert ["herdr", "kill", "t1"] in shapes
     assert ["herdr", "status", "t1"] in shapes
+
+
+def test_headless_kill_reaps_closes_stdin_and_pops(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    backend = HeadlessBackend(log_dir=tmp_path, runner=runner)
+    handle = backend.spawn("t1", ["sleep", "60"], tmp_path, {})
+    proc = runner.popens[0]
+    backend.kill(handle)
+    assert proc.wait_calls, "kill must reap the child with wait()"
+    assert proc.stdin.closed is True
+    assert handle.pid not in backend._procs
+    assert backend.alive(handle) is False
+
+
+def test_headless_kill_escalates_to_sigkill(tmp_path: Path, monkeypatch) -> None:
+    signals = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: 4242)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append(sig))
+    runner = FakeRunner(popen_cls=StubbornPopen)
+    backend = HeadlessBackend(log_dir=tmp_path, runner=runner)
+    handle = backend.spawn("t1", ["sleep", "60"], tmp_path, {})
+    proc = runner.popens[0]
+    backend.kill(handle)
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+    assert len(proc.wait_calls) == 2
+    assert handle.pid not in backend._procs
+
+
+def test_tmux_spawn_and_send_wrap_called_process_error(tmp_path: Path) -> None:
+    backend = TmuxBackend(session="clk-demo", runner=FailingRunner())
+    with pytest.raises(BackendError):
+        backend.spawn("t1", ["make", "test"], tmp_path, {})
+    handle = BackendHandle(kind="tmux", task_id="t1", target="clk-demo:t1")
+    with pytest.raises(BackendError):
+        backend.send_text(handle, "hi")
+
+
+def test_herdr_spawn_and_send_wrap_called_process_error() -> None:
+    backend = HerdrBackend(runner=FailingRunner())
+    with pytest.raises(BackendError):
+        backend.spawn("t1", ["make", "test"], Path("/work"), {})
+    handle = BackendHandle(kind="herdr", task_id="t1", target="t1")
+    with pytest.raises(BackendError):
+        backend.send_text(handle, "hi")
+
+
+def test_tmux_send_text_is_literal_then_enter() -> None:
+    runner = FakeRunner()
+    backend = TmuxBackend(session="clk-demo", runner=runner)
+    backend.send_text(
+        BackendHandle(kind="tmux", task_id="t1", target="clk-demo:t1"), "-n"
+    )
+    sends = [c[1] for c in runner.calls if c[1][:2] == ["tmux", "send-keys"]]
+    assert sends[0] == ["tmux", "send-keys", "-t", "clk-demo:t1", "-l", "--", "-n"]
+    assert sends[1] == ["tmux", "send-keys", "-t", "clk-demo:t1", "Enter"]
+
+
+def test_headless_spawn_rejects_escaping_task_id(tmp_path: Path) -> None:
+    backend = HeadlessBackend(log_dir=tmp_path, runner=FakeRunner())
+    with pytest.raises(BackendError):
+        backend.spawn("../evil", ["true"], tmp_path, {})
+    assert not (tmp_path.parent / "evil.log").exists()
