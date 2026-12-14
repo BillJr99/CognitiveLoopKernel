@@ -317,3 +317,103 @@ def test_mission_wires_gauntlet_repair_serial(repo: Path) -> None:
     assert m.crew.gauntlet is not None
     assert m.crew.repair is not None
     assert m.crew.serial is not None
+
+
+# ---- fix-round-2 findings ------------------------------------------------------------------------
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_conflicted_merge_aborts_then_retries_after_repair(repo: Path) -> None:
+    paths = _paths(repo)
+
+    class ConflictingLauncher(FakeLauncher):
+        def __init__(self) -> None:
+            super().__init__(repo, paths)
+            self.first = True
+
+        def launch(self, task, *, backend, paths=None, brief_path=None, policy=None):  # noqa: ANN001
+            wt = Path(task.worktree)
+            if self.first:
+                self.first = False
+                (wt / "base.txt").write_text("crew\n", encoding="utf-8")
+            else:
+                (wt / "alpha.txt").write_text("alpha\n", encoding="utf-8")
+            _git(wt, "add", ".")
+            _git(wt, "commit", "-m", f"crew {task.id}")
+            (self.paths.state / "crew" / task.id / "DONE").write_text("done\n", encoding="utf-8")
+            return backend.spawn(task.id, ["python", "-c", "pass"], task.worktree, {})
+
+    repaired: list = []
+
+    def repair(task):  # noqa: ANN001
+        repaired.append(task.id)
+
+    launcher = ConflictingLauncher()
+    r = _runner(repo, paths, launcher, max_parallel=1, repair=repair)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["alpha.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["beta.txt"]},
+    ])
+    r.run(r._load_plan())
+    assert repaired == ["alpha"]
+    # A conflicted merge leaves MERGE_HEAD; after the abort/retry it must be gone.
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_headless_fallback_marks_done(repo: Path) -> None:
+    paths = _paths(repo)
+
+    class SilentAgentRunner:
+        agents_cfg: dict = {}
+        providers_cfg: dict = {}
+        clk_cfg: dict = {}
+        observer = None
+
+        def run(self, agent_name, objective):  # noqa: ANN001
+            return None
+
+    r = runner.CrewRunner(paths, SilentAgentRunner(), launcher=None, backend=FakeBackend(),
+                          headless=None, gauntlet=lambda wt: [], timeout=5.0)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+    assert r.run(r._load_plan()) == ["merged", "merged"]
+    assert (paths.state / "crew" / "alpha" / "DONE").exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_split_check_rejects_declared_dependencies(repo: Path) -> None:
+    paths = _paths(repo)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    plan = {"slices": [
+        {"id": "alpha", "objective": "a", "files": ["a.txt"]},
+        {"id": "beta", "objective": "b", "files": ["b.txt"], "depends_on": ["alpha"]},
+    ]}
+    assert runner.split_check(plan, repo) == "single"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_expand_files_treats_relative_and_absolute_the_same(repo: Path) -> None:
+    paths = _paths(repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    plan = {"slices": [
+        {"id": "alpha", "objective": "a", "files": ["src/*.py"]},
+        {"id": "beta", "objective": "b", "files": ["src/a.py"]},
+    ]}
+    assert runner.split_check(plan, repo) == "single"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_mission_reads_crew_config(repo: Path) -> None:
+    from clk_harness.orchestration.mission import MissionRunner
+
+    class FakeRunnerObject:
+        clk_cfg = {"crew": {"enabled": False, "auto_split": False, "max_parallel": 1}}
+
+    m = MissionRunner(_paths(repo), FakeRunnerObject(), object())
+    assert m.crew.enabled is False
+    assert m.crew.auto_split is False
+    assert m.crew.max_parallel == 1
