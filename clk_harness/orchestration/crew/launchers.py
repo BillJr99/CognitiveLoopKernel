@@ -20,7 +20,7 @@ from ...config import Paths
 from ...log import get_logger
 from .backends import Backend, BackendHandle, HeadlessBackend
 from .markers import instructions_text
-from .modes import ShipPolicy
+from .modes import MODE_DIRECT_PR, ShipPolicy
 from .state import CrewTask, task_dir
 from .worktrees import wt_dir
 
@@ -35,16 +35,35 @@ SHIP_POLICY = (
 )
 
 
-def _policy_text(policy: Union[str, ShipPolicy, None]) -> str:
-    """A caller-supplied policy as text; structured policies describe their mode."""
+def _policy_text(policy: Union[str, ShipPolicy, None], task: Optional[CrewTask] = None) -> str:
+    """A caller-supplied policy as text; structured policies describe their mode and branch.
+
+    The branch is the task's own (``<branch_prefix><task id>``), and a ``direct-pr`` policy
+    names the actions that mode carries: push the branch, open a PR, write the PR itself when
+    ``pr_manual``, and merge without asking only when ``yolo``.
+    """
     if policy is None:
         return SHIP_POLICY
     if isinstance(policy, str):
         return policy
     mode = getattr(policy, "mode", "") or "custom"
-    prefix = getattr(policy, "branch_prefix", "") or "the task branch"
+    prefix = getattr(policy, "branch_prefix", "") or ""
+    if task is not None and prefix:
+        branch = f"{prefix}{task.id}"
+    elif prefix:
+        branch = prefix
+    else:
+        branch = "the task branch"
+    if mode == MODE_DIRECT_PR:
+        steps = [f"push {branch} and open a PR"]
+        if getattr(policy, "pr_manual", False):
+            steps.append("write the PR title and body yourself")
+        steps.append("keep the worktree clean")
+        steps.append("report the commit sha with test evidence")
+        steps.append("merge without asking" if getattr(policy, "yolo", False) else "do not merge")
+        return f"Ship policy ({mode}): " + "; ".join(steps) + "."
     return (
-        f"Ship policy ({mode}): commit on {prefix}, keep the worktree clean, "
+        f"Ship policy ({mode}): commit on {branch}, keep the worktree clean, "
         "and report the commit sha with test evidence. Do not merge."
     )
 
@@ -104,17 +123,17 @@ def command_for(
     return [resolved, "--model", model] if model else [resolved]
 
 
-def build_brief(task: CrewTask, policy: Union[str, ShipPolicy] = SHIP_POLICY) -> str:
+def build_brief(task: CrewTask, policy: Union[str, ShipPolicy, None] = SHIP_POLICY) -> str:
     """The brief text: objective, the s02 marker protocol, and the ship policy."""
     return (
         f"# {task.title}\n\n"
         f"## Task objective\n{task.title}\n\n"
         f"## Marker protocol\n{instructions_text(task)}\n\n"
-        f"## Ship policy\n{_policy_text(policy)}\n"
+        f"## Ship policy\n{_policy_text(policy, task)}\n"
     )
 
 
-def write_brief(path: Path, task: CrewTask, policy: str = SHIP_POLICY) -> Path:
+def write_brief(path: Path, task: CrewTask, policy: Union[str, ShipPolicy, None] = SHIP_POLICY) -> Path:
     """Write the brief atomically so a reader never sees half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -187,7 +206,7 @@ class PiLauncher:
         cwd = Path(task.worktree) if task.worktree else wt_dir(paths, task.id)
         cwd.mkdir(parents=True, exist_ok=True)
         target = brief_path or (task_dir(paths, task.id) / "brief.md")
-        write_brief(target, task, _policy_text(policy))
+        write_brief(target, task, policy)
 
         environment: Dict[str, str] = {}
         environment["CLK_TASK_ID"] = task.id
