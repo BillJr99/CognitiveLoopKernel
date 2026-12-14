@@ -79,6 +79,30 @@ class Paths:
         # so paths.workspace == paths.root. Old call sites keep working.
         self.workspace = self.root
 
+    @classmethod
+    def for_worktree(cls, paths: "Paths", wt: Path | str) -> "Paths":
+        """A Paths rooted at a worktree whose ``.clk`` tree stays on the main project.
+
+        The crew worktree holds the checkout; state, logs, runs and config
+        keep pointing at the project the task was created from.
+        """
+        inst = cls(Path(wt))
+        inst.clk = paths.clk
+        inst.config = paths.config
+        inst.workflows = paths.workflows
+        inst.prompts = paths.prompts
+        inst.state = paths.state
+        inst.logs = paths.logs
+        inst.tools = paths.tools
+        inst.venv = paths.venv
+        inst.runs = paths.runs
+        inst.backups = paths.backups
+        inst.cache = paths.cache
+        inst.blackboard = paths.blackboard
+        inst.harness = paths.harness
+        inst.workspace = inst.root
+        return inst
+
     def ensure(self) -> None:
         """Create all directories. Idempotent."""
         for p in [
