@@ -136,7 +136,7 @@ class CapGate:
     """A semaphore cap for concurrent crew worktrees."""
 
     def __init__(self, limit: int = DEFAULT_MAX_PARALLEL) -> None:
-        self._sem = threading.Semaphore(max(1, int(limit)))
+        self._sem = threading.BoundedSemaphore(max(1, int(limit)))
 
     def acquire(self, timeout: Optional[float] = None) -> bool:
         """Take a slot; with a timeout, ``False`` instead of waiting."""
