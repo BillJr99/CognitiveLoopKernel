@@ -178,7 +178,8 @@ def test_quiet_and_afk_persist(tmp_path: Path) -> None:
 def test_dead_task_is_needs_you_not_next(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     create_task(paths, "dead", title="Dead task", clock=_clock("2026-12-14T00:00:01"))
-    create_task(paths, "live", title="Live task", clock=_clock("2026-12-14T00:00:02"))
+    append_status(paths, "dead", "NEEDS_DECISION", "pick a host", clock=_clock("2026-12-14T00:00:02"))
+    create_task(paths, "live", title="Live task", clock=_clock("2026-12-14T00:00:03"))
     reconcile(paths, lambda task: task.id == "live")
 
     result = digest.bearings(paths)
@@ -190,7 +191,7 @@ def test_dead_task_is_needs_you_not_next(tmp_path: Path) -> None:
     assert entry["reason"] == "no live backend"
     assert entry["impact"] == "blocked"
 
-    # ahoy skips the dead task entirely.
+    # ahoy suppresses the dead task's open decision entirely.
     ahoy = digest.ahoy(paths, "2000-01-01T00:00:00")
     assert "dead" not in {item["task"] for item in ahoy.decisions}
 
@@ -205,6 +206,19 @@ def test_done_scout_questions_are_surfaced(tmp_path: Path) -> None:
     assert [item["impact"] for item in result.decisions] == ["scout"]
     assert result.decisions[0]["task"] == "scout"
     assert result.decisions[0]["text"] == "Which backend fits?"
+
+
+def test_done_scout_keeps_both_status_decision_and_report_questions(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    create_task(paths, "scout", title="Scout the codebase", shape="scout", clock=_clock("2026-12-14T00:00:01"))
+    append_status(paths, "scout", "NEEDS_DECISION", "Choose a host", clock=_clock("2026-12-14T00:00:02"))
+    save_report(paths, "scout", "Done looking.\n\n## Decisions\n- Which package?\n")
+    append_status(paths, "scout", "DONE", "finished", clock=_clock("2026-12-14T00:00:03"))
+
+    result = digest.ahoy(paths, "2000-01-01T00:00:00")
+    assert [item["impact"] for item in result.decisions] == ["needs-decision", "scout"]
+    assert [item["task"] for item in result.decisions] == ["scout", "scout"]
+    assert [item["text"] for item in result.decisions] == ["Choose a host", "Which package?"]
 
 
 def test_write_bearings_file_writes_dated_markdown(tmp_path: Path) -> None:
