@@ -2,10 +2,11 @@
 
 ``crew.ship_mode`` says where finished work goes: ``local-only`` (stay on the
 machine) or ``direct-pr`` (push a branch and open a PR). Modifiers travel in
-the same string (``direct-pr+yolo branch=feat/ pr=manual``); every structured
-key is optional and overrides the string when both are set. A task whose mode
-is the ``local-only`` default defers to the project string; any other task
-mode wins. The read-only ``scout`` shape always stays local.
+the same string (``direct-pr+yolo branch=feat/ pr=manual``). Every structured
+key is optional: a key present in the block overrides the string, and a
+modifier named in the task string overrides both. A task whose mode is the
+``local-only`` default defers to the project string; any other task mode wins.
+The read-only ``scout`` shape always stays local.
 
 Pure data: no git calls, no processes, no network, no model calls.
 
@@ -105,12 +106,13 @@ def effective_policy(clk_cfg: Dict[str, Any], task: CrewTask) -> ShipPolicy:
     """The ship policy for one task: project default, task override.
 
     Layering, weakest first: built-in defaults, then the project
-    ``ship_mode`` string, then project structured keys, then the task spec
-    when it is not the ``local-only`` default. A structured key applies
-    only when it differs from its default (so initialized defaults never
-    clobber packed modifiers) and only for modifiers the winning spec left
-    unset. ``local-only`` always implies no yolo and no manual PR — that
-    clamps unknown modes and read-only ``scout`` tasks alike.
+    ``ship_mode`` string, then explicitly present project structured keys,
+    then the task spec's own explicit fields when its mode is not the
+    ``local-only`` default. Presence is explicitness: generated defaults
+    carry no structured keys, so any key found in the block beats the
+    string, and any modifier named in the task string beats both.
+    ``local-only`` always implies no yolo and no manual PR — that clamps
+    unknown modes and read-only ``scout`` tasks alike.
     """
     block = clk_cfg.get("crew") or {}
     if not isinstance(block, dict):
@@ -118,18 +120,13 @@ def effective_policy(clk_cfg: Dict[str, Any], task: CrewTask) -> ShipPolicy:
         block = {}
     raw_ship = block.get("ship_mode", DEFAULT_SHIP_MODE)
     ship_mode = raw_ship if isinstance(raw_ship, str) and raw_ship.strip() else DEFAULT_SHIP_MODE
-    task_mode = (task.mode or "").strip()
-    if task_mode and task_mode.lower() != MODE_LOCAL_ONLY:
-        policy, explicit = _parse_with_explicit(task_mode)
-    else:
-        policy, explicit = _parse_with_explicit(ship_mode)
-    keyed = (
-        ("yolo", "yolo", DEFAULT_YOLO),
-        ("branch_prefix", "branch_prefix", DEFAULT_BRANCH_PREFIX),
-        ("pr_manual", "pr_manual", DEFAULT_PR_MANUAL),
-    )
-    for key, field, default in keyed:
-        if key not in block or block[key] == default or field in explicit:
+    policy, _ = _parse_with_explicit(ship_mode)
+    for key, field in (
+        ("yolo", "yolo"),
+        ("branch_prefix", "branch_prefix"),
+        ("pr_manual", "pr_manual"),
+    ):
+        if key not in block:
             continue
         value = block[key]
         if field == "branch_prefix":
@@ -139,6 +136,13 @@ def effective_policy(clk_cfg: Dict[str, Any], task: CrewTask) -> ShipPolicy:
             policy.branch_prefix = value
         else:
             setattr(policy, field, bool(value))
+    task_mode = (task.mode or "").strip()
+    if task_mode and task_mode.lower() != MODE_LOCAL_ONLY:
+        task_policy, task_explicit = _parse_with_explicit(task_mode)
+        policy.mode = task_policy.mode
+        for field in ("yolo", "branch_prefix", "pr_manual"):
+            if field in task_explicit:
+                setattr(policy, field, getattr(task_policy, field))
     if task.shape == "scout":
         policy.mode = MODE_LOCAL_ONLY
     if policy.mode == MODE_LOCAL_ONLY:
