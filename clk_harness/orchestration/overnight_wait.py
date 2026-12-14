@@ -227,6 +227,7 @@ class InterruptHandler:
         self,
         *,
         kill_pg: Optional[Callable[[int], None]] = None,
+        pgid_alive: Optional[Callable[[int], bool]] = None,
         stop_file: Optional[Path | str] = None,
     ) -> None:
         self.interrupts = 0
@@ -235,12 +236,44 @@ class InterruptHandler:
         self._pgids: List[int] = []
         self._pgid_procs: Dict[int, Any] = {}
         self._kill_pg = kill_pg or self._default_kill_pg
+        self._pgid_alive = pgid_alive or self._default_pgid_alive
         self.stop_file = Path(stop_file) if stop_file is not None else None
 
     @staticmethod
     def _default_kill_pg(pgid: int) -> None:
         with contextlib.suppress(OSError, ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
+
+    @staticmethod
+    def _default_pgid_alive(pgid: int) -> bool:
+        """True when at least one live non-zombie process belongs to session/group ``pgid``."""
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+                except OSError:
+                    continue
+                rparen = stat.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                if len(fields) >= 4 and fields[0] != "Z":
+                    try:
+                        if int(fields[2]) == pgid and int(fields[3]) == pgid:
+                            return True
+                    except ValueError:
+                        continue
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
 
     def note_pgid(self, pgid: int, proc: Any = None) -> None:
         """Remember a provider process group (and optional Popen handle) to kill on force-stop."""
@@ -250,17 +283,21 @@ class InterruptHandler:
             self._pgid_procs[pgid] = proc
 
     def forget_pgid(self, pgid: int) -> None:
-        """Drop a reaped group so a later force-stop cannot kill a recycled PID."""
+        """Drop a group only once no live members remain in that session/group."""
+        if self._pgid_alive(pgid):
+            return
         if pgid in self._pgids:
             self._pgids.remove(pgid)
         self._pgid_procs.pop(pgid, None)
 
     def _prune_exited_pgids(self) -> None:
-        """Drop any tracked process whose retained handle now confirms exit."""
+        """Drop any tracked process whose leader exited and whose session/group is now empty."""
         for pgid, proc in list(self._pgid_procs.items()):
             try:
-                if proc.poll() is not None:
-                    self.forget_pgid(pgid)
+                if proc.poll() is not None and not self._pgid_alive(pgid):
+                    if pgid in self._pgids:
+                        self._pgids.remove(pgid)
+                    self._pgid_procs.pop(pgid, None)
             except Exception:
                 continue
 
