@@ -100,6 +100,17 @@ class FakeRunner:
         return proc
 
 
+class DiesEventuallyPopen(FakePopen):
+    """wait() times out twice (TERM then KILL grace), then reaps."""
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        if len(self.wait_calls) < 3:
+            raise subprocess.TimeoutExpired(cmd=self.cmd, timeout=timeout)
+        self._alive = False
+        return 0
+
+
 class FailingRunner(FakeRunner):
     """Every run() raises CalledProcessError, like check=True on failure."""
 
@@ -240,6 +251,21 @@ def test_tmux_send_text_is_literal_then_enter() -> None:
     sends = [c[1] for c in runner.calls if c[1][:2] == ["tmux", "send-keys"]]
     assert sends[0] == ["tmux", "send-keys", "-t", "clk-demo:t1", "-l", "--", "-n"]
     assert sends[1] == ["tmux", "send-keys", "-t", "clk-demo:t1", "Enter"]
+
+
+def test_headless_kill_double_timeout_raises_and_retains(tmp_path: Path, monkeypatch) -> None:
+    signals = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: 4242)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append(sig))
+    runner = FakeRunner(popen_cls=DiesEventuallyPopen)
+    backend = HeadlessBackend(log_dir=tmp_path, runner=runner)
+    handle = backend.spawn("t1", ["sleep", "60"], tmp_path, {})
+    with pytest.raises(BackendError):
+        backend.kill(handle)
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+    assert handle.pid in backend._procs  # handle retained for a later retry
+    backend.kill(handle)  # retry reaps it
+    assert handle.pid not in backend._procs
 
 
 def test_headless_spawn_rejects_escaping_task_id(tmp_path: Path) -> None:
