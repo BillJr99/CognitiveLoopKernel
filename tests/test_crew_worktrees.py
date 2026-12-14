@@ -117,3 +117,9 @@ def test_max_parallel_defaults_to_three() -> None:
     assert max_parallel({"crew": {}}) == 3
     assert max_parallel({"crew": {"max_parallel": 1}}) == 1
     assert max_parallel({"crew": {"max_parallel": "bogus"}}) == 3
+
+
+def test_capgate_extra_release_raises() -> None:
+    gate = CapGate(1)
+    with pytest.raises(ValueError):
+        gate.release()
