@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from clk_harness.config import Paths
 from clk_harness.orchestration.crew.backends import HeadlessBackend
-from clk_harness.orchestration.crew.launchers import PiLauncher, build_brief
+from clk_harness.orchestration.crew.launchers import PiLauncher, build_brief, command_for
+from clk_harness.orchestration.crew.modes import ShipPolicy
 from clk_harness.orchestration.crew.state import CrewTask
 
 
@@ -61,12 +64,76 @@ def test_command_uses_model_from_profile() -> None:
     assert cmd[1:3] == ["--model", "llmproxy/deep"]
 
 
+def test_command_has_no_default_model(tmp_path: Path) -> None:
+    cmd = PiLauncher(FakeBackend(), command="pi").command_for(
+        _task(profile=None), env={"PATH": str(tmp_path)}
+    )
+    assert "--model" not in cmd
+    assert "llmproxy" not in " ".join(cmd)
+
+
+def test_launch_passes_only_the_task_env_overlay(tmp_path: Path) -> None:
+    backend = FakeBackend()
+    launcher = PiLauncher(backend, command=sys.executable)
+    paths = Paths(tmp_path / "project")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    fake = tmp_path / "fake.py"
+    fake.write_text("import sys\n", encoding="utf-8")
+    launcher.launch(_task(worktree=str(worktree)), paths=paths, brief_path=fake)
+    assert set(backend.spawned[-1]["env"]) == {"CLK_TASK_ID", "CLK_CREW_DIR", "CLK_BRIEF_PATH"}
+
+
+def test_command_resolves_local_pi_only_when_executable(tmp_path: Path, monkeypatch) -> None:
+    local = tmp_path / ".clk" / "tools" / "pi" / "bin" / "pi"
+    local.parent.mkdir(parents=True)
+    local.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    local.chmod(0o755)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    cmd = command_for(
+        _task(worktree=str(tmp_path)), workdir=tmp_path,
+        default_model="llmproxy/flagship__free",
+    )
+    assert cmd[0] == str(local)
+    assert cmd[1:3] == ["--model", "llmproxy/flagship__free"]
+
+
+def test_command_raises_when_pi_is_missing(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    try:
+        command_for(_task(worktree=str(empty)), workdir=empty)
+    except ValueError as exc:
+        assert "pi CLI not found" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_launch_without_paths_raises() -> None:
+    try:
+        PiLauncher(FakeBackend()).launch(_task(), paths=None)
+    except ValueError as exc:
+        assert "needs Paths" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
+
+
 def test_brief_contains_marker_paths_and_objective(tmp_path: Path) -> None:
     brief = build_brief(_task(id="marker-task", title="Make the detector pass"))
     assert "Make the detector pass" in brief
     assert ".clk/state/crew/marker-task/" in brief
     assert "DONE" in brief
     assert "BLOCKED" in brief
+
+
+def test_default_ship_policy_has_no_private_names(tmp_path: Path) -> None:
+    brief = build_brief(_task())
+    lowered = brief.lower()
+    assert "bill-precheck" not in lowered
+    assert "lane-event" not in lowered
+    assert "marker protocol" in lowered
+    assert "Ship policy (direct-pr)" in build_brief(_task(), ShipPolicy(mode="direct-pr", branch_prefix="feat/"))
 
     target = tmp_path / "brief.md"
     target.write_text(brief, encoding="utf-8")
@@ -89,7 +156,7 @@ def test_launch_with_fake_pi_script_end_to_end_writes_done(tmp_path: Path) -> No
     worktree = tmp_path / "wt"
     worktree.mkdir()
     runner = FakeRunner()
-    backend = HeadlessBackend(runner=runner)
+    backend = HeadlessBackend(runner=runner, log_dir=tmp_path / "logs")
     launcher = PiLauncher(backend, command=str(fake_pi), profiles=None)
     paths = Paths(tmp_path / "project")
     handle = launcher.launch(_task(worktree=str(worktree)), paths=paths)
@@ -99,10 +166,14 @@ def test_launch_with_fake_pi_script_end_to_end_writes_done(tmp_path: Path) -> No
     while not (crew / "DONE").exists() and time.time() < deadline:
         time.sleep(0.02)
     assert (crew / "DONE").read_text(encoding="utf-8") == "ok"
-    assert "--model" in (crew / "spawn.txt").read_text(encoding="utf-8").splitlines()
     assert handle.task_id == "t1"
     cmd, kwargs = runner.commands[-1]
-    assert cmd == [str(fake_pi), "--model", "llmproxy/flagship__free"]
+    assert cmd == [str(fake_pi)]
     assert kwargs["cwd"] == str(worktree)
+    for key in ("CLK_TASK_ID", "CLK_CREW_DIR", "CLK_BRIEF_PATH"):
+        assert key in kwargs["env"]
     assert kwargs["env"]["CLK_TASK_ID"] == "t1"
     assert kwargs["env"]["CLK_CREW_DIR"] == str(crew)
+    assert (tmp_path / "logs" / "t1.log").exists()
+    backend.kill(handle)
+    assert not backend.alive(handle)

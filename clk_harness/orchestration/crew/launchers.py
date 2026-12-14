@@ -20,19 +20,33 @@ from ...config import Paths
 from ...log import get_logger
 from .backends import Backend, BackendHandle, HeadlessBackend
 from .markers import instructions_text
+from .modes import ShipPolicy
 from .state import CrewTask, task_dir
 from .worktrees import wt_dir
 
 logger = get_logger(__name__)
 
-#: Free route used when a profile does not name a model.
-DEFAULT_PI_MODEL = "llmproxy/flagship__free"
-
-#: The standing ship rule every brief carries.
+#: The standing ship rule every brief carries. It names the local marker
+#: protocol, never a private tool.
 SHIP_POLICY = (
-    "Ship policy: commit on the task branch, keep the tree clean, run "
-    "bill-precheck, push the branch and report CODED with the sha. Do not merge."
+    "Ship policy: finish the task objective, keep the worktree clean, commit "
+    "the result on the task branch, and report the commit sha with test "
+    "evidence. Do not merge."
 )
+
+
+def _policy_text(policy: Union[str, ShipPolicy, None]) -> str:
+    """A caller-supplied policy as text; structured policies describe their mode."""
+    if policy is None:
+        return SHIP_POLICY
+    if isinstance(policy, str):
+        return policy
+    mode = getattr(policy, "mode", "") or "custom"
+    prefix = getattr(policy, "branch_prefix", "") or "the task branch"
+    return (
+        f"Ship policy ({mode}): commit on {prefix}, keep the worktree clean, "
+        "and report the commit sha with test evidence. Do not merge."
+    )
 
 #: A profile name to model, or a callable resolving one.
 ProfileMap = Union[Mapping[str, str], Callable[[str], Optional[str]]]
@@ -42,8 +56,9 @@ def _resolve_model(
     profile: str,
     profiles: Optional[ProfileMap],
     env: Mapping[str, str],
-) -> str:
-    """The model for ``profile``: profile map first, then CLK_PI_MODEL, then free."""
+    default: Optional[str] = None,
+) -> Optional[str]:
+    """The model for ``profile``: profile map, then CLK_PI_MODEL, then a default."""
     model = ""
     if profiles is None:
         model = ""
@@ -51,7 +66,8 @@ def _resolve_model(
         model = profiles(profile) or ""
     else:
         model = profiles.get(profile, "") or ""
-    return model.strip() or env.get("CLK_PI_MODEL", "").strip() or DEFAULT_PI_MODEL
+    model = model.strip() or env.get("CLK_PI_MODEL", "").strip()
+    return model or (default.strip() if default else None)
 
 
 def command_for(
@@ -60,27 +76,41 @@ def command_for(
     command: Optional[str] = None,
     profiles: Optional[ProfileMap] = None,
     env: Optional[Mapping[str, str]] = None,
+    workdir: Optional[Path] = None,
+    default_model: Optional[str] = None,
 ) -> List[str]:
-    """The pi command for ``task``, with the model from its profile."""
+    """The pi command for ``task``, with the model from its profile.
+
+    When no command is configured and pi is not on PATH, the local
+    ``.clk/tools/pi/bin/pi`` under the resolved worktree is used only if it
+    exists and is executable; otherwise this raises instead of returning a
+    command that cannot start.
+    """
     environment = dict(os.environ if env is None else env)
     executable = command or "pi"
     if command:
         resolved = executable
     else:
-        resolved = shutil.which(executable) or str(
-            Path(task.worktree or ".") / ".clk" / "tools" / "pi" / "bin" / "pi"
-        )
-    model = _resolve_model(task.profile or "", profiles, environment)
-    return [resolved, "--model", model]
+        found = shutil.which(executable)
+        if found is not None:
+            resolved = found
+        else:
+            root = Path(workdir) if workdir is not None else Path(task.worktree or ".")
+            local = root / ".clk" / "tools" / "pi" / "bin" / "pi"
+            if not (local.exists() and os.access(local, os.X_OK)):
+                raise ValueError(f"pi CLI not found locally or on PATH; looked at {local}")
+            resolved = str(local)
+    model = _resolve_model(task.profile or "", profiles, environment, default_model)
+    return [resolved, "--model", model] if model else [resolved]
 
 
-def build_brief(task: CrewTask, policy: str = SHIP_POLICY) -> str:
+def build_brief(task: CrewTask, policy: Union[str, ShipPolicy] = SHIP_POLICY) -> str:
     """The brief text: objective, the s02 marker protocol, and the ship policy."""
     return (
         f"# {task.title}\n\n"
         f"## Task objective\n{task.title}\n\n"
         f"## Marker protocol\n{instructions_text(task)}\n\n"
-        f"## Ship policy\n{policy}\n"
+        f"## Ship policy\n{_policy_text(policy)}\n"
     )
 
 
@@ -122,16 +152,25 @@ class PiLauncher:
         *,
         command: Optional[str] = None,
         profiles: Optional[ProfileMap] = None,
+        default_model: Optional[str] = None,
         clock: Optional[Callable[[], str]] = None,
     ) -> None:
         self.backend = backend or HeadlessBackend()
         self.command = command
         self.profiles = profiles
+        self.default_model = default_model
         # Reserved for briefs that need a timestamp; kept out of the command path.
         self.clock = clock
 
-    def command_for(self, task: CrewTask) -> List[str]:
-        return command_for(task, command=self.command, profiles=self.profiles)
+    def command_for(
+        self, task: CrewTask, *,
+        workdir: Optional[Path] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> List[str]:
+        return command_for(
+            task, command=self.command, profiles=self.profiles,
+            workdir=workdir, env=env, default_model=self.default_model,
+        )
 
     def launch(
         self,
@@ -140,21 +179,21 @@ class PiLauncher:
         backend: Optional[Backend] = None,
         paths: Optional[Paths] = None,
         brief_path: Optional[Path] = None,
+        policy: Union[str, ShipPolicy, None] = None,
     ) -> BackendHandle:
         active = backend or self.backend
         if paths is None:
             raise ValueError("PiLauncher.launch needs Paths to resolve the worktree")
         cwd = Path(task.worktree) if task.worktree else wt_dir(paths, task.id)
         cwd.mkdir(parents=True, exist_ok=True)
-        target = brief_path or (task_dir(paths, task.id) / "brief.md" if paths else cwd / "brief.md")
-        write_brief(target, task)
+        target = brief_path or (task_dir(paths, task.id) / "brief.md")
+        write_brief(target, task, _policy_text(policy))
 
-        environment: Dict[str, str] = dict(os.environ)
-        crew = task_dir(paths, task.id) if paths else cwd
+        environment: Dict[str, str] = {}
         environment["CLK_TASK_ID"] = task.id
-        environment["CLK_CREW_DIR"] = str(crew)
+        environment["CLK_CREW_DIR"] = str(task_dir(paths, task.id))
         environment["CLK_BRIEF_PATH"] = str(target)
 
-        cmd = self.command_for(task)
+        cmd = self.command_for(task, workdir=cwd)
         logger.info("crew: launching %s in %s", self.kind, cwd)
         return active.spawn(task.id, cmd, cwd, environment)
