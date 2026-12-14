@@ -37,6 +37,7 @@ from . import deliberation as _deliberation
 from . import done_gate as _done_gate
 from .agent import AgentRunner
 from .autoresearch_loop import AutoresearchLoop
+from .crew.runner import CrewRunner
 from .evaluator import Evaluator
 from .ralph_loop import RalphLoop
 from .telemetry import CycleTelemetry
@@ -203,6 +204,9 @@ class MissionRunner:
         self.paths = paths
         self.runner = runner
         self.evaluator = evaluator
+        # Parallel crew (firstmate s09): on by default; a split plan runs the crew, otherwise the
+        # phase falls through to its normal engine exactly as before.
+        self.crew = CrewRunner(self.paths, self.runner)
 
     # -- config accessors --------------------------------------------------
 
@@ -424,7 +428,11 @@ class MissionRunner:
             except Exception as exc:
                 log_exception("orchestration.mission._run_phase.autoresearch", exc)
                 return []
-        # default: workflow engine
+        # default: workflow engine. A disjoint CREW plan takes over the phase; otherwise today's
+        # behaviour is unchanged.
+        crew_results = self.crew.maybe_run(phase)
+        if crew_results is not None:
+            return list(crew_results)
         wf_name = phase.workflow or phase.id
         wf_path = self.paths.workflows / f"{wf_name}.yaml"
         if not wf_path.exists():

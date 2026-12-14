@@ -678,6 +678,19 @@ B. Decomposition + workflow
 - Author the project's `engineering` workflow with PROPOSE_WORKFLOW so the
   harness uses your roster on the next cycle. You may also author other
   workflows (discovery, validation, etc.) when relevant.
+- Parallel crew: when the plan has two or more independent slices (disjoint
+  file sets), write a CREW block to `.clk/state/crew/plan.json` instead of a
+  single workflow:
+  ```json
+  {"slices": [
+    {"id": "alpha", "objective": "one line", "files": ["a.py"]},
+    {"id": "beta", "objective": "one line", "files": ["b.py"]}
+  ]}
+  ```
+  The harness checks that the file sets are disjoint; if they are, it runs up
+  to `crew.max_parallel` ship tasks at once, each in its own worktree, and
+  merges each back in order with a `[crew]` commit. Slices that share a file
+  are not split, and the mission runs exactly as it does today.
 - Identify dependencies between sub-objectives.
 - Flag the smallest vertical slice that can be implemented next.
 

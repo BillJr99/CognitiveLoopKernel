@@ -1,0 +1,233 @@
+"""Tests for the parallel crew runner (s09): split, launch, merge, conflict fallback.
+
+Real git repos in tmp_path; the launcher and backend are fakes, so no tmux, pi, gh, docker,
+network or model call. The fake launcher commits one file per slice and writes the DONE marker.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from clk_harness.config import Paths
+from clk_harness.orchestration.crew import runner
+from clk_harness.orchestration.crew.backends import Backend, BackendHandle
+
+GIT = shutil.which("git") is not None
+
+
+def _git(repo: Path, *args: str) -> str:
+    out = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {out.stderr}")
+    return out.stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    if not GIT:
+        pytest.skip("git needed")
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init")
+    _git(root, "config", "user.email", "test@example.com")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "commit.gpgsign", "false")
+    (root / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "base")
+    return root
+
+
+def _paths(repo: Path) -> Paths:
+    return Paths(root=repo)
+
+
+def _plan_file(paths: Paths) -> Path:
+    return paths.state / "crew" / "plan.json"
+
+
+def _write_plan(paths: Paths, slices: list) -> None:
+    path = _plan_file(paths)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"slices": slices}), encoding="utf-8")
+
+
+class FakeBackend(Backend):
+    kind = "fake"
+
+    def __init__(self) -> None:
+        self.handles: dict = {}
+
+    def available(self) -> bool:
+        return True
+
+    def spawn(self, task_id, cmd, cwd, env=None) -> BackendHandle:  # noqa: ANN001
+        handle = BackendHandle(kind=self.kind, task_id=task_id)
+        self.handles[task_id] = handle
+        return handle
+
+    def alive(self, handle) -> bool:  # noqa: ANN001
+        return False
+
+    def send_text(self, handle, text) -> None:  # noqa: ANN001
+        pass
+
+    def capture_tail(self, handle) -> str:  # noqa: ANN001
+        return ""
+
+    def kill(self, handle) -> None:  # noqa: ANN001
+        pass
+
+
+class FakeLauncher:
+    """Commits one file per slice and writes the DONE marker, tracking concurrency."""
+
+    kind = "fake"
+
+    def __init__(self, repo: Path, paths: Paths, *, delay: float = 0.0) -> None:
+        self.repo = repo
+        self.paths = paths
+        self.delay = delay
+        self.active = 0
+        self.max_active = 0
+        self.lock = threading.Lock()
+
+    def command_for(self, task):  # noqa: ANN001
+        return ["python", "-c", "pass"]
+
+    def launch(self, task, *, backend, paths=None, brief_path=None, policy=None):  # noqa: ANN001
+        with self.lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        handle = backend.spawn(task.id, ["python", "-c", "pass"], task.worktree, {})
+        try:
+            if self.delay:
+                time.sleep(self.delay)
+            wt = Path(task.worktree)
+            (wt / f"{task.id}.txt").write_text(task.id + "\n", encoding="utf-8")
+            _git(wt, "add", ".")
+            _git(wt, "commit", "-m", f"crew {task.id}")
+            (self.paths.state / "crew" / task.id / "DONE").write_text("done\n", encoding="utf-8")
+        finally:
+            with self.lock:
+                self.active -= 1
+        return handle
+
+
+def _runner(repo: Path, paths: Paths, launcher, **kw) -> runner.CrewRunner:  # noqa: ANN001
+    return runner.CrewRunner(
+        paths, None, launcher=launcher, backend=kw.pop("backend", FakeBackend()),
+        gauntlet=kw.pop("gauntlet", lambda wt: []), **kw,
+    )
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_disjoint_slices_run_parallel_and_merge(repo: Path) -> None:
+    paths = _paths(repo)
+    launcher = FakeLauncher(repo, paths, delay=0.05)
+    r = _runner(repo, paths, launcher, max_parallel=2)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+    out = r.maybe_run()
+    assert launcher.max_active == 2
+    assert out == ["merged", "merged"]
+    # both branches are merged into the main line, in slice order
+    log = _git(repo, "log", "--oneline")
+    assert "[crew] alpha" in log and "[crew] beta" in log
+    assert (repo / "alpha.txt").read_text() == "alpha\n"
+    assert (repo / "beta.txt").read_text() == "beta\n"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_overlapping_files_fall_back_single(repo: Path) -> None:
+    paths = _paths(repo)
+    launcher = FakeLauncher(repo, paths)
+    r = _runner(repo, paths, launcher)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["same.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["same.txt"]},
+    ])
+    assert r.maybe_run() is None
+    assert launcher.max_active == 0
+    assert not (repo / "same.txt").exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_conflict_triggers_one_repair_then_serial(repo: Path) -> None:
+    paths = _paths(repo)
+
+    class ConflictingLauncher(FakeLauncher):
+        def launch(self, task, *, backend, paths=None, brief_path=None, policy=None):  # noqa: ANN001
+            if task.id == "beta":
+                handle = backend.spawn(task.id, ["python", "-c", "pass"], task.worktree, {})
+                wt = Path(task.worktree)
+                (wt / "alpha.txt").write_text("beta\n", encoding="utf-8")
+                _git(wt, "add", ".")
+                _git(wt, "commit", "-m", "beta edits alpha.txt")
+                (self.paths.state / "crew" / task.id / "DONE").write_text("done\n", encoding="utf-8")
+                return handle
+            return super().launch(task, backend=backend, paths=paths, brief_path=brief_path, policy=policy)
+
+    repairs: list = []
+    serials: list = []
+
+    def repair(task):  # noqa: ANN001
+        repairs.append(task.id)
+
+    def serial(task):  # noqa: ANN001
+        serials.append(task.id)
+        (repo / "a.txt").write_text("repaired\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "serial repair")
+        return "serial"
+
+    r = _runner(repo, paths, ConflictingLauncher(repo, paths), max_parallel=1,
+                repair=repair, serial=serial)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+    out = r.run(r._load_plan())
+    assert repairs == ["beta"]
+    assert serials == ["beta"]
+    assert out[-1] == "serial"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_cap_respected(repo: Path) -> None:
+    paths = _paths(repo)
+    launcher = FakeLauncher(repo, paths, delay=0.05)
+    r = _runner(repo, paths, launcher, max_parallel=1)
+    _write_plan(paths, [
+        {"id": "a", "objective": "a", "files": ["a.txt"]},
+        {"id": "b", "objective": "b", "files": ["b.txt"]},
+        {"id": "c", "objective": "c", "files": ["c.txt"]},
+    ])
+    assert r.run(r._load_plan()) == ["merged", "merged", "merged"]
+    assert launcher.max_active == 1
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_disabled_flag_is_todays_behavior(repo: Path) -> None:
+    paths = _paths(repo)
+    launcher = FakeLauncher(repo, paths)
+    r = _runner(repo, paths, launcher, enabled=False)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+    assert r.maybe_run() is None
+    assert launcher.max_active == 0
+    assert runner.split_check({"slices": [
+        {"id": "alpha", "objective": "a", "files": ["a.txt"]},
+        {"id": "beta", "objective": "b", "files": ["b.txt"]},
+    ]}, repo) == "crew"
