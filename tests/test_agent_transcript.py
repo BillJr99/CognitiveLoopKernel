@@ -231,6 +231,24 @@ def test_route_blocking_skips_meta_phase_unknown_self_cycle_and_async(
     assert host.dispatched == []
 
 
+def test_route_blocking_depth_cap_precedes_the_target_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(transcript, "log_event", lambda paths, event, **k: events.append(event))
+    host = _Host(
+        _paths(tmp_path),
+        agents_cfg={"agents": {}},
+        clk_cfg={"robustness": {"max_qa_depth": 1}},
+    )
+    # The target is unknown, so only the depth cap can produce qa_chain_capped
+    # here rather than qa_target_unknown.
+    q = _post("q1", post_type="question", target="zzz", urgency="blocking")
+    host._route_blocking_questions(_run("a", ""), [q], {"qa_chain": ["c"]})
+    assert host.dispatched == []
+    assert events == ["qa_chain_capped"]
+
+
 def test_route_blocking_respects_the_depth_cap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(transcript, "log_event", lambda *a, **k: None)
     host = _Host(
