@@ -24,11 +24,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from ..config import Paths
 from ..log import get_logger
-from .agent import AgentRun
+from .agent import AgentRun, AgentRunner
 from .ralph_loop import IterationOutcome, RalphLoop
 
 logger = get_logger(__name__)
@@ -307,7 +307,7 @@ class OvernightRun:
         self._run_start = self.clock()
         loop = RalphLoop(
             self.paths,
-            _CountingRunner(self.runner, self._count_tokens),
+            cast(AgentRunner, _CountingRunner(self.runner, self._count_tokens)),
             self.evaluator,
             max_iterations=self.config.max_iterations,
             on_outcome=self._on_outcome,
