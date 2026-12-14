@@ -17,6 +17,7 @@ from clk_harness.orchestration.crew.state import (
     append_status,
     create_task,
     crew_dir,
+    reconcile,
 )
 
 
@@ -167,3 +168,68 @@ def test_quiet_and_afk_persist(tmp_path: Path) -> None:
     # A corrupt mode file falls back to the defaults rather than raising.
     mode_file.write_text("{not json", encoding="utf-8")
     assert digest.get_mode(paths) == digest.Mode()
+
+    # So does a valid JSON value that is not an object.
+    for raw in ("null", "[]", '"quiet"', "3"):
+        mode_file.write_text(raw, encoding="utf-8")
+        assert digest.get_mode(paths) == digest.Mode()
+
+
+def test_dead_task_is_needs_you_not_next(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    create_task(paths, "dead", title="Dead task", clock=_clock("2026-12-14T00:00:01"))
+    create_task(paths, "live", title="Live task", clock=_clock("2026-12-14T00:00:02"))
+    reconcile(paths, lambda task: task.id == "live")
+
+    result = digest.bearings(paths)
+    needs = {entry["id"] for entry in result.needs_you}
+    upcoming = {entry["id"] for entry in result.next}
+    assert "dead" in needs
+    assert "dead" not in upcoming
+    entry = next(item for item in result.needs_you if item["id"] == "dead")
+    assert entry["reason"] == "no live backend"
+    assert entry["impact"] == "blocked"
+
+    # ahoy skips the dead task entirely.
+    ahoy = digest.ahoy(paths, "2000-01-01T00:00:00")
+    assert "dead" not in {item["task"] for item in ahoy.decisions}
+
+
+def test_done_scout_questions_are_surfaced(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    create_task(paths, "scout", title="Scout the codebase", shape="scout", clock=_clock("2026-12-14T00:00:01"))
+    save_report(paths, "scout", "Done looking.\n\n## Decisions\n- Which backend fits?\n")
+    append_status(paths, "scout", "DONE", "finished", clock=_clock("2026-12-14T00:00:02"))
+
+    result = digest.ahoy(paths, "2000-01-01T00:00:00")
+    assert [item["impact"] for item in result.decisions] == ["scout"]
+    assert result.decisions[0]["task"] == "scout"
+    assert result.decisions[0]["text"] == "Which backend fits?"
+
+
+def test_write_bearings_file_writes_dated_markdown(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    create_task(paths, "open", title="Ship the fleet", clock=_clock("2026-12-14T00:00:01"))
+
+    target = digest.write_bearings_file(paths, clock=_clock("2026-12-14T07:00:00"))
+    assert target == paths.state / "bearings-2026-12-14.md"
+    text = target.read_text(encoding="utf-8")
+    for header in ("Fleet", "Needs you", "Recently done", "Next"):
+        assert header in text
+    assert "open" in text
+
+
+def test_ahoy_recaps_activity_since(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    log = paths.logs / "activity.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"ts": "2026-12-14T00:00:01", "event": "agent_dispatch", "message": "old"},
+        {"ts": "2026-12-14T00:00:05", "event": "action_applied", "message": "new"},
+    ]
+    log.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+    result = digest.ahoy(paths, "2026-12-14T00:00:03")
+    assert result.recap == ["- 2026-12-14T00:00:05 action_applied: new"]
+    assert "new" in result.text
+    assert "old" not in result.text
