@@ -302,25 +302,67 @@ class _FakeProc:
 
 
 def test_spawn_tracking_isolates_group_and_registers_pgid(monkeypatch: Any) -> None:
-    """Tracked provider spawns get their own process group, registered for force-stop."""
+    """Tracked provider spawns get their own process group, registered while alive and dropped on exit."""
     import clk_harness.providers.base as provider_base
 
     seen_kwargs: Dict[str, Any] = {}
+    seen_during_poll: List[int] = []
+    handler = InterruptHandler()
+
+    class _ObservingProc(_FakeProc):
+        def poll(self) -> int:
+            seen_during_poll.extend(handler._pgids)
+            return 0
 
     def _fake_popen(cmd: Any, **kwargs: Any) -> _FakeProc:
         seen_kwargs.update(kwargs)
-        return _FakeProc(pid=4242)
+        return _ObservingProc(pid=4242)
 
     monkeypatch.setattr(provider_base.subprocess, "Popen", _fake_popen)
-    handler = InterruptHandler()
     with provider_base.track_spawned_processes(handler.note_pgid, handler.forget_pgid):
         rc, _out, _err = provider_base.run_streaming(
             ["echo", "hi"], stdin_text=None, timeout_s=10
         )
     assert rc == 0
     assert seen_kwargs.get("start_new_session") is True
+    assert 4242 in seen_during_poll
     # Unregistered once the child exits: no stale pgid left for killpg.
     assert handler._pgids == []
+
+
+def test_failed_shutdown_keeps_pgid_tracked(monkeypatch: Any) -> None:
+    """If shutdown fails and the child has not exited, its pgid stays tracked for force-stop."""
+    import subprocess
+    import clk_harness.providers.base as provider_base
+
+    class _StubbornProc(_FakeProc):
+        def poll(self) -> int | None:
+            return None
+
+        def kill(self) -> None:
+            raise PermissionError("cannot kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired(cmd=["sleep"], timeout=timeout or 1)
+
+    t = {"v": 0.0}
+
+    def _fake_mono() -> float:
+        t["v"] += 10.0
+        return t["v"]
+
+    monkeypatch.setattr(provider_base.subprocess, "Popen", lambda *a, **kw: _StubbornProc(pid=4242))
+    monkeypatch.setattr(provider_base.time, "monotonic", _fake_mono)
+    monkeypatch.setattr(provider_base.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(provider_base.os, "killpg", lambda _p, _s: (_ for _ in ()).throw(PermissionError("denied")))
+
+    handler = InterruptHandler()
+    with provider_base.track_spawned_processes(handler.note_pgid, handler.forget_pgid):
+        rc, _out, _err = provider_base.run_streaming(
+            ["sleep", "99"], stdin_text=None, timeout_s=5
+        )
+    assert rc == -1
+    assert handler._pgids == [4242]
 
 
 def test_next_clock_time_month_end() -> None:
