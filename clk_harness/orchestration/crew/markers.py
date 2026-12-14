@@ -3,8 +3,8 @@
 A crewmate reports by writing small files under ``.clk/state/crew/<id>/``,
 never by screen scraping: ``DONE`` when finished, ``BLOCKED`` with a reason
 when stuck, ``NEEDS_DECISION`` (first line = reason, rest = detail) when it
-needs a call from Bill, plus ``HEARTBEAT`` touched while it is alive. The
-reader returns the newest marker and folds it into ``status.log``.
+needs a call from the operator, plus ``HEARTBEAT`` touched while it is alive.
+The reader returns the newest marker and folds it into ``status.log``.
 
 Pure files: no processes, no network, no model calls.
 
@@ -13,14 +13,16 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ...config import Paths
 from ...log import get_logger
-from .state import CrewTask, append_status, task_dir
+from .state import STATUS_LOG, CrewTask, append_status, task_dir
 
 logger = get_logger(__name__)
 
@@ -61,11 +63,16 @@ def write_marker(paths: Paths, task_id: str, marker: str, text: str = "") -> Pat
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / marker
     tmp = directory / f".{marker}.{os.getpid()}.tmp"
-    with tmp.open("w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, target)
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     logger.debug("crew: %s wrote %s", task_id, marker)
     return target
 
@@ -110,12 +117,33 @@ def _read_text(path: Path) -> Tuple[str, str]:
     return lines[0], "\n".join(lines[1:])
 
 
+_MARKER_LINE_RE = re.compile(r"^[A-Z][A-Z_]*$")
+
+
+def _latest_entry(paths: Paths, task_id: str) -> Optional[Tuple[str, str]]:
+    """The newest ``(status, note)`` in ``status.log``; ``None`` when empty."""
+    path = task_dir(paths, task_id) / STATUS_LOG
+    try:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning("crew: cannot read %s: %s", path, exc)
+        return None
+    for line in reversed(content.splitlines()):
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and _MARKER_LINE_RE.match(parts[1]):
+            return parts[1], parts[2] if len(parts) > 2 else ""
+    return None
+
+
 def read_marker(paths: Paths, task_id: str) -> Optional[MarkerRead]:
     """Return the newest marker file and fold it into ``status.log``.
 
     Newest wins by modification time; exact ties break toward completion
-    (``DONE``, then ``BLOCKED``, then ``NEEDS_DECISION``). ``None`` when
-    the task has no marker file yet.
+    (``DONE``, then ``BLOCKED``, then ``NEEDS_DECISION``). A repeated poll
+    of an unchanged marker appends nothing. ``None`` when the task has no
+    marker file yet.
     """
     present = _present(paths, task_id)
     if not present:
@@ -123,7 +151,10 @@ def read_marker(paths: Paths, task_id: str) -> Optional[MarkerRead]:
     order: Dict[str, int] = {name: rank for rank, name in enumerate(_PRIORITY)}
     name = sorted(present, key=lambda item: (item[1], -order[item[0]]), reverse=True)[0][0]
     reason, detail = _read_text(task_dir(paths, task_id) / name)
-    append_status(paths, task_id, name, reason if not detail else f"{reason}\n{detail}")
+    note = reason if not detail else f"{reason}\n{detail}"
+    flat = note.replace("\r", " ").replace("\n", " ")
+    if _latest_entry(paths, task_id) != (name, flat):
+        append_status(paths, task_id, name, note)
     logger.info("crew: %s reports %s: %s", task_id, name, reason)
     return MarkerRead(name=name, reason=reason, detail=detail)
 
@@ -136,7 +167,7 @@ def instructions_text(task: CrewTask) -> str:
         "write DONE with a one-line summary when the work is finished, "
         "write BLOCKED with the reason on its first line when you are stuck, "
         "write NEEDS_DECISION with the reason on the first line and the detail "
-        "on the following lines when you need a call from Bill, "
+        "on the following lines when you need a call from the operator, "
         "and touch HEARTBEAT every few minutes while you run so the reader "
         "knows you are alive. The reader takes the newest of DONE, BLOCKED, "
         "and NEEDS_DECISION and appends it to status.log."
