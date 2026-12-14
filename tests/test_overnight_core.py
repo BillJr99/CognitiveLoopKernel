@@ -109,10 +109,12 @@ class FakeGit:
 
 
 class FakeClock:
-    def __init__(self) -> None:
+    def __init__(self, step: float = 0.0) -> None:
         self.t = 1000.0
+        self.step = step
 
     def __call__(self) -> float:
+        self.t += self.step
         return self.t
 
     def advance(self, seconds: float) -> None:
@@ -205,19 +207,54 @@ def test_caps_stop_iterations_tokens_hours(tmp_path: Path) -> None:
     assert tok_result.iterations == 2
     assert "token" in tok_result.reason
 
-    clock = FakeClock()
     hours = OvernightRun(
         paths,
         OvernightConfig(run_name="cap-hrs", max_iterations=10, max_hours=1 / 3600),
         runner=_make_runner(paths, _FakeProvider(_scripted(4))),
         evaluator=_FakeEval(ok=True),
         git=FakeGit(),
-        clock=clock,
+        clock=FakeClock(step=2.0),
     )
-    clock.advance(5.0)
     hrs_result = hours.run(dry_run=True)
     assert hrs_result.iterations == 1
     assert "hour" in hrs_result.reason or "time" in hrs_result.reason
+
+
+def test_persistent_provider_failure_aborts(tmp_path: Path) -> None:
+    bad = [AgentResponse(ok=False, text="", error="connection reset")] * 9
+    paths = Paths(tmp_path)
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="boom", max_iterations=10),
+        runner=_make_runner(paths, _FakeProvider(bad)),
+        evaluator=_FakeEval(ok=True),
+        git=FakeGit(),
+    )
+    result = run.run(dry_run=True)
+    assert result.status == "aborted"
+    assert result.iterations == 3
+    state = load_end_state(paths, "boom")
+    assert state["status"] == "aborted"
+
+
+def test_evaluator_error_aborts_and_records(tmp_path: Path) -> None:
+    class ExplodingEval(_FakeEval):
+        def run(self):  # noqa: ANN001
+            raise RuntimeError("gate exploded")
+
+    paths = Paths(tmp_path)
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="bang", max_iterations=5),
+        runner=_make_runner(paths, _FakeProvider(_scripted(2))),
+        evaluator=ExplodingEval(),
+        git=FakeGit(),
+    )
+    with pytest.raises(RuntimeError, match="gate exploded"):
+        run.run(dry_run=True)
+    state = load_end_state(paths, "bang")
+    assert state["status"] == "aborted"
+    assert "provider error" in state["reason"]
 
 
 def test_end_state_written_and_resume_picks_branch(tmp_path: Path) -> None:
