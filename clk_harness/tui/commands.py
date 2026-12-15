@@ -305,11 +305,15 @@ class Worker(threading.Thread):
     def _do_overnight(self, payload: Dict[str, Any]) -> None:
         """Handle /overnight <objective>|stop|status inside the TUI worker."""
         from ..orchestration import sandbox, sandbox_launcher
-        from ..orchestration.overnight import RUNS_DIRNAME, load_end_state
+        from ..orchestration.overnight import RUNS_DIRNAME, OvernightError, load_end_state, validate_run_name
         from ..utils.activity_log import log_event
 
         action = str(payload.get("action") or "status").lower()
-        run_name = str(payload.get("run_name") or "nightly").strip() or "nightly"
+        try:
+            run_name = validate_run_name(str(payload.get("run_name") or "nightly").strip() or "nightly")
+        except OvernightError as exc:
+            self.state.add_log(f"overnight: {exc}", level="WARN")
+            return
 
         if action == "status":
             end_state = load_end_state(self.paths, run_name)

@@ -19,6 +19,7 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import json
+import re
 import signal
 import subprocess
 import time
@@ -55,6 +56,21 @@ RUNS_DIRNAME = "overnight"
 NOTES_FILE = "notes.md"
 #: Machine-readable sidecar written at the end of every run.
 END_STATE_FILE = "end-state.json"
+#: A run name is one path segment: no ``..``, no separators, 1-64 characters.
+SAFE_RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_run_name(run_name: str) -> str:
+    """Return a safe overnight run name, or raise :class:`OvernightError`.
+
+    Every surface that builds a run directory or log path from a name goes
+    through here, so ``..`` and separators can never escape ``state`` or
+    ``logs``.
+    """
+    name = (run_name or "nightly").strip()
+    if not SAFE_RUN_NAME.fullmatch(name) or ".." in name:
+        raise OvernightError(f"invalid overnight run_name: {run_name!r}")
+    return name
 
 
 class OvernightError(Exception):

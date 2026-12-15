@@ -22,7 +22,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Optional, Set
+from typing import Any, Optional, Set
 
 from .auth import is_allowed, load_allowlist
 from .clk_client import CLKClient, default_base_url
@@ -117,6 +117,42 @@ def _user_id(update) -> Optional[int]:
     if update is None or update.effective_user is None:
         return None
     return update.effective_user.id
+
+
+async def _watch_overnight_completion(
+    state: BotState,
+    chat: Any,
+    workspace: str,
+    run_name: str,
+    *,
+    poll_interval: float = 30.0,
+    sleep: Any = asyncio.sleep,
+) -> None:
+    """Poll a started run and send its end-of-run summary to the chat that started it."""
+    while True:
+        await sleep(poll_interval)
+        try:
+            r = await state.client._c().get(
+                f"/api/workspaces/{workspace}/overnight",
+                params={"run_name": run_name},
+            )
+            r.raise_for_status()
+            data = r.json()
+        except Exception as exc:  # a transient API error is not the end of the run
+            log.warning("overnight completion watch for %s failed: %s", run_name, exc)
+            continue
+        end_state = data.get("end_state")
+        if isinstance(end_state, dict):
+            summary = format_overnight_summary(end_state, run_name=run_name, token=state.token)
+            try:
+                await chat.send_message(redact_token(summary, state.token))
+            except Exception as exc:
+                log.warning(
+                    "overnight completion notice to chat %s failed: %s",
+                    getattr(chat, "id", "?"),
+                    exc,
+                )
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -247,6 +283,9 @@ async def cmd_overnight(update, context) -> None:  # pragma: no cover
         else:
             status = data.get("status", "started")
             await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {status}", token=state.token)
+            asyncio.create_task(
+                _watch_overnight_completion(state, update.effective_chat, workspace, run_name)
+            )
     except Exception as exc:
         await _reply(update, f"Overnight error: {exc}", token=state.token)
 

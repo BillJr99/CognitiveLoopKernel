@@ -145,20 +145,22 @@ def docker_runner_background(cmd: Sequence[str], *, log_path: Optional[str] = No
         raise SandboxLauncherError(
             "docker was not found on PATH; overnight mode re-executes inside the CLK container"
         )
-    handle_out: Any = subprocess.DEVNULL
+    handle_out: Any = None
     try:
         if log_path:
             handle_out = open(log_path, "ab")
         handle = subprocess.Popen(
             [str(part) for part in cmd],
-            stdin=subprocess.DEVNULL, stdout=handle_out, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            stdout=handle_out if handle_out is not None else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        if log_path:
+        if handle_out is not None:
             handle_out.close()
         return handle
     except OSError as exc:
-        if log_path:
+        if handle_out is not None:
             handle_out.close()
         raise SandboxLauncherError(
             "docker was not found on PATH; overnight mode re-executes inside the CLK container"

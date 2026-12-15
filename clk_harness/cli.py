@@ -559,7 +559,7 @@ def build_overnight_argv(args: argparse.Namespace) -> List[str]:
 def cmd_overnight(args: argparse.Namespace) -> int:
     """Hands-off overnight loop; re-executes inside CLK's Docker container by default."""
     from .orchestration import sandbox, sandbox_launcher
-    from .orchestration.overnight import OvernightConfig, OvernightError, OvernightRun
+    from .orchestration.overnight import OvernightConfig, OvernightError, OvernightRun, validate_run_name
     from .utils.activity_log import log_event
 
     paths = project_paths()
@@ -576,7 +576,11 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     allow_unsandboxed = bool(getattr(args, "allow_unsandboxed", False)) or (
         os.environ.get(sandbox.OVERRIDE_ENV) == "1"
     )
-    run_name = str(getattr(args, "run_name", None) or "nightly")
+    try:
+        run_name = validate_run_name(str(getattr(args, "run_name", None) or "nightly"))
+    except OvernightError as exc:
+        print(f"overnight: {exc}", file=sys.stderr)
+        return 2
 
     if getattr(args, "worktree", False) or getattr(args, "push", False):
         print("overnight: --worktree and --push are not supported yet", file=sys.stderr)

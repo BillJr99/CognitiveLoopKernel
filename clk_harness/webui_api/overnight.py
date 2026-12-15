@@ -1,13 +1,13 @@
 """Web-UI REST endpoints for hands-off overnight runs.
 
 Exposes:
-* ``POST /api/workspaces/{workspace_id}/overnight`` — start an overnight run
+* ``POST /api/workspaces/{workspace_id}/overnight`` - start an overnight run
   through :mod:`clk_harness.orchestration.sandbox_launcher` so the container
   guard always applies.
-* ``GET /api/workspaces/{workspace_id}/overnight`` — read status from
+* ``GET /api/workspaces/{workspace_id}/overnight`` - read status from
   ``.clk/state/overnight/<run>/end-state.json`` and check whether ``STOP`` is
   present.
-* ``POST /api/workspaces/{workspace_id}/overnight/stop`` — write the graceful
+* ``POST /api/workspaces/{workspace_id}/overnight/stop`` - write the graceful
   ``STOP`` file for a run and emit ``overnight_stop_requested`` to
   ``activity.jsonl``.
 
@@ -16,7 +16,6 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
-import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -27,14 +26,11 @@ from pydantic import BaseModel
 from ..config import Paths, load_clk_config
 from ..log import get_logger
 from ..orchestration import sandbox, sandbox_launcher
-from ..orchestration.overnight import END_STATE_FILE, RUNS_DIRNAME, load_end_state
+from ..orchestration.overnight import END_STATE_FILE, RUNS_DIRNAME, OvernightError, load_end_state, validate_run_name
 from ..utils.activity_log import log_event
 from .router import _require_workspace, router
 
 logger = get_logger(__name__)
-
-_SAFE_RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-
 
 class OvernightStartRequest(BaseModel):
     objective: str = ""
@@ -54,10 +50,10 @@ class OvernightStopRequest(BaseModel):
 
 
 def _validate_run_name(run_name: str) -> str:
-    name = (run_name or "nightly").strip()
-    if not _SAFE_RUN_NAME.fullmatch(name) or ".." in name:
-        raise HTTPException(status_code=400, detail=f"invalid overnight run_name: {run_name!r}")
-    return name
+    try:
+        return validate_run_name(run_name)
+    except OvernightError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _build_argv(req: OvernightStartRequest, run_name: str) -> List[str]:
@@ -204,7 +200,7 @@ async def start_overnight(
         objective=req.objective.strip(),
         containerized=sandbox.in_container(),
     )
-    if sandbox.in_container():
+    if sandbox.in_container() or req.allow_unsandboxed:
         _start_in_container_async(paths, cfg, run_name, req)
     end_state = load_end_state(paths, run_name)
     return {

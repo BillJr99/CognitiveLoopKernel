@@ -336,7 +336,8 @@ class InterruptHandler:
         if self.stop_file is not None:
             try:
                 if self.stop_file.exists():
-                    return "graceful"
+                    marker = self.stop_file.read_text(encoding="utf-8").strip().lower()
+                    return "force" if marker.startswith("force") else "graceful"
             except OSError as exc:
-                logger.warning("overnight: cannot stat STOP file: %s", exc)
+                logger.warning("overnight: cannot read STOP file: %s", exc)
         return None
