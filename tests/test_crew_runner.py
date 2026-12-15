@@ -425,6 +425,7 @@ def test_mission_reads_crew_config(repo: Path) -> None:
 @pytest.mark.skipif(not GIT, reason="git needed")
 def test_headless_fallback_propagates_failure_and_merges_success(repo: Path, monkeypatch) -> None:
     from types import SimpleNamespace
+
     from clk_harness.orchestration.agent.runner import AgentRunner
 
     paths = _paths(repo)
@@ -630,6 +631,7 @@ def test_merge_task_rejects_repair_that_fails_gauntlet(repo: Path) -> None:
 @pytest.mark.skipif(not GIT, reason="git needed")
 def test_merge_task_skips_retry_when_repair_reports_failure(repo: Path) -> None:
     from types import SimpleNamespace
+
     from clk_harness.orchestration.crew.state import create_task
 
     paths = _paths(repo)
@@ -664,6 +666,7 @@ def test_merge_task_skips_retry_when_repair_reports_failure(repo: Path) -> None:
 @pytest.mark.skipif(not GIT, reason="git needed")
 def test_mission_crew_repair_runs_in_slice_worktree_with_conflict_context(repo: Path, monkeypatch) -> None:
     from types import SimpleNamespace
+
     from clk_harness.orchestration.agent.runner import AgentRunner
     from clk_harness.orchestration.crew.state import create_task
     from clk_harness.orchestration.mission import MissionRunner
