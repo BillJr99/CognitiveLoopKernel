@@ -300,7 +300,9 @@ class CrewRunner:
                 if self.repair is not None:
                     if self._call_repair(task, conflict):
                         if self._worktree_dirty(Path(task.worktree)):
-                            append_status(self.paths, task.id, "FAILED", "worktree has uncommitted changes after repair")
+                            append_status(
+                                self.paths, task.id, "FAILED", "worktree has uncommitted changes after repair",
+                            )
                             return "failed"
                         if self.gauntlet:
                             problems = self.gauntlet(Path(task.worktree))
