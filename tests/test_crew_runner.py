@@ -805,6 +805,11 @@ def test_crew_run_cleans_merged_worktrees_and_branches_for_repeat_runs(repo: Pat
     assert (repo / "beta.txt").read_text(encoding="utf-8") == "beta-run1\n"
     assert not (paths.state / "crew" / "alpha" / "wt").exists()
     assert not (paths.state / "crew" / "beta" / "wt").exists()
+    names = _git(repo, "branch", "--list").stdout
+    assert "clk/alpha" not in names
+    assert "clk/beta" not in names
+    assert "merged/clk/alpha" in names
+    assert "merged/clk/beta" in names
 
     iteration["n"] = 2
     assert r.run(plan) == ["merged", "merged"]
@@ -812,3 +817,8 @@ def test_crew_run_cleans_merged_worktrees_and_branches_for_repeat_runs(repo: Pat
     assert (repo / "beta.txt").read_text(encoding="utf-8") == "beta-run2\n"
     assert not (paths.state / "crew" / "alpha" / "wt").exists()
     assert not (paths.state / "crew" / "beta" / "wt").exists()
+    names = _git(repo, "branch", "--list").stdout
+    assert "clk/alpha" not in names
+    assert "clk/beta" not in names
+    assert "merged/clk/alpha" in names
+    assert "merged/clk/beta" in names
