@@ -400,27 +400,23 @@ def cmd_prompt(args: argparse.Namespace) -> int:
             return 1
         slug = args.name
 
-    # Pick a free slug; never reuse an existing project.
-    original_slug = slug
-    chosen: Optional[str] = None
-    for candidate in (original_slug, f"{original_slug}-2", f"{original_slug}-3"):
-        if not (Path.cwd() / candidate).exists():
-            chosen = candidate
-            break
-    if chosen is None:
+    # Claim each name atomically, even when another prompt starts at the same time.
+    original_cwd = Path.cwd()
+    for candidate in (slug, f"{slug}-2", f"{slug}-3"):
+        slug_path = original_cwd / candidate
+        try:
+            slug_path.mkdir()
+        except FileExistsError:
+            continue
+        slug = candidate
+        break
+    else:
         print(
-            f"Name taken: {original_slug} (and -2, -3) already exists in {Path.cwd()}.",
+            f"Name taken: {slug} (and -2, -3) already exists in {original_cwd}.",
             file=sys.stderr,
         )
         return 1
-    slug = chosen
 
-    # Create slug folder in current directory
-    slug_path = Path.cwd() / slug
-    slug_path.mkdir()
-
-    # Initialize git repo in the new folder
-    original_cwd = Path.cwd()
     os.chdir(slug_path)
 
     try:
@@ -660,6 +656,7 @@ def _drive_mission(args: argparse.Namespace, *, log_label: str, objective: Optio
     mr = MissionRunner(paths, runner, evaluator)
     plan = mr.run(
         objective,
+        workflow=getattr(args, "workflow", None),
         resume=bool(getattr(args, "resume", False)),
         dry_run=bool(getattr(args, "dry_run", False)),
     )
@@ -687,12 +684,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         paths = project_paths()
         if not _ensure_initialized(paths):
             return 2
+        if Path(wf_name_arg).name != wf_name_arg:
+            print("workflow not found: expected a name in .clk/config/workflows/", file=sys.stderr)
+            return 2
         wf_path = paths.workflows / f"{wf_name_arg}.yaml"
-        if not wf_path.exists():
+        if not wf_path.is_file():
             print(
                 f"workflow not found: {wf_path.relative_to(paths.root)}",
                 file=sys.stderr,
             )
+            return 2
+        if getattr(args, "resume", False):
+            print("--workflow cannot be combined with --resume. Resume the saved plan without --workflow.",
+                  file=sys.stderr)
             return 2
     if not getattr(args, "once", False):
         return _drive_mission(args, log_label="run", objective=None)
@@ -1282,8 +1286,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--workflow",
         help=(
-            "Workflow name, validated against .clk/config/workflows/ "
-            "(default: engineering)."
+            "Start a mission with one workflow from .clk/config/workflows/ "
+            "or use --once for a single pass. Incompatible with --resume."
         ),
     )
     p_run.add_argument("--once", action="store_true",

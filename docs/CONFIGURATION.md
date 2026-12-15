@@ -182,9 +182,12 @@ Set it per project in `clk.config.json`:
 - Edit `.clk/config/agents.json` to bind specific agents to specific
   providers (e.g. `engineer` -> `claude`, `researcher` -> `ollama`).
 - Edit `.clk/config/workflows/*.yaml` to add new stages or new
-  workflows. Reference any new workflow with `clk run --workflow NAME`;
-  the name must already exist under `.clk/config/workflows/`, or `clk run`
-  exits 2 with `workflow not found` before it drives anything.
+  workflows. Use `clk run --workflow NAME` to start a mission whose initial
+  plan has one phase running `NAME.yaml`. The usual mission checks and
+  retries still apply. Use `clk run --once --workflow NAME` for a single pass.
+  Supply the file name without the extension or a directory. An unknown name
+  exits with status 2 and `workflow not found`. Use `clk run --resume` on its
+  own to continue a saved plan. Combining it with `--workflow` exits with status 2.
 - `clk configure --set key=value` updates `.clk/config/clk.config.json`.
 ## Dry-run mode
 
