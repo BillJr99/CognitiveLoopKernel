@@ -212,6 +212,6 @@ Restart `clk-telegram-bot` to pick up the change.
 
 | Command | Effect |
 | --- | --- |
-| `/overnight <objective>` | Start an overnight run in the selected workspace (routed through `sandbox_launcher`) and push the end-of-run summary when available. |
+| `/overnight <objective>` | Start an overnight run in the selected workspace in the background (routed through `sandbox_launcher`) and push the end-of-run summary when available. |
 | `/overnight stop [run]` | Request a graceful stop by writing the run's `STOP` file. |
 | `/overnight status [run]` | Show the latest `end-state.json` summary for the run. |

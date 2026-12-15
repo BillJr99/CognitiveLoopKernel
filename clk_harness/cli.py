@@ -579,15 +579,21 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     run_name = str(getattr(args, "run_name", None) or "nightly")
 
     if not sandbox.in_container() and not allow_unsandboxed:
+        if getattr(args, "worktree", False) or getattr(args, "push", False):
+            print("overnight: --worktree and --push are not supported yet", file=sys.stderr)
+            return 2
         argv = build_overnight_argv(args)
+        log_path = paths.logs / f"overnight-{run_name}.log"
         try:
             log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
-            rc = sandbox_launcher.launch(
-                sandbox_launcher.docker_runner,
+            handle = sandbox_launcher.launch_background(
+                sandbox_launcher.docker_runner_background,
                 cfg,
                 str(paths.root),
                 argv=argv,
+                log_path=str(log_path),
             )
+            print(f"overnight started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}", file=sys.stderr)
         except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
             print(
@@ -596,7 +602,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        return int(rc) if isinstance(rc, int) else 0
+        return 0
 
     try:
         sandbox.require_container(allow_override=allow_unsandboxed)

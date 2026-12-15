@@ -525,6 +525,6 @@ SSE event format, and more examples.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/workspaces/{workspace_id}/overnight` | Start an overnight run through `sandbox_launcher` and emit `overnight_started` to `activity.jsonl`. |
+| `POST` | `/api/workspaces/{workspace_id}/overnight` | Start an overnight run in the background through `sandbox_launcher` (or the in-container loop on a daemon thread) and emit `overnight_started` to `activity.jsonl`. Rejects `worktree`/`push` with 400. |
 | `GET` | `/api/workspaces/{workspace_id}/overnight` | Read status from `.clk/state/overnight/<run>/end-state.json` and list runs. |
 | `POST` | `/api/workspaces/{workspace_id}/overnight/stop` | Write `.clk/state/overnight/<run>/STOP` and emit `overnight_stop_requested` to `activity.jsonl`. |

@@ -199,8 +199,11 @@ On a second `SIGINT`, overnight mode force-stops tracked provider process groups
 Overnight (hands-off) mode may only run live inside CLK's Docker container
 (`clk_harness/orchestration/sandbox.py`). When `clk overnight` starts outside
 it, `clk_harness/orchestration/sandbox_launcher.py` re-executes the same
-command inside the CLK image through one injectable docker runner. The
-launcher prints the exact command (env names only) before running it.
+command inside the CLK image through one injectable docker runner, in the
+background (`launch_background`), so the CLI, REST route and TUI return
+promptly while the container runs. The launcher prints the exact command
+(env names only) and the log path before starting it. `--worktree` and
+`--push` are rejected with exit code 2 until they are implemented.
 
 Defaults in `.clk/config/clk.config.json`:
 

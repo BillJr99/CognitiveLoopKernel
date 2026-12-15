@@ -346,14 +346,19 @@ class Worker(threading.Thread):
             argv = ["clk", "overnight", objective]
             if run_name != "nightly":
                 argv += ["--run-name", run_name]
+            log_path = self.paths.logs / f"overnight-{run_name}.log"
             log_event(self.paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
-            rc = sandbox_launcher.launch(
-                sandbox_launcher.docker_runner,
+            handle = sandbox_launcher.launch_background(
+                sandbox_launcher.docker_runner_background,
                 self.clk_cfg,
                 str(self.paths.root),
                 argv=argv,
+                log_path=str(log_path),
             )
-            self.state.add_log(f"overnight ({run_name}) exited with code {rc}", level="INFO" if rc == 0 else "WARN")
+            self.state.add_log(
+                f"overnight ({run_name}) started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}",
+                level="INFO",
+            )
         except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(self.paths, "overnight_refused", run_name=run_name, reason=str(exc))
             self.state.add_log(f"overnight refused: {exc}", level="ERROR")

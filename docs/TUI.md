@@ -147,6 +147,6 @@ Control hands-off overnight runs directly from the TUI:
 
 | Command | Effect |
 | --- | --- |
-| `/overnight <objective>` | Launch an overnight run through `sandbox_launcher`. |
+| `/overnight <objective>` | Launch an overnight run in the background through `sandbox_launcher`; status and stop stay responsive. |
 | `/overnight stop [run]` | Write the graceful `STOP` marker for the run. |
 | `/overnight status [run]` | Print the latest `end-state.json` summary to the log. |

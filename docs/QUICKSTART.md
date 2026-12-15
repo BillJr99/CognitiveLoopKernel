@@ -149,10 +149,12 @@ Run a hands-off loop inside CLK's Docker container:
 ```bash
 clk overnight "ship the nightly improvements" \
   --max-iterations 20 --max-tokens 200000 --max-hours 8 \
-  [--worktree] [--push] [--resume BRANCH]
+  [--resume BRANCH]
 ```
 
-Outside CLK's container, `clk overnight` re-executes itself inside the
-configured container image via `sandbox_launcher`. Pass
+Outside CLK's container, `clk overnight` starts the container in the background
+(`launch_background`) and returns with the container PID and log path; it does not
+hold the terminal open. `--worktree` and `--push` are rejected until they are
+implemented. Inside the container, the loop runs in the foreground. Pass
 `--i-know-this-is-unsandboxed` (or set `CLK_OVERNIGHT_UNSANDBOXED=1`) only
 when you explicitly want to bypass the container guard.

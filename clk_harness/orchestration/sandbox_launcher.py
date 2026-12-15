@@ -139,6 +139,46 @@ def docker_runner(cmd: Sequence[str]) -> int:
         ) from exc
 
 
+def docker_runner_background(cmd: Sequence[str], *, log_path: Optional[str] = None) -> "subprocess.Popen[Any]":
+    """Start docker without waiting; stdout/stderr go to ``log_path`` (or /dev/null)."""
+    if shutil.which("docker") is None:
+        raise SandboxLauncherError(
+            "docker was not found on PATH; overnight mode re-executes inside the CLK container"
+        )
+    out = None
+    try:
+        out = open(log_path, "ab") if log_path else subprocess.DEVNULL
+        handle = subprocess.Popen(
+            [str(part) for part in cmd],
+            stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        if log_path:
+            out.close()
+        return handle
+    except OSError as exc:
+        if out is not None and log_path:
+            out.close()
+        raise SandboxLauncherError(
+            "docker was not found on PATH; overnight mode re-executes inside the CLK container"
+        ) from exc
+
+
+def launch_background(
+    runner: Callable[..., Any],
+    cfg: Mapping[str, Any],
+    worktree: str,
+    env_names: Optional[Sequence[str]] = None,
+    argv: Sequence[str] = (),
+    *,
+    log_path: Optional[str] = None,
+) -> Any:
+    """Start the container and return the background handle promptly."""
+    cmd = build_docker_command(cfg, worktree, env_names, argv)
+    logger.info("overnight container: %s", " ".join(cmd))
+    return runner(cmd, log_path=log_path)
+
+
 def launch(
     runner: Callable[[Sequence[str]], Any],
     cfg: Mapping[str, Any],

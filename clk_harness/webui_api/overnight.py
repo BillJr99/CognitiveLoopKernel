@@ -17,6 +17,7 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -123,6 +124,29 @@ async def get_overnight_status(
     }
 
 
+def _start_in_container_async(paths: Paths, cfg: Dict[str, Any], run_name: str, req: "OvernightStartRequest") -> None:
+    """Start the in-container loop on a daemon thread so the API returns promptly."""
+    from ..cli import _make_evaluator, _make_runner
+    from ..orchestration.overnight import OvernightConfig, OvernightRun
+
+    ov_cfg = OvernightConfig(
+        run_name=run_name,
+        branch=req.resume or None,
+        max_iterations=int(req.max_iterations) if req.max_iterations is not None else 20,
+        max_tokens=int(req.max_tokens) if req.max_tokens is not None else 200_000,
+        max_hours=float(req.max_hours) if req.max_hours is not None else 8.0,
+        allow_unsandboxed=req.allow_unsandboxed,
+    )
+
+    def _target() -> None:
+        try:
+            OvernightRun(paths, ov_cfg, runner=_make_runner(paths), evaluator=_make_evaluator(paths)).run()
+        except Exception as exc:  # background thread: record and stop
+            log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+
+    threading.Thread(target=_target, daemon=True).start()
+
+
 @router.post("/api/workspaces/{workspace_id}/overnight")
 async def start_overnight(
     workspace_id: str,
@@ -131,6 +155,8 @@ async def start_overnight(
     """Launch an overnight run via ``sandbox_launcher`` so the container rule applies."""
     paths = _require_workspace(workspace_id)
     run_name = _validate_run_name(req.run_name)
+    if req.worktree or req.push:
+        raise HTTPException(status_code=400, detail="--worktree and --push are not supported yet")
     if not req.objective.strip() and not req.resume:
         raise HTTPException(status_code=400, detail="objective or resume branch is required")
     cfg = load_clk_config(paths)
@@ -144,22 +170,24 @@ async def start_overnight(
                 objective=req.objective.strip(),
                 containerized=True,
             )
-            rc = sandbox_launcher.launch(
-                sandbox_launcher.docker_runner,
+            log_path = paths.logs / f"overnight-{run_name}.log"
+            sandbox_launcher.launch_background(
+                sandbox_launcher.docker_runner_background,
                 cfg,
                 str(paths.root),
                 argv=argv,
+                log_path=str(log_path),
             )
         except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         end_state = load_end_state(paths, run_name)
         return {
-            "ok": rc == 0,
+            "ok": True,
             "workspace_id": workspace_id,
             "run_name": run_name,
-            "status": (end_state or {}).get("status") or ("started" if rc == 0 else "failed"),
-            "returncode": rc,
+            "status": (end_state or {}).get("status") or "started",
+            "returncode": 0,
             "end_state": end_state,
         }
 
@@ -176,6 +204,8 @@ async def start_overnight(
         objective=req.objective.strip(),
         containerized=sandbox.in_container(),
     )
+    if sandbox.in_container():
+        _start_in_container_async(paths, cfg, run_name, req)
     end_state = load_end_state(paths, run_name)
     return {
         "ok": True,
