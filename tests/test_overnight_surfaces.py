@@ -168,7 +168,7 @@ def test_rest_overnight_start_calls_launcher_and_logs_event(tmp_path: Path, monk
 
     from clk_harness import api
     from clk_harness.orchestration import sandbox_launcher
-    from clk_harness.webui_api import router as webui_router
+    from clk_harness.webui_api import overnight as overnight_api
 
     paths = _make_workspace(tmp_path, "ws-start")
     monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
