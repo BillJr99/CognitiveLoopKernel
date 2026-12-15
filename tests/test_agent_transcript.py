@@ -375,3 +375,55 @@ def test_apply_proposals_swallows_an_observer_failure(
     host = _Host(_paths(tmp_path), observer=_Bad())
     host._apply_proposals(_run("a", "PROPOSE_ROLE x"))
     calls[0]["on_change"]("x", "added")  # must not raise
+
+
+def test_consensus_sample_dispatch_run_id_matches_memory_and_transcript(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    from clk_harness.orchestration.agent.runner import AgentRunner
+
+    class _FakeProvider:
+        def describe(self) -> str:
+            return "fake"
+
+        def invoke(self, req) -> AgentResponse:
+            return AgentResponse(ok=True, text="sample answer")
+
+    paths = _paths(tmp_path)
+    runner = AgentRunner(
+        paths=paths,
+        agents_cfg={"agents": {"worker": {"prompt": "worker.md", "provider": "fake"}}},
+        providers_cfg={"providers": {}},
+        clk_cfg={},
+    )
+    monkeypatch.setattr(runner, "get_provider", lambda _name: _FakeProvider())
+    monkeypatch.setattr(runner, "render_prompt", lambda _agent, obj, _extra: f"PROMPT: {obj}")
+
+    result = runner._run_consensus_sample("vote", 1, "worker", "decide")
+    assert result["ok"] is True
+
+    activity = [
+        json.loads(line)
+        for line in (paths.logs / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    dispatch_events = [e for e in activity if e.get("event") == "consensus_sample_dispatch"]
+    assert len(dispatch_events) == 1
+    dispatch_run_id = dispatch_events[0]["run_id"]
+
+    memory_lines = [
+        json.loads(line)
+        for line in (paths.state / "agent_memory.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(memory_lines) == 1
+    assert memory_lines[0]["run_id"] == dispatch_run_id
+
+    run_dir = paths.runs / dispatch_run_id
+    assert (run_dir / "prompt.txt").is_file()
+    assert (run_dir / "response.txt").read_text(encoding="utf-8") == "sample answer"
+    meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["run_id"] == dispatch_run_id
+
