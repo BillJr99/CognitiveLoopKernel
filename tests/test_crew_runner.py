@@ -752,4 +752,5 @@ def test_one_launcher_failure_does_not_abort_the_run(repo: Path) -> None:
         ]
     })
     assert results == ["merged", "failed"]
-    assert (repo / "a.py").is_file()
+    assert (repo / "alpha.txt").is_file()
+    assert not (repo / "beta.txt").exists()
