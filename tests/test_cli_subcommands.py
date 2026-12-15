@@ -8,6 +8,7 @@ orchestration without any external API.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,10 +36,23 @@ def _run_clk(*args, cwd: Path, stdin: str | None = None, env_extra: dict | None 
     )
 
 
-@pytest.fixture
-def workspace(tmp_path: Path) -> Path:
-    proc = _run_clk("init", "--name", "subcmd-test", cwd=tmp_path)
+@pytest.fixture(scope="module")
+def initialized_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("subcmd-template")
+    proc = _run_clk("init", "--name", "subcmd-test", cwd=root)
     assert proc.returncode == 0, proc.stderr
+    return root
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, initialized_template: Path) -> Path:
+    # Each command gets independent project state and Git history. Keep the
+    # installed environment at its original path so its scripts still work.
+    shutil.copytree(initialized_template, tmp_path, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("venv"))
+    venv = initialized_template / ".clk" / "venv"
+    if venv.is_dir():
+        (tmp_path / ".clk" / "venv").symlink_to(venv, target_is_directory=True)
     return tmp_path
 
 
