@@ -240,6 +240,9 @@ class InterruptHandler:
         self._force = False
         self._pgids: List[int] = []
         self._pgid_procs: Dict[int, Any] = {}
+        # The watcher thread prunes and kills while the main thread notes and forgets; one lock
+        # keeps those compound sequences from interleaving (M1, review of 6dc356282f32).
+        self._lock = threading.RLock()
         self._kill_pg = kill_pg or self._default_kill_pg
         self._pgid_alive = pgid_alive or self._default_pgid_alive
         self.stop_file = Path(stop_file) if stop_file is not None else None
@@ -284,29 +287,32 @@ class InterruptHandler:
 
     def note_pgid(self, pgid: int, proc: Any = None) -> None:
         """Remember a provider process group (and optional Popen handle) to kill on force-stop."""
-        if pgid not in self._pgids:
-            self._pgids.append(pgid)
-        if proc is not None:
-            self._pgid_procs[pgid] = proc
+        with self._lock:
+            if pgid not in self._pgids:
+                self._pgids.append(pgid)
+            if proc is not None:
+                self._pgid_procs[pgid] = proc
 
     def forget_pgid(self, pgid: int) -> None:
         """Drop a group only once no live members remain in that session/group."""
-        if self._pgid_alive(pgid):
-            return
-        if pgid in self._pgids:
-            self._pgids.remove(pgid)
-        self._pgid_procs.pop(pgid, None)
+        with self._lock:
+            if self._pgid_alive(pgid):
+                return
+            if pgid in self._pgids:
+                self._pgids.remove(pgid)
+            self._pgid_procs.pop(pgid, None)
 
     def _prune_exited_pgids(self) -> None:
         """Drop any tracked process whose leader exited and whose session/group is now empty."""
-        for pgid, proc in list(self._pgid_procs.items()):
-            try:
-                if proc.poll() is not None and not self._pgid_alive(pgid):
-                    if pgid in self._pgids:
-                        self._pgids.remove(pgid)
-                    self._pgid_procs.pop(pgid, None)
-            except Exception:
-                continue
+        with self._lock:
+            for pgid, proc in list(self._pgid_procs.items()):
+                try:
+                    if proc.poll() is not None and not self._pgid_alive(pgid):
+                        if pgid in self._pgids:
+                            self._pgids.remove(pgid)
+                        self._pgid_procs.pop(pgid, None)
+                except Exception:
+                    continue
 
     @property
     def force_requested(self) -> bool:
@@ -325,13 +331,14 @@ class InterruptHandler:
 
     def _force_kill(self) -> None:
         """Mark the run force-stopped and kill every tracked provider group."""
-        self._force = True
-        self._prune_exited_pgids()
-        for pgid in list(self._pgids):
-            try:
-                self._kill_pg(pgid)
-            except Exception as exc:  # keep killing the rest; run still ends
-                logger.warning("overnight: force-stop kill of pgid %d failed: %s", pgid, exc)
+        with self._lock:
+            self._force = True
+            self._prune_exited_pgids()
+            for pgid in list(self._pgids):
+                try:
+                    self._kill_pg(pgid)
+                except Exception as exc:  # keep killing the rest; run still ends
+                    logger.warning("overnight: force-stop kill of pgid %d failed: %s", pgid, exc)
 
     def start_watching(self) -> None:
         """Watch the STOP file during a run; a force marker kills the in-flight provider.
@@ -361,8 +368,9 @@ class InterruptHandler:
         assert stop is not None
         while not stop.is_set():
             if self.poll() == "force":
+                # Keep watching after the kill: a provider spawned after a marker that arrived
+                # before any group was noted must still be stopped (M2, review of 6dc356282f32).
                 self._force_kill()
-                return
             stop.wait(0.5)
 
     def poll(self) -> Optional[str]:

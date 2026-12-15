@@ -456,6 +456,9 @@ class OvernightRun:
             raise OvernightError(f"overnight: {self.paths.root} is not a git repository")
         if not self.git.is_clean():
             raise OvernightError("overnight: refusing to start on a dirty tree; commit or stash first")
+        # A CLI run without --run-id gets a random id; print it so a caller can correlate it with
+        # end-state.json (review L1 of 6dc356282f32: only the REST path sets a known id).
+        logger.info("overnight: run %s id %s", self.config.run_name, self._run_id)
         # Hands-off mode may only run live inside the container. Dry runs
         # neither commit nor apply actions, so the guard skips them.
         self._unsandboxed_warning = None
