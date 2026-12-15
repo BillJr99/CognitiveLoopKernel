@@ -21,6 +21,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional, Set
 
@@ -127,16 +128,29 @@ async def _watch_overnight_completion(
     run_id: str,
     *,
     poll_interval: float = 30.0,
-    max_attempts: int = 240,
+    max_hours: float = 8.0,
+    margin_seconds: float = 1800.0,
+    max_attempts: Optional[int] = None,
+    clock: Any = time.monotonic,
     sleep: Any = asyncio.sleep,
 ) -> None:
     """Poll a started run and send its summary when this run's id appears.
 
     The run name is reused, so the previous run's ``end-state.json`` is still there when a
     new run starts. Only an end state carrying the run id this start returned is this run's;
-    anything else is ignored. The wait is bounded so a failed launch cannot poll forever.
+    anything else is ignored. The wait is bounded by the run's ``max_hours`` budget plus a
+    safety margin (or ``max_attempts`` when explicitly provided) so a failed launch cannot
+    poll forever while long runs still deliver their completion summary.
     """
-    for _ in range(max_attempts):
+    deadline = clock() + max(0.0, float(max_hours)) * 3600.0 + max(0.0, float(margin_seconds))
+    attempts = 0
+    while True:
+        if max_attempts is not None:
+            if attempts >= max_attempts:
+                return
+        elif clock() >= deadline:
+            return
+        attempts += 1
         await sleep(poll_interval)
         try:
             r = await state.client._c().get(

@@ -293,14 +293,11 @@ def _capture_idea(paths: Paths, statement: str, title: Optional[str] = None) -> 
     }
     save_json(paths.state / "idea.json", payload)
     brief_path = paths.state / "system_brief.md"
-    try:
-        brief_path.write_text(
-            f"# System brief\n\n**Title:** {title}\n\n## Idea\n{statement}\n\n"
-            f"## Captured at\n{payload['captured_at']}\n",
-            encoding="utf-8",
-        )
-    except Exception as exc:
-        log_exception("cli._capture_idea.brief", exc)
+    brief_path.write_text(
+        f"# System brief\n\n**Title:** {title}\n\n## Idea\n{statement}\n\n"
+        f"## Captured at\n{payload['captured_at']}\n",
+        encoding="utf-8",
+    )
     return title
 
 

@@ -132,12 +132,9 @@ def _start_in_container_async(
 
     # The loop reads the workspace idea (agent prompts load idea.json/system_brief.md),
     # so a run started here must capture its objective like the CLI does, or a workspace
-    # with an old idea runs the wrong task.
+    # with an old idea runs the wrong task. Fail closed if writing the objective fails.
     if req.objective.strip():
-        try:
-            _capture_idea(paths, req.objective.strip())
-        except Exception as exc:
-            log_exception("webui_api.overnight.capture_idea", exc)
+        _capture_idea(paths, req.objective.strip())
 
     ov_cfg = OvernightConfig(
         run_name=run_name,
@@ -173,6 +170,14 @@ async def start_overnight(
     cfg = load_clk_config(paths)
     run_id = uuid.uuid4().hex
     argv = _build_argv(req, run_name, run_id)
+    # Retire any stale STOP marker from a prior run of this name before accepting a new start;
+    # any stop arriving after this point (even before provider registration) is preserved.
+    stale_stop = paths.state / RUNS_DIRNAME / run_name / "STOP"
+    try:
+        stale_stop.unlink(missing_ok=True)
+    except OSError as exc:
+        log_exception("webui_api.overnight.clear_stale_stop", exc)
+        raise HTTPException(status_code=500, detail=f"failed to clear previous STOP marker: {exc}") from exc
     if not sandbox.in_container() and not req.allow_unsandboxed:
         try:
             log_event(
@@ -217,7 +222,12 @@ async def start_overnight(
         containerized=sandbox.in_container(),
     )
     if sandbox.in_container() or req.allow_unsandboxed:
-        _start_in_container_async(paths, cfg, run_name, req, run_id)
+        try:
+            _start_in_container_async(paths, cfg, run_name, req, run_id)
+        except Exception as exc:
+            log_exception("webui_api.overnight.start_in_container", exc)
+            log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+            raise HTTPException(status_code=500, detail=f"failed to start overnight run: {exc}") from exc
     return {
         "ok": True,
         "workspace_id": workspace_id,
