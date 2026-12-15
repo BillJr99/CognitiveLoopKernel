@@ -697,3 +697,59 @@ def test_mission_crew_repair_runs_in_slice_worktree_with_conflict_context(repo: 
     assert seen[0][0] == wt
     assert "base.txt" in seen[0][2]
     assert "CONFLICT in base.txt" in seen[0][2]
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_malformed_plan_falls_back_to_single(tmp_path: Path) -> None:
+    # A plan whose slices are not a list of objects, or whose ids repeat or are empty, must fall
+    # back to the normal workflow instead of raising AttributeError/WorktreeError mid-mission.
+    assert runner.split_check({"slices": {"alpha": {"files": ["a.py"]}}}, tmp_path) == "single"
+    assert runner.split_check({"slices": [{"files": ["a.py"]}]}, tmp_path) == "single"
+    assert runner.split_check(
+        {"slices": [{"id": "x", "files": ["a.py"]}, {"id": "", "files": ["b.py"]}]},
+        tmp_path,
+    ) == "single"
+    assert runner.split_check(
+        {"slices": [{"id": "x", "files": ["a.py"]}, {"id": "x", "files": ["b.py"]}]},
+        tmp_path,
+    ) == "single"
+    assert runner.split_check(None, tmp_path) == "single"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_one_launcher_failure_does_not_abort_the_run(repo: Path) -> None:
+    paths = _paths(repo)
+    backend = FakeBackend()
+    launcher = FakeLauncher(repo, paths)
+    real_launch = launcher.launch
+
+    def launch_first_only(task, **kwargs):  # noqa: ANN001
+        if task.id.endswith("beta"):
+            raise RuntimeError("boom on beta")
+        return real_launch(task, **kwargs)
+
+    launcher.launch = launch_first_only  # type: ignore[method-assign]
+
+    def always_ok(_worktree: Path) -> int:
+        return 0
+
+    crew = runner.CrewRunner(
+        paths,
+        None,
+        launcher=launcher,
+        backend=backend,
+        gauntlet=lambda _worktree: [],
+        repair=None,
+        serial=None,
+        agent_name="pi",
+        timeout=5.0,
+    )
+    assert callable(always_ok)
+    results = crew.run({
+        "slices": [
+            {"id": "alpha", "files": ["a.py"], "objective": "one"},
+            {"id": "beta", "files": ["b.py"], "objective": "two"},
+        ]
+    })
+    assert results == ["merged", "failed"]
+    assert (repo / "a.py").is_file()
