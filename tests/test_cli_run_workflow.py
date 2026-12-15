@@ -125,3 +125,12 @@ def test_named_workflow_cannot_silently_replace_a_resumed_plan(tmp_path, monkeyp
 
     assert cli_mod.cmd_run(_args(workflow="custom", resume=True)) == 2
     assert "--workflow" in capsys.readouterr().err
+
+
+def test_named_workflow_cannot_select_a_file_outside_workflows(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(_project(tmp_path))
+    (tmp_path / ".clk/config/other.yaml").write_text("stages: []\n", encoding="utf-8")
+    monkeypatch.setattr(cli_mod, "_drive_mission", lambda *a, **k: pytest.fail("drove mission"))
+
+    assert cli_mod.cmd_run(_args(workflow="../other")) == 2
+    assert "workflow not found" in capsys.readouterr().err
