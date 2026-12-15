@@ -182,7 +182,9 @@ def test_kickoff_alias_warns(workdir: Path) -> None:
 
 
 def test_setup_alias_warns(workdir: Path) -> None:
+    had_project = (ROOT / ".clk").is_dir()
     proc = _run_clk("kickoff", "--setup", cwd=workdir)
+    assert (ROOT / ".clk").is_dir() == had_project
     # Warning is printed before the interactive wizard is attempted.
     assert "deprecated" in proc.stderr.lower()
 
