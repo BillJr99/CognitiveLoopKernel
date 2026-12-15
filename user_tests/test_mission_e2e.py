@@ -159,6 +159,7 @@ def test_kickoff_cli_drives_mission_end_to_end(tmp_path: Path):
     assert (proj / "KICKOFF.md").is_file()
     assert (proj / ".clk" / "harness" / "clk_harness").is_dir()
     assert (proj / ".clk" / "scripts" / "clk").is_file()
+    # kickoff runs `git init` only when git is installed; the kickoff e2e needs it.
     assert (proj / ".git").is_dir()
 
     # Idea + provider wiring.
