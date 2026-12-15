@@ -309,3 +309,17 @@ def test_prompt_restores_cwd_and_ignores_local_env_files(tmp_path, monkeypatch):
             cwd=root, capture_output=True, text=True, check=False,
         )
         assert ignored.stdout.splitlines() == [".env", ".env.backup", ".env.production"]
+
+
+def test_prompt_persists_fallback_api_mode(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CLK_PROVIDER", raising=False)
+    monkeypatch.setattr("clk_harness.user_config.os.environ", {"OPENAI_API_KEY": "fixture-value", "PATH": os.defpath})
+    args = argparse.Namespace(file=None, name="fallback", headless=True, prompts=["build"])
+    assert cli_mod.cmd_prompt(args) == 0
+    config = (tmp_path / "fallback/.clk/config/providers.json").read_text()
+    assert "fixture-value" not in config
+    providers = json.loads(config)
+    assert providers["active"] == "codex"
+    assert providers["providers"]["codex"]["mode"] == "api"
+    assert providers["providers"]["codex"]["api_key_env"] == "OPENAI_API_KEY"
