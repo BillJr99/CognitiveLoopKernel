@@ -25,7 +25,7 @@ from .. import gauntlet as _gauntlet
 from .. import noop_guard as _noop_guard
 from .. import response_quality as _response_quality
 from .prompts import PromptsMixin
-from .transcript import AgentObserver, AgentRun, AgentSpec, TranscriptMixin
+from .transcript import AgentObserver, AgentRun, AgentSpec, TranscriptMixin, make_run_id
 
 logger = get_logger(__name__)
 
@@ -610,7 +610,7 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
             capabilities=list(agent.capabilities or []),
         )
         started = datetime.now().isoformat(timespec="seconds")
-        run_id = f"{started.replace(':','-')}-{agent.name}"
+        run_id = make_run_id(started, agent.name)
         run_dir_rel = f".clk/runs/{run_id}"
         log_event(
             self.paths,
@@ -698,6 +698,7 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
             started_at=started,
             finished_at=finished,
             files_written=list(resp.files_written or []),
+            run_id=run_id,
         )
         self._record(run, prompt, provider.describe())
         log_event(
@@ -921,7 +922,12 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
             resp = AgentResponse(ok=False, error=str(exc))
         finished = datetime.now().isoformat(timespec="seconds")
         arun = AgentRun(
-            agent=label, objective=sample_objective, response=resp, started_at=started, finished_at=finished
+            agent=label,
+            objective=sample_objective,
+            response=resp,
+            started_at=started,
+            finished_at=finished,
+            run_id=make_run_id(started, label),
         )
         self._record(arun, prompt, provider.describe())
         if self.observer is not None:
