@@ -25,7 +25,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 
 from ..config import Paths, load_clk_config
-from ..log import get_logger
+from ..log import get_logger, log_exception
 from ..orchestration import sandbox, sandbox_launcher
 from ..orchestration.overnight import END_STATE_FILE, RUNS_DIRNAME, OvernightError, load_end_state, validate_run_name
 from ..utils.activity_log import log_event

@@ -1201,7 +1201,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_overnight.add_argument("--push", action="store_true", help="Push the overnight branch when finished.")
     p_overnight.add_argument("--resume", metavar="BRANCH", help="Resume an existing overnight branch.")
     p_overnight.add_argument("--run-name", default="nightly", help="Overnight run name (default: nightly).")
-    p_overnight.add_argument("--run-id", default="", help="Correlate this run with its end-state.json (a caller-supplied id).")
+    p_overnight.add_argument(
+        "--run-id", default="", help="Correlate this run with its end-state.json.")
     p_overnight.add_argument(
         "--i-know-this-is-unsandboxed",
         action="store_true",
