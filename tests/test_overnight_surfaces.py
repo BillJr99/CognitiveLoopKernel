@@ -208,12 +208,12 @@ def test_tui_overnight_stop_and_status(tmp_path: Path) -> None:
     from clk_harness.tui.dashboard import DashboardState
 
     paths = _make_workspace(tmp_path, "tui-ov")
-    state = DashboardState(project_name="tui-ov", root=paths.root)
-    worker = Worker(paths, state)
+    state = DashboardState([], paths=paths)
+    worker = Worker(paths, None, None, state, {}, {})  # type: ignore[arg-type]
     worker._dispatch(Job("overnight", {"action": "stop", "run_name": "nightly"}))
     assert (paths.state / RUNS_DIRNAME / "nightly" / "STOP").is_file()
     worker._dispatch(Job("overnight", {"action": "status", "run_name": "nightly"}))
-    assert any("overnight" in entry.message.lower() for entry in state.logs)
+    assert any("overnight" in entry.text.lower() for entry in state.log)
 
 
 def test_telegram_overnight_formatter() -> None:
@@ -276,18 +276,20 @@ def test_telegram_overnight_commands() -> None:
     state = bot.BotState(
         client=FakeClient(),  # type: ignore[arg-type]
         allowlist={1},
+        workspace="ws-1",
+        activity_log=None,
         token="123456:fake_token_value_for_testing_only_12345",
-        default_workspace="ws-1",
     )
 
-    class FakeMsg:
-        async def reply_text(self, text: str) -> None:
+    class FakeChat:
+        id = 1
+
+        async def send_message(self, text: str) -> None:
             replies.append(text)
 
     update = SimpleNamespace(
-        effective_chat=SimpleNamespace(id=1),
+        effective_chat=FakeChat(),
         effective_user=SimpleNamespace(id=1),
-        effective_message=FakeMsg(),
     )
     ctx_start = SimpleNamespace(application=SimpleNamespace(bot_data={"state": state}), args=["fix", "bugs"])
     ctx_stop = SimpleNamespace(application=SimpleNamespace(bot_data={"state": state}), args=["stop"])

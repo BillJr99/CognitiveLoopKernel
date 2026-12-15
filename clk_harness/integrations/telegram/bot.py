@@ -26,7 +26,7 @@ from typing import Optional, Set
 
 from .auth import is_allowed, load_allowlist
 from .clk_client import CLKClient, default_base_url
-from .formatters import TELEGRAM_MAX, chunk, code_block, redact_token, tail
+from .formatters import TELEGRAM_MAX, chunk, code_block, format_overnight_summary, redact_token, tail
 from .streamer import Coalescer, format_event, interesting_events
 
 log = logging.getLogger("clk.telegram")
@@ -57,6 +57,7 @@ CLK Telegram bot commands:
   /status               - workspaces + recent task summary
   /run <objective>      - kick off a single CLK run
   /loop [args]          - kick off the Ralph/autoresearch loop
+  /overnight <obj>|stop|status - run, stop, or inspect an overnight loop
   /plan <topic>         - run the planning workflow
   /idea <text>          - capture an idea
   /cancel [task_id]     - cancel a running task (latest if omitted)
@@ -194,6 +195,56 @@ async def cmd_run(update, context) -> None:  # pragma: no cover
 async def cmd_loop(update, context) -> None:  # pragma: no cover
     text = " ".join(context.args) if context.args else ""
     await _start_command(update, context, "loop", text)
+
+
+async def cmd_overnight(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    workspace = state.workspace_for(chat_id)
+    if not workspace:
+        await _reply(update, "No workspace selected. Use /workspace <id> first.", token=state.token)
+        return
+    args = list(context.args or [])
+    sub = args[0].lower() if args else "status"
+    try:
+        if sub == "stop":
+            run_name = args[1] if len(args) > 1 else "nightly"
+            r = await state.client._c().post(
+                f"/api/workspaces/{workspace}/overnight/stop",
+                json={"run_name": run_name},
+            )
+            r.raise_for_status()
+            await _reply(update, f"Overnight stop requested for `{run_name}` in `{workspace}`.", token=state.token)
+            return
+        if sub == "status":
+            run_name = args[1] if len(args) > 1 else "nightly"
+            r = await state.client._c().get(
+                f"/api/workspaces/{workspace}/overnight",
+                params={"run_name": run_name},
+            )
+            r.raise_for_status()
+            data = r.json()
+            end_state = data.get("end_state")
+            if isinstance(end_state, dict):
+                await _reply(update, format_overnight_summary(end_state, run_name=run_name, token=state.token), token=state.token)
+            else:
+                await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {data.get('status', 'idle')}", token=state.token)
+            return
+        objective = " ".join(args).strip()
+        r = await state.client._c().post(
+            f"/api/workspaces/{workspace}/overnight",
+            json={"objective": objective},
+        )
+        r.raise_for_status()
+        data = r.json()
+        run_name = str(data.get("run_name") or "nightly")
+        end_state = data.get("end_state")
+        if isinstance(end_state, dict):
+            await _reply(update, format_overnight_summary(end_state, run_name=run_name, token=state.token), token=state.token)
+        else:
+            await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {data.get('status', 'started')}", token=state.token)
+    except Exception as exc:
+        await _reply(update, f"Overnight error: {exc}", token=state.token)
 
 
 async def cmd_plan(update, context) -> None:  # pragma: no cover
@@ -336,6 +387,7 @@ def build_application(
     app.add_handler(CommandHandler("status", cmd_status, filters=allow_filter))
     app.add_handler(CommandHandler("run", cmd_run, filters=allow_filter))
     app.add_handler(CommandHandler("loop", cmd_loop, filters=allow_filter))
+    app.add_handler(CommandHandler("overnight", cmd_overnight, filters=allow_filter))
     app.add_handler(CommandHandler("plan", cmd_plan, filters=allow_filter))
     app.add_handler(CommandHandler("idea", cmd_idea, filters=allow_filter))
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=allow_filter))

@@ -526,6 +526,114 @@ def cmd_mission(args: argparse.Namespace) -> int:
     return _drive_mission(args, log_label="mission", objective=objective)
 
 
+def build_overnight_argv(args: argparse.Namespace) -> List[str]:
+    """Reconstruct the ``clk overnight`` argv for container re-execution."""
+    argv: List[str] = ["clk", "overnight"]
+    objective = getattr(args, "objective", None)
+    if objective:
+        argv.append(str(objective))
+    if getattr(args, "max_iterations", None) is not None:
+        argv += ["--max-iterations", str(args.max_iterations)]
+    if getattr(args, "max_tokens", None) is not None:
+        argv += ["--max-tokens", str(args.max_tokens)]
+    if getattr(args, "max_hours", None) is not None:
+        argv += ["--max-hours", str(args.max_hours)]
+    if getattr(args, "worktree", False):
+        argv.append("--worktree")
+    if getattr(args, "push", False):
+        argv.append("--push")
+    if getattr(args, "resume", None):
+        argv += ["--resume", str(args.resume)]
+    run_name = getattr(args, "run_name", None)
+    if run_name and run_name != "nightly":
+        argv += ["--run-name", str(run_name)]
+    return argv
+
+
+def cmd_overnight(args: argparse.Namespace) -> int:
+    """Hands-off overnight loop; re-executes inside CLK's Docker container by default."""
+    from .orchestration import sandbox, sandbox_launcher
+    from .orchestration.overnight import OvernightConfig, OvernightError, OvernightRun
+    from .utils.activity_log import log_event
+
+    paths = project_paths()
+    if not _ensure_initialized(paths):
+        return 2
+
+    cfg = load_clk_config(paths)
+    objective = (getattr(args, "objective", None) or "").strip()
+    resume = getattr(args, "resume", None)
+    if not objective and not resume:
+        print("overnight: provide an objective or --resume BRANCH", file=sys.stderr)
+        return 2
+
+    allow_unsandboxed = bool(getattr(args, "allow_unsandboxed", False)) or (
+        os.environ.get(sandbox.OVERRIDE_ENV) == "1"
+    )
+    run_name = str(getattr(args, "run_name", None) or "nightly")
+
+    if not sandbox.in_container() and not allow_unsandboxed:
+        argv = build_overnight_argv(args)
+        try:
+            log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
+            rc = sandbox_launcher.launch(
+                sandbox_launcher.docker_runner,
+                cfg,
+                str(paths.root),
+                argv=argv,
+            )
+        except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
+            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            print(
+                f"overnight refused outside container: {exc} "
+                f"(pass {sandbox.OVERRIDE_FLAG} to override)",
+                file=sys.stderr,
+            )
+            return 2
+        return int(rc) if isinstance(rc, int) else 0
+
+    try:
+        sandbox.require_container(allow_override=allow_unsandboxed)
+    except sandbox.SandboxRefused as exc:
+        log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+        print(f"overnight refused: {exc}", file=sys.stderr)
+        return 2
+
+    init_log_file(paths.logs, f"overnight-{run_name}")
+    runner = _make_runner(paths)
+    evaluator = _make_evaluator(paths)
+    ov_cfg = OvernightConfig(
+        run_name=run_name,
+        branch=resume or None,
+        max_iterations=int(args.max_iterations) if getattr(args, "max_iterations", None) is not None else 20,
+        max_tokens=int(args.max_tokens) if getattr(args, "max_tokens", None) is not None else 200_000,
+        max_hours=float(args.max_hours) if getattr(args, "max_hours", None) is not None else 8.0,
+        allow_unsandboxed=allow_unsandboxed,
+    )
+    log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=sandbox.in_container())
+    try:
+        run = OvernightRun(paths, ov_cfg, runner=runner, evaluator=evaluator)
+        result = run.run(objective or f"Resume overnight branch {resume}")
+    except (OvernightError, sandbox.SandboxRefused) as exc:
+        log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+        print(f"overnight failed: {exc}", file=sys.stderr)
+        close_log()
+        return 2
+    log_event(
+        paths,
+        "overnight_completed" if result.status == "complete" else "overnight_aborted",
+        run_name=run_name,
+        status=result.status,
+        reason=result.reason,
+        branch=result.branch,
+        iterations=result.iterations,
+        tokens=result.tokens,
+    )
+    print(run.summary())
+    close_log()
+    return 0 if result.status == "complete" else 1
+
+
 def cmd_loop(args: argparse.Namespace) -> int:
     paths = project_paths()
     if not _ensure_initialized(paths):
@@ -1053,6 +1161,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_mission.add_argument("--max-cycles", type=int, help="Override mission.max_total_cycles.")
     p_mission.add_argument("--dry-run", action="store_true")
     p_mission.set_defaults(func=cmd_mission)
+
+    p_overnight = sub.add_parser(
+        "overnight",
+        parents=[_g],
+        help="Run a hands-off overnight loop inside CLK's container.",
+    )
+    p_overnight.add_argument("objective", nargs="?", help="The overnight objective (optional with --resume).")
+    p_overnight.add_argument("--max-iterations", type=int, help="Maximum overnight iterations.")
+    p_overnight.add_argument("--max-tokens", type=int, help="Maximum total tokens for the overnight run.")
+    p_overnight.add_argument("--max-hours", type=float, help="Maximum wall-clock hours for the overnight run.")
+    p_overnight.add_argument("--worktree", action="store_true", help="Run inside an isolated crew worktree.")
+    p_overnight.add_argument("--push", action="store_true", help="Push the overnight branch when finished.")
+    p_overnight.add_argument("--resume", metavar="BRANCH", help="Resume an existing overnight branch.")
+    p_overnight.add_argument("--run-name", default="nightly", help="Overnight run name (default: nightly).")
+    p_overnight.add_argument(
+        "--i-know-this-is-unsandboxed",
+        action="store_true",
+        dest="allow_unsandboxed",
+        help="Allow running outside CLK's Docker container.",
+    )
+    p_overnight.set_defaults(func=cmd_overnight)
 
     p_loop = sub.add_parser("loop", help="Run a Ralph or autoresearch loop.", parents=[_g])
     p_loop.add_argument("--mode", choices=["ralph", "autoresearch"], default="ralph")

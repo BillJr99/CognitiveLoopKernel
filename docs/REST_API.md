@@ -520,3 +520,11 @@ curl -sN http://localhost:8001/api/research/$TASK/stream
 
 See [docs/REST_API.md](docs/REST_API.md) for the full endpoint reference,
 SSE event format, and more examples.
+
+### Overnight endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/workspaces/{workspace_id}/overnight` | Start an overnight run through `sandbox_launcher` and emit `overnight_started` to `activity.jsonl`. |
+| `GET` | `/api/workspaces/{workspace_id}/overnight` | Read status from `.clk/state/overnight/<run>/end-state.json` and list runs. |
+| `POST` | `/api/workspaces/{workspace_id}/overnight/stop` | Write `.clk/state/overnight/<run>/STOP` and emit `overnight_stop_requested` to `activity.jsonl`. |

@@ -140,3 +140,13 @@ From inside the TUI:
 The kickoff manifest at `KICKOFF.md` (written by `kickoff.sh` into
 each new workspace) records timestamp, source dir, project name,
 provider, max iterations, install flag, and idea.
+
+## Overnight
+
+Control hands-off overnight runs directly from the TUI:
+
+| Command | Effect |
+| --- | --- |
+| `/overnight <objective>` | Launch an overnight run through `sandbox_launcher`. |
+| `/overnight stop [run]` | Write the graceful `STOP` marker for the run. |
+| `/overnight status [run]` | Print the latest `end-state.json` summary to the log. |

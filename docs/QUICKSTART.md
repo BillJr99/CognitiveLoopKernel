@@ -141,3 +141,18 @@ or:
 ```bash
 ./scripts/clk configure --set default_provider=claude
 ```
+
+### Overnight runs
+
+Run a hands-off loop inside CLK's Docker container:
+
+```bash
+clk overnight "ship the nightly improvements" \
+  --max-iterations 20 --max-tokens 200000 --max-hours 8 \
+  [--worktree] [--push] [--resume BRANCH]
+```
+
+Outside CLK's container, `clk overnight` re-executes itself inside the
+configured container image via `sandbox_launcher`. Pass
+`--i-know-this-is-unsandboxed` (or set `CLK_OVERNIGHT_UNSANDBOXED=1`) only
+when you explicitly want to bypass the container guard.

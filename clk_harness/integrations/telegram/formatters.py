@@ -9,7 +9,7 @@ look like ``\\d+:[A-Za-z0-9_-]{30,}``).
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Optional
+from typing import Any, Iterable, List, Mapping, Optional
 
 TELEGRAM_MAX = 4096
 _TOKEN_RE = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b")
@@ -65,3 +65,26 @@ def tail(lines: Iterable[str], n: int) -> List[str]:
         if len(buf) > n:
             buf.pop(0)
     return buf
+
+
+def format_overnight_summary(
+    end_state: Mapping[str, Any],
+    *,
+    run_name: str = "nightly",
+    token: Optional[str] = None,
+) -> str:
+    """Format an overnight run's ``end-state.json`` dict for Telegram chat."""
+    status = str(end_state.get("status") or "unknown")
+    reason = str(end_state.get("reason") or "")
+    branch = str(end_state.get("branch") or "n/a")
+    iterations = end_state.get("iterations", 0)
+    tokens = end_state.get("tokens", 0)
+    elapsed_s = end_state.get("elapsed_s", 0.0)
+    last_sha = str(end_state.get("last_sha") or "n/a")
+    lines = [
+        f"Overnight run `{run_name}`: {status}",
+        f"Reason: {reason}" if reason else "",
+        f"Branch: `{branch}` (HEAD `{last_sha}`)",
+        f"Iterations: {iterations} | Tokens: {tokens} | Elapsed: {elapsed_s:.1f}s",
+    ]
+    return redact_token("\n".join(line for line in lines if line), token)

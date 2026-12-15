@@ -207,3 +207,11 @@ Restart `clk-telegram-bot` to pick up the change.
   variable is missing (`2` = token, `3` = empty allowlist).
 - **Kickoff prompts every run.** Set `CLK_TELEGRAM_SKIP=true` in `.env`
   to permanently suppress the "Set up Telegram bot now?" prompt.
+
+### Overnight commands
+
+| Command | Effect |
+| --- | --- |
+| `/overnight <objective>` | Start an overnight run in the selected workspace (routed through `sandbox_launcher`) and push the end-of-run summary when available. |
+| `/overnight stop [run]` | Request a graceful stop by writing the run's `STOP` file. |
+| `/overnight status [run]` | Show the latest `end-state.json` summary for the run. |
