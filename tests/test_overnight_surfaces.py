@@ -113,7 +113,7 @@ def test_rest_overnight_status_reads_end_state(tmp_path: Path, monkeypatch) -> N
     from fastapi.testclient import TestClient
 
     from clk_harness import api
-    from clk_harness.webui_api import router as webui_router
+    from clk_harness.webui_api import overnight as overnight_api
 
     paths = _make_workspace(tmp_path, "ws-status")
     run_dir = paths.state / RUNS_DIRNAME / "nightly"
@@ -129,7 +129,7 @@ def test_rest_overnight_status_reads_end_state(tmp_path: Path, monkeypatch) -> N
     }
     (run_dir / END_STATE_FILE).write_text(json.dumps(end_state), encoding="utf-8")
 
-    monkeypatch.setattr(webui_router, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
     client = TestClient(api.app)
     resp = client.get("/api/workspaces/ws-status/overnight")
     assert resp.status_code == 200
@@ -145,10 +145,10 @@ def test_rest_stop_writes_stop_file(tmp_path: Path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
     from clk_harness import api
-    from clk_harness.webui_api import router as webui_router
+    from clk_harness.webui_api import overnight as overnight_api
 
     paths = _make_workspace(tmp_path, "ws-stop")
-    monkeypatch.setattr(webui_router, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
     client = TestClient(api.app)
     resp = client.post("/api/workspaces/ws-stop/overnight/stop", json={"run_name": "nightly"})
     assert resp.status_code == 200
@@ -171,7 +171,7 @@ def test_rest_overnight_start_calls_launcher_and_logs_event(tmp_path: Path, monk
     from clk_harness.webui_api import router as webui_router
 
     paths = _make_workspace(tmp_path, "ws-start")
-    monkeypatch.setattr(webui_router, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
     monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: False)
 
     calls: List[List[str]] = []

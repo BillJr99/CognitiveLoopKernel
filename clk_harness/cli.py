@@ -600,6 +600,11 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         return 2
 
     init_log_file(paths.logs, f"overnight-{run_name}")
+    if objective:
+        try:
+            _capture_idea(paths, objective)
+        except Exception as exc:
+            log_exception("cli.cmd_overnight.capture_idea", exc)
     runner = _make_runner(paths)
     evaluator = _make_evaluator(paths)
     ov_cfg = OvernightConfig(
@@ -613,7 +618,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=sandbox.in_container())
     try:
         run = OvernightRun(paths, ov_cfg, runner=runner, evaluator=evaluator)
-        result = run.run(objective or f"Resume overnight branch {resume}")
+        result = run.run()
     except (OvernightError, sandbox.SandboxRefused) as exc:
         log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
         print(f"overnight failed: {exc}", file=sys.stderr)

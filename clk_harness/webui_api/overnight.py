@@ -28,8 +28,7 @@ from ..log import get_logger
 from ..orchestration import sandbox, sandbox_launcher
 from ..orchestration.overnight import END_STATE_FILE, RUNS_DIRNAME, load_end_state
 from ..utils.activity_log import log_event
-from . import router as webui_router
-from .router import router
+from .router import _require_workspace, router
 
 logger = get_logger(__name__)
 
@@ -106,7 +105,7 @@ async def get_overnight_status(
     run_name: str = "nightly",
 ) -> Dict[str, Any]:
     """Read overnight status from ``end-state.json`` and report all runs."""
-    paths = webui_router._require_workspace(workspace_id)
+    paths = _require_workspace(workspace_id)
     target = _validate_run_name(run_name)
     state = load_end_state(paths, target)
     run_dir = paths.state / RUNS_DIRNAME / target
@@ -130,7 +129,7 @@ async def start_overnight(
     req: OvernightStartRequest,
 ) -> Dict[str, Any]:
     """Launch an overnight run via ``sandbox_launcher`` so the container rule applies."""
-    paths = webui_router._require_workspace(workspace_id)
+    paths = _require_workspace(workspace_id)
     run_name = _validate_run_name(req.run_name)
     if not req.objective.strip() and not req.resume:
         raise HTTPException(status_code=400, detail="objective or resume branch is required")
@@ -194,7 +193,7 @@ async def stop_overnight(
     req: Optional[OvernightStopRequest] = None,
 ) -> Dict[str, Any]:
     """Write the ``STOP`` marker file for an overnight run."""
-    paths = webui_router._require_workspace(workspace_id)
+    paths = _require_workspace(workspace_id)
     body = req or OvernightStopRequest()
     run_name = _validate_run_name(body.run_name)
     run_dir: Path = paths.state / RUNS_DIRNAME / run_name
