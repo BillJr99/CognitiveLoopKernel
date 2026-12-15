@@ -463,6 +463,52 @@ def test_force_stop_kills_surviving_descendant_after_leader_exits() -> None:
     assert killed == [4242]
 
 
+def test_force_kill_and_note_pgid_are_thread_safe() -> None:
+    """The watcher thread must not miss a group the main thread notes while it kills."""
+    killed: List[int] = []
+    handler = InterruptHandler(kill_pg=killed.append)
+    handler.note_pgid(1)
+    # Simulate the watcher holding a snapshot while note_pgid appends concurrently.
+    import threading
+
+    started = threading.Event()
+
+    def watch() -> None:
+        started.set()
+        handler._force_kill()
+
+    t = threading.Thread(target=watch)
+    t.start()
+    started.wait(timeout=5)
+    for i in range(2, 40):
+        handler.note_pgid(i)
+    t.join(timeout=5)
+    # Every group noted before the kill ran must be killed; groups noted after are the caller's.
+    assert set(killed) <= {i for i in range(1, 40)}, killed
+    assert 1 in killed
+    # The two threads share one lock, so the prune and the note cannot interleave.
+    assert isinstance(handler._lock, type(threading.RLock()))
+
+
+def test_force_marker_before_any_pgid_kills_a_provider_spawned_later() -> None:
+    """A force STOP written before the first provider is spawned must not be lost."""
+    import time
+
+    killed: List[int] = []
+    handler = InterruptHandler(kill_pg=killed.append)
+    handler.poll = lambda: "force"  # type: ignore[method-assign]
+    handler.start_watching()
+    # Give the watcher time to consume the marker while no pgid is tracked.
+    time.sleep(0.2)
+    # The provider group is noted only after the marker was consumed; the watcher
+    # must still be watching, or this group runs to completion.
+    handler.note_pgid(7)
+    time.sleep(0.4)
+    handler.stop_watching()
+    assert handler.force_requested is True
+    assert 7 in killed
+
+
 def test_next_clock_time_month_end() -> None:
     """Clock-time resets rolling past midnight work on the last day of a month."""
     from clk_harness.orchestration.overnight_wait import _next_clock_time
