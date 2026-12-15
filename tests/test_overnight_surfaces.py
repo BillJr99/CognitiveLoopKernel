@@ -584,8 +584,8 @@ def test_telegram_overnight_start_watches_completion(monkeypatch) -> None:
 
     calls: List[tuple] = []
 
-    def fake_watch(state, chat, workspace, run_name, **kwargs):  # noqa: ANN001, ANN202, ANN003
-        calls.append((workspace, run_name))
+    def fake_watch(state, chat, workspace, run_name, run_id, **kwargs):  # noqa: ANN001, ANN202, ANN003
+        calls.append((workspace, run_name, run_id))
 
         async def _noop() -> None:
             return None
@@ -622,7 +622,7 @@ def test_telegram_overnight_start_watches_completion(monkeypatch) -> None:
     update = SimpleNamespace(effective_chat=FakeChat(), effective_user=SimpleNamespace(id=1))
     ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"state": state}), args=["fix", "bugs"])
     asyncio.run(bot.cmd_overnight(update, ctx))
-    assert calls == [("ws-1", "nightly")]
+    assert calls == [("ws-1", "nightly", "r1")]
 
 
 def test_rest_in_container_start_captures_the_objective(tmp_path: Path, monkeypatch) -> None:
