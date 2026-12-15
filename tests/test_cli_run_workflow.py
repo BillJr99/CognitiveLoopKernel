@@ -10,6 +10,9 @@ runner stubbed out.
 
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from clk_harness import cli as cli_mod
 
@@ -97,15 +100,28 @@ def test_known_workflow_name_still_reaches_the_runner(
     assert seen["dry_run"] is True
 
 
-def test_named_workflow_requires_once_before_starting_a_mission(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_named_workflow_selects_the_mission_phase(tmp_path, monkeypatch, dry_run):
     monkeypatch.chdir(_project(tmp_path, ("custom",)))
-    driven = []
-    monkeypatch.setattr(cli_mod, "_drive_mission", lambda *a, **k: driven.append(True) or 0)
+    runner = SimpleNamespace(clk_cfg={"mission": {"charter_first": False}})
+    monkeypatch.setattr(cli_mod, "_make_runner", lambda paths: runner)
+    monkeypatch.setattr(cli_mod, "_make_evaluator", lambda paths: object())
+    monkeypatch.setattr(cli_mod.MissionRunner, "_idea_objective", lambda self: "build")
+    phases = []
 
-    rc = cli_mod.cmd_run(_args(workflow="custom"))
+    def inspect_plan(self, plan):
+        phases.extend((phase.engine, phase.workflow) for phase in plan.phases)
+        return True  # Stop before dispatching a provider.
 
-    assert driven == []
-    assert rc == 2
-    assert "--workflow requires --once" in capsys.readouterr().err
+    monkeypatch.setattr(cli_mod.MissionRunner, "_mission_complete", inspect_plan)
+    cli_mod.cmd_run(_args(workflow="custom", dry_run=dry_run))
+
+    assert phases == [("workflow", "custom")]
+
+
+def test_named_workflow_cannot_silently_replace_a_resumed_plan(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(_project(tmp_path, ("custom",)))
+    monkeypatch.setattr(cli_mod, "_drive_mission", lambda *a, **k: pytest.fail("drove mission"))
+
+    assert cli_mod.cmd_run(_args(workflow="custom", resume=True)) == 2
+    assert "--workflow" in capsys.readouterr().err
