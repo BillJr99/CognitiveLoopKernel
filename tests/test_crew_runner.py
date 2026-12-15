@@ -705,6 +705,12 @@ def test_malformed_plan_falls_back_to_single(tmp_path: Path) -> None:
     # back to the normal workflow instead of raising AttributeError/WorktreeError mid-mission.
     assert runner.split_check({"slices": {"alpha": {"files": ["a.py"]}}}, tmp_path) == "single"
     assert runner.split_check({"slices": [{"files": ["a.py"]}]}, tmp_path) == "single"
+    # A non-object element must not raise AttributeError before the list-of-objects check.
+    assert runner.split_check(
+        {"slices": [{"id": "x", "files": ["a.py"]}, "junk"]},
+        tmp_path,
+    ) == "single"
+    assert runner.split_check({"slices": [None, {"id": "y"}]}, tmp_path) == "single"
     assert runner.split_check(
         {"slices": [{"id": "x", "files": ["a.py"]}, {"id": "", "files": ["b.py"]}]},
         tmp_path,

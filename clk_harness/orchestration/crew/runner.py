@@ -94,10 +94,10 @@ def split_check(plan: Optional[Dict[str, Any]], root: Optional[Path] = None) -> 
     # normal workflow instead of raising mid-mission.
     if not isinstance(slices, list) or len(slices) < 2:
         return "single"
+    if any(not isinstance(slice_spec, dict) for slice_spec in slices):
+        return "single"
     ids = [str(slice_spec.get("id") or "") for slice_spec in slices]
     if any(not sid for sid in ids) or len(set(ids)) != len(ids):
-        return "single"
-    if any(not isinstance(slice_spec, dict) for slice_spec in slices):
         return "single"
     sets: List[set] = []
     for slice_spec in slices:
