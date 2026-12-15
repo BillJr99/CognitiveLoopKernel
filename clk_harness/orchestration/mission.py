@@ -37,6 +37,7 @@ from . import deliberation as _deliberation
 from . import done_gate as _done_gate
 from .agent import AgentRunner
 from .autoresearch_loop import AutoresearchLoop
+from .crew.runner import CrewRunner
 from .evaluator import Evaluator
 from .ralph_loop import RalphLoop
 from .telemetry import CycleTelemetry
@@ -203,6 +204,20 @@ class MissionRunner:
         self.paths = paths
         self.runner = runner
         self.evaluator = evaluator
+        # Parallel crew (firstmate s09): on by default; a split plan runs the crew, otherwise the
+        # phase falls through to its normal engine exactly as before. The merge gate is the
+        # mission's own evaluator on the slice worktree; a conflict dispatches the slice back
+        # through the agent runner, then falls back to running it serially on the merged tree.
+        crew_cfg = (getattr(self.runner, "clk_cfg", None) or {}).get("crew") or {}
+        self.crew = CrewRunner(
+            self.paths, self.runner,
+            enabled=bool(crew_cfg.get("enabled", True)),
+            auto_split=bool(crew_cfg.get("auto_split", True)),
+            max_parallel=int(crew_cfg.get("max_parallel", 3)),
+            gauntlet=self._crew_gauntlet,
+            repair=self._crew_repair,
+            serial=self._crew_serial,
+        )
 
     # -- config accessors --------------------------------------------------
 
@@ -406,6 +421,46 @@ class MissionRunner:
                      meta={"phases": [p.id for p in phases]})
         return plan
 
+    def _crew_gauntlet(self, worktree: Path) -> List[str]:
+        """The mission's checks on one slice's worktree: empty when they pass."""
+        evaluator = Evaluator(
+            worktree, default_checks=self.evaluator.default_checks,
+            timeout=self.evaluator.timeout, auto_derive=self.evaluator.auto_derive,
+        )
+        result = evaluator.run()
+        return [] if result.ok else [f"gauntlet failed: {result}"]
+
+    def _crew_repair(self, task: Any, conflict: Optional[Dict[str, Any]] = None) -> Any:
+        """One repair dispatch in the slice worktree with the conflict context."""
+        details = conflict or {}
+        files = ", ".join(details.get("files") or []) or "(unknown files)"
+        error = str(details.get("error") or "").strip()
+        branch = str(details.get("branch") or f"clk/{task.id}")
+        worktree = str(getattr(task, "worktree", "") or details.get("worktree") or "")
+        prompt = (
+            f"Repair the merge conflict for {task.title} on branch {branch} in worktree {worktree}. "
+            f"Conflicted files: {files}."
+        )
+        if error:
+            prompt = f"{prompt}\nConflict output:\n{error}"
+        if worktree and hasattr(self.runner, "agents_cfg"):
+            from .agent.runner import AgentRunner
+
+            repair_runner = AgentRunner(
+                Paths(root=Path(worktree)),
+                self.runner.agents_cfg,
+                self.runner.providers_cfg,
+                self.runner.clk_cfg,
+                self.runner.observer,
+            )
+            return repair_runner.run("engineer", prompt)
+        return self.runner.run("engineer", prompt)
+
+    def _crew_serial(self, task: Any) -> Any:
+        """Fall back to running one slice serially on the merged tree."""
+        self.runner.run("engineer", task.title)
+        return "serial"
+
     def _run_phase(self, phase: PhaseSpec, tel: CycleTelemetry, dry_run: bool) -> List[Any]:
         engine = (phase.engine or "workflow").lower()
         if engine == "ralph":
@@ -424,7 +479,18 @@ class MissionRunner:
             except Exception as exc:
                 log_exception("orchestration.mission._run_phase.autoresearch", exc)
                 return []
-        # default: workflow engine
+        # default: workflow engine. A disjoint CREW plan takes over the phase; otherwise today's
+        # behaviour is unchanged.
+        if not dry_run:
+            # A malformed plan or a broken worktree must fall back to today's workflow, exactly as
+            # the ralph and autoresearch engines do above.
+            try:
+                crew_results = self.crew.maybe_run(phase)
+            except Exception as exc:
+                log_exception("orchestration.mission._run_phase.crew", exc)
+                crew_results = None
+            if crew_results is not None:
+                return list(crew_results)
         wf_name = phase.workflow or phase.id
         wf_path = self.paths.workflows / f"{wf_name}.yaml"
         if not wf_path.exists():
