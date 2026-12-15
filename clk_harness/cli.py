@@ -312,11 +312,35 @@ def _capture_idea(paths: Paths, statement: str, title: Optional[str] = None) -> 
     return title
 
 
+def _prompts_from_markdown(content: str) -> List[str]:
+    """One prompt per heading section, or per paragraph block when a section
+    has no heading. A section keeps its heading and body together so the body
+    is not also emitted as a separate goal."""
+    import re
+    prompts: List[str] = []
+    for section in re.split(r"(?m)^(?=#{1,3}\s+)", content):
+        section = section.strip()
+        if not section:
+            continue
+        first_line = section.splitlines()[0]
+        heading = re.match(r"^#{1,3}\s+(.+)$", first_line)
+        if heading:
+            title = heading.group(1).strip()
+            body = section.split("\n", 1)[1].strip() if "\n" in section else ""
+            prompts.append(f"{title}\n\n{body}" if body else title)
+        else:
+            for block in re.split(r"\n\s*\n", section):
+                block = block.strip()
+                if block:
+                    prompts.append(block)
+    return prompts
+
+
 def cmd_prompt(args: argparse.Namespace) -> int:
     """Create new project from prompt(s).
 
-    Creates slug folder, git init, .clk/ state (no harness copy) and .gitignore,
-    commits PROMPT.md on main, starts loop (TUI or --headless).
+    Creates slug folder, git init, .clk/ config and state (no harness copy)
+    and .gitignore, commits PROMPT.md on main, starts loop (TUI or --headless).
     """
     from .git_ops import add as git_add
     from .git_ops import commit as git_commit
@@ -334,65 +358,66 @@ def cmd_prompt(args: argparse.Namespace) -> int:
         print("No provider detected. Please configure a provider first.", file=sys.stderr)
         return 2
 
-    # Parse prompts from args
+    # Parse prompts from -f, piped stdin, or positional args
+    import re
     prompts: List[str] = []
     if args.file:
         file_path = Path(args.file)
         if not file_path.exists():
             print(f"File not found: {args.file}", file=sys.stderr)
             return 1
-        content = file_path.read_text(encoding="utf-8")
-        # Split by headings (# ## ###) and by paragraph blocks (double newlines)
-        import re
-        # Find heading-style prompts
-        sections: List[str] = []
-        for match in re.finditer(r'^(#{1,3}\s+)(.+)$', content, re.MULTILINE):
-            heading_text = match.group(2).strip()
-            if heading_text:
-                sections.append(heading_text)
-        # Also capture content between headings as paragraph blocks
-        paragraphs = [p.strip() for p in re.split(r'\n\s*\n', content) if p.strip()]
-        # Combine, avoiding duplicates while preserving order
-        seen = set()
-        for p in sections + paragraphs:
-            if p and p not in seen:
-                prompts.append(p)
-                seen.add(p)
+        prompts = _prompts_from_markdown(file_path.read_text(encoding="utf-8"))
+    elif not args.prompts and not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if piped:
+            prompts = [piped]
     else:
-        # Use positional prompts
         prompts = list(args.prompts)
 
     if not prompts:
         print("No prompts provided.", file=sys.stderr)
         return 1
 
-    # Generate slug from first prompt
-    first_prompt = prompts[0]
-    # Clean slug: ascii only, kebab-case, max ~4 words
-    import re
-    slug = re.sub(r'[^\w\s-]', '', first_prompt.lower())
-    slug = re.sub(r'\s+', '-', slug.strip())
-    slug_parts = slug.split('-')
+    # Generate slug from first prompt: ascii kebab-case, max ~4 words
+    slug = re.sub(r"[^a-z0-9\s-]", "", prompts[0].lower())
+    slug = re.sub(r"\s+", "-", slug.strip())
+    slug_parts = slug.split("-")
     if len(slug_parts) > 4:
-        slug = '-'.join(slug_parts[:4])
+        slug = "-".join(slug_parts[:4])
     slug = slug.rstrip('-')
     if not slug:
         slug = "project"
 
-    # Apply --name flag if given (overrides slug-derived folder name)
+    # Apply --name flag if given (overrides slug-derived folder name). A name
+    # is a single directory name, never a path.
     if args.name:
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", args.name):
+            print(
+                f"Invalid --name: {args.name!r}. Use a single directory name "
+                "(letters, digits, dot, dash, underscore; no path separators).",
+                file=sys.stderr,
+            )
+            return 1
         slug = args.name
 
-    # Check if slug already exists, add suffix if taken (max -3)
+    # Pick a free slug; never reuse an existing project.
     original_slug = slug
+    chosen: Optional[str] = None
     for candidate in (original_slug, f"{original_slug}-2", f"{original_slug}-3"):
-        if not Path(candidate).exists():
-            slug = candidate
+        if not (Path.cwd() / candidate).exists():
+            chosen = candidate
             break
+    if chosen is None:
+        print(
+            f"Name taken: {original_slug} (and -2, -3) already exists in {Path.cwd()}.",
+            file=sys.stderr,
+        )
+        return 1
+    slug = chosen
 
     # Create slug folder in current directory
     slug_path = Path.cwd() / slug
-    slug_path.mkdir(exist_ok=True)
+    slug_path.mkdir()
 
     # Initialize git repo in the new folder
     original_cwd = Path.cwd()
@@ -401,11 +426,18 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     try:
         init_repo(slug_path)
 
-        # Create .clk/ state (no harness copy) - key: only write env var NAMES, never values
-        clk_path = Path(".clk")
-        clk_path.mkdir(exist_ok=True)
-        (clk_path / "config.json").write_text('{"version": "1.0"}')
-        (clk_path / "state.json").write_text('{"initialized": true}')
+        # Write the config the app recognizes (.clk/config/clk.config.json is
+        # what is_initialized checks) plus providers/agents, and persist the
+        # detected provider so the TUI uses it.
+        paths = Paths(root=slug_path)
+        paths.ensure()
+        write_default_configs(paths, project_name=slug)
+        clk_cfg = load_clk_config(paths)
+        clk_cfg["default_provider"] = provider
+        save_json(paths.config / "clk.config.json", clk_cfg)
+        providers_cfg = load_providers_config(paths)
+        providers_cfg["active"] = provider
+        save_json(paths.config / "providers.json", providers_cfg)
 
         # Create .gitignore (standard CLK ignore patterns)
         gitignore_content = """# CLK state
@@ -441,9 +473,12 @@ Thumbs.db
         # Start loop: --headless takes precedence; if no TTY, return success
         # rather than starting TUI in non-interactive env
         if args.headless:
-            print(f"CLK started headless loop in {slug}/ with prompt: {prompts[0]}")
-            # Note: full headless loop consumption is P2-1c (orchestrator)
-            # For now just indicate started
+            # The headless loop itself is P2-1c (orchestrator); until then
+            # --headless creates the project and exits.
+            print(
+                f"Headless loop not implemented yet (P2-1c); project {slug} created.",
+                file=sys.stderr,
+            )
             return 0
         elif not sys.stdout.isatty():
             # Non-interactive stdout (piped, etc.) - don't start TUI
@@ -1151,7 +1186,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prompt.add_argument(
         "--headless",
         action="store_true",
-        help="Start headless loop instead of TUI",
+        help="Create the project and exit without the TUI (the headless loop is "
+             "not implemented yet; it arrives with P2-1c)",
     )
     p_prompt.add_argument(
         "--separate",
@@ -1375,7 +1411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def cmd_resume_or_tui() -> int:
-    """Handle bare `clk`: resume cwd project or open TUI prompt."""
+    """Handle bare `clk`: resume cwd project, create from piped stdin, or open TUI prompt."""
 
     # Check if we're in an initialized CLK project
     paths = project_paths()
@@ -1384,6 +1420,16 @@ def cmd_resume_or_tui() -> int:
         print("Resuming existing CLK project...", file=sys.stderr)
         from .tui import run as tui_run
         return tui_run()
+
+    # Piped stdin with no prompt argument: treat it as the prompt.
+    if not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if piped:
+            print("Creating project from piped prompt...", file=sys.stderr)
+            ns = argparse.Namespace(
+                file=None, name=None, headless=False, separate=False, prompts=[piped]
+            )
+            return cmd_prompt(ns)
 
     # No project initialized - open TUI prompt
     print("Opening TUI prompt...", file=sys.stderr)

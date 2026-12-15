@@ -23,6 +23,11 @@ pip install -e ".[api]"   # from a clone; or use ./kickoff.sh from a bare clone
 clk                       # launches the TUI; type your idea to begin
 ```
 
+`clk "prompt"` creates a new project folder from a prompt (several prompts, a
+`-f FILE`, or piped stdin all work), and `clk --headless "prompt"` creates the
+project and exits. The headless loop itself is not implemented yet; it arrives
+with P2-1c.
+
 See [docs/QUICKSTART.md](docs/QUICKSTART.md) for the full walk-through
 (setup wizard, `.env` defaults, CLI overrides, and the lower-level CLI),
 or pick your path below.
