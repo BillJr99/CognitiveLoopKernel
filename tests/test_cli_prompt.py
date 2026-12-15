@@ -175,15 +175,24 @@ def test_no_provider_exit_message() -> None:
 # deprecation aliases
 # ---------------------------------------------------------------------------
 
-def test_kickoff_alias_warns(workdir: Path) -> None:
-    proc = _run_clk("kickoff", "test idea", cwd=workdir)
+@pytest.fixture
+def kickoff_dir(workdir: Path) -> Path:
+    # Kickoff writes setup progress beside the imported package. Give the
+    # subprocess its own package so later tests cannot inherit that project.
+    shutil.copytree(ROOT / "clk_harness", workdir / "clk_harness",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    return workdir
+
+
+def test_kickoff_alias_warns(kickoff_dir: Path) -> None:
+    proc = _run_clk("kickoff", "test idea", cwd=kickoff_dir)
     assert "deprecated" in proc.stderr.lower()
     assert "clk" in proc.stderr.lower()
 
 
-def test_setup_alias_warns(workdir: Path) -> None:
+def test_setup_alias_warns(kickoff_dir: Path) -> None:
     had_project = (ROOT / ".clk").is_dir()
-    proc = _run_clk("kickoff", "--setup", cwd=workdir)
+    proc = _run_clk("kickoff", "--setup", cwd=kickoff_dir)
     assert (ROOT / ".clk").is_dir() == had_project
     # Warning is printed before the interactive wizard is attempted.
     assert "deprecated" in proc.stderr.lower()
