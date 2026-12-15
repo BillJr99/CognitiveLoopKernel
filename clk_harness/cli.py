@@ -682,6 +682,15 @@ def _drive_mission(args: argparse.Namespace, *, log_label: str, objective: Optio
 def cmd_run(args: argparse.Namespace) -> int:
     # Autonomy by default: `clk run` drives the full mission to a code-gated
     # done. `--once` restores the legacy single-workflow-pass behavior.
+    wf_name_arg = getattr(args, "workflow", None)
+    if wf_name_arg:
+        paths = project_paths()
+        if not _ensure_initialized(paths):
+            return 2
+        wf_path = paths.workflows / f"{wf_name_arg}.yaml"
+        if not wf_path.exists():
+            print(f"workflow not found: {wf_path}", file=sys.stderr)
+            return 2
     if not getattr(args, "once", False):
         return _drive_mission(args, log_label="run", objective=None)
 
@@ -692,7 +701,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     runner = _make_runner(paths)
     wf_runner = WorkflowRunner(paths, runner)
-    wf_name = args.workflow or load_clk_config(paths).get("default_workflow") or "engineering"
+    wf_name = wf_name_arg or load_clk_config(paths).get("default_workflow") or "engineering"
     wf_path = paths.workflows / f"{wf_name}.yaml"
     if not wf_path.exists():
         print(f"workflow not found: {wf_path}", file=sys.stderr)
