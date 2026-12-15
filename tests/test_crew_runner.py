@@ -959,3 +959,68 @@ def test_uncommitted_repair_work_is_refused_and_preserved(repo: Path) -> None:
     assert r.merge_task(task) == "failed"
     assert retry_attempts["n"] == 1
     assert (wt / "repair-draft.txt").read_text(encoding="utf-8") == "uncommitted-repair\n"
+
+
+# ---- fix-round-11 findings -----------------------------------------------------------------------
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_parallel_headless_slices_preserve_distinct_transcripts_at_same_second(
+    repo: Path, monkeypatch,
+) -> None:
+    from clk_harness.orchestration.agent.runner import AgentRunner
+    from clk_harness.orchestration.agent.transcript import AgentRun
+    from clk_harness.providers.base import AgentResponse
+
+    paths = _paths(repo)
+    fixed_ts = "2026-12-15T03:00:00"
+
+    def fake_run(self, agent_name, objective, **kwargs):  # noqa: ANN001
+        (self.paths.root / f"{objective}.txt").write_text(f"{objective}\n", encoding="utf-8")
+        _git(self.paths.root, "add", ".")
+        _git(self.paths.root, "commit", "-m", f"slice {objective}")
+        resp = AgentResponse(ok=True, text=f"response-for-{objective}")
+        arun = AgentRun(
+            agent=agent_name,
+            objective=objective,
+            response=resp,
+            started_at=fixed_ts,
+            finished_at=fixed_ts,
+        )
+        self._record(arun, f"prompt-for-{objective}", "fake-provider")
+        return arun
+
+    monkeypatch.setattr(AgentRunner, "run", fake_run)
+
+    class StubBaseRunner:
+        agents_cfg: dict = {}
+        providers_cfg: dict = {}
+        clk_cfg: dict = {}
+        observer = None
+
+    r = runner.CrewRunner(
+        paths, StubBaseRunner(), launcher=None, backend=FakeBackend(),
+        headless=None, gauntlet=lambda wt: [], max_parallel=2, timeout=5.0,
+    )
+    plan = {"slices": [
+        {"id": "alpha", "objective": "alpha", "files": ["alpha.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["beta.txt"]},
+    ]}
+    assert r.run(plan) == ["merged", "merged"]
+
+    mem_lines = [
+        json.loads(line)
+        for line in (paths.state / "agent_memory.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(mem_lines) == 2
+    run_ids = [entry["run_id"] for entry in mem_lines]
+    assert len(set(run_ids)) == 2
+
+    by_obj = {entry["objective"]: entry["run_id"] for entry in mem_lines}
+    for obj in ("alpha", "beta"):
+        run_dir = paths.runs / by_obj[obj]
+        assert (run_dir / "prompt.txt").read_text(encoding="utf-8") == f"prompt-for-{obj}"
+        assert (run_dir / "response.txt").read_text(encoding="utf-8") == f"response-for-{obj}"
+        meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta["run_id"] == by_obj[obj]
+        assert meta["objective"] == obj
