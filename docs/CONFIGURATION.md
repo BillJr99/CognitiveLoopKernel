@@ -176,6 +176,23 @@ Set it per project in `clk.config.json`:
 ```json
 { "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
 ```
+## Prompt startup
+
+Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks
+Claude, Codex and Gemini on PATH, then configured API variables, then local
+Ollama. When an API fallback exists, CLK checks Claude and Codex login
+status and checks whether Gemini can print its version. Each check has
+three seconds. A failed check skips that candidate. A version check cannot
+confirm a Gemini login. CLK makes no model request during these checks.
+
+For an API fallback, the project records the variable name in
+`api_key_env` and uses API mode. The generated Git rules ignore local
+environment files and allow `.env.example`. Git continues tracking files
+already committed.
+
+Saving YAML keeps the supplied mapping order and collects comments at the
+top of the file. Quoted values containing a hash remain data.
+
 ## Customization
 
 - Edit prompts in `.clk/prompts/` to change agent behavior.

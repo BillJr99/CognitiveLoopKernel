@@ -14,6 +14,7 @@ import math as _math
 import os
 import re
 import shutil
+import subprocess
 import urllib.request
 from collections import Counter as _Counter
 from pathlib import Path
@@ -167,7 +168,19 @@ def save_config(path: Path, data: Mapping[str, Any]) -> None:
     target = Path(path)
     _check_no_literals(dict(data), "", target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(dict(data), sort_keys=False), encoding="utf-8")
+    # PyYAML discards comments. Keep comments between tokens as a header,
+    # without mistaking hashes inside quoted or multiline values for notes.
+    comments = []
+    if target.is_file():
+        source = target.read_text(encoding="utf-8")
+        end = 0
+        for token in yaml.scan(source):
+            for line in source[end:token.start_mark.index].splitlines():
+                if line.lstrip().startswith("#"):
+                    comments.append(line.lstrip() + "\n")
+            end = token.end_mark.index
+    text = yaml.safe_dump(dict(data), sort_keys=False)
+    target.write_text("".join(comments) + text, encoding="utf-8")
 
 
 def _ollama_reachable(url: str) -> bool:
@@ -183,18 +196,39 @@ def detect_provider(
     which: Callable[[str], Optional[str]] = shutil.which,
     ollama_probe: Callable[[str], bool] = _ollama_reachable,
 ) -> Optional[str]:
-    """First working provider name, or None.
+    """Return the first provider candidate in CLI, API, local order."""
+    choice = detect_provider_choice(env, which, ollama_probe)
+    return choice[0] if choice else None
 
-    Order: claude/codex/gemini CLI on PATH, then a known API key env var
-    (presence only; the value is never read here), then local Ollama.
-    """
-    environ: Mapping[str, str] = os.environ if env is None else env
+
+def detect_provider_choice(
+    env: Optional[Mapping[str, str]] = None,
+    which: Callable[[str], Optional[str]] = shutil.which,
+    ollama_probe: Callable[[str], bool] = _ollama_reachable,
+) -> Optional[tuple[str, Optional[str]]]:
+    """Return the candidate and its API variable name, if applicable."""
+    environ = os.environ if env is None else env
+    fallback = next(((name, var) for var, name in _ENV_ORDER if environ.get(var)), None)
     for name, cli in _CLI_ORDER:
-        if which(cli):
-            return name
-    for var, provider in _ENV_ORDER:
-        if environ.get(var):
-            return provider
+        binary = which(cli)
+        if not binary:
+            continue
+        # Check login only when there is an API alternative. Never capture
+        # provider output or start a session during discovery.
+        if fallback:
+            args = {"claude": ["auth", "status"], "codex": ["login", "status"]}.get(name, ["--version"])
+            try:
+                result = subprocess.run(
+                    [binary, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=3, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if result.returncode:
+                continue
+        return name, None
+    if fallback:
+        return fallback
     if ollama_probe(OLLAMA_URL):
-        return "ollama"
+        return "ollama", None
     return None

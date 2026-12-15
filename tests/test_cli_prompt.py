@@ -164,7 +164,7 @@ def test_file_and_stdin(workdir: Path) -> None:
 def test_no_provider_exit_message() -> None:
     ns = argparse.Namespace(file=None, name=None, headless=False, separate=False, prompts=["x"])
     err = io.StringIO()
-    with patch.object(cli_mod, "detect_provider", return_value=None):
+    with patch.object(cli_mod, "detect_provider_choice", return_value=None):
         with redirect_stderr(err):
             rc = cli_mod.cmd_prompt(ns)
     assert rc == 2

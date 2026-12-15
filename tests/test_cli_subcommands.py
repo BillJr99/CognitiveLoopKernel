@@ -46,13 +46,8 @@ def initialized_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture
 def workspace(tmp_path: Path, initialized_template: Path) -> Path:
-    # Each command gets independent project state and Git history. Keep the
-    # installed environment at its original path so its scripts still work.
-    shutil.copytree(initialized_template, tmp_path, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("venv"))
-    venv = initialized_template / ".clk" / "venv"
-    if venv.is_dir():
-        (tmp_path / ".clk" / "venv").symlink_to(venv, target_is_directory=True)
+    # Copy mutable files, preserving the interpreter links inside the venv.
+    shutil.copytree(initialized_template, tmp_path, dirs_exist_ok=True, symlinks=True)
     return tmp_path
 
 

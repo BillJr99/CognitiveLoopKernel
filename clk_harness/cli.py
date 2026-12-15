@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from .user_config import detect_provider
+from .user_config import detect_provider_choice
 
 try:
     from . import __version__
@@ -349,14 +349,13 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     # Detect provider (module-level import so tests can patch it)
     # Check CLK_PROVIDER env var first (used in tests and kickoff)
     clk_provider_env = os.environ.get("CLK_PROVIDER", "").strip()
-    provider: Optional[str]
-    if clk_provider_env:
-        provider = clk_provider_env
-    else:
-        provider = detect_provider()
-    if provider is None:
+    choice = (clk_provider_env, None) if clk_provider_env else detect_provider_choice()
+    if choice is None:
         print("No provider detected. Please configure a provider first.", file=sys.stderr)
         return 2
+    provider, api_var = choice
+    if api_var and provider == "anthropic":
+        provider = "claude"
 
     # Parse prompts from -f, piped stdin, or positional args
     import re
@@ -433,11 +432,19 @@ def cmd_prompt(args: argparse.Namespace) -> int:
         save_json(paths.config / "clk.config.json", clk_cfg)
         providers_cfg = load_providers_config(paths)
         providers_cfg["active"] = provider
+        if api_var:
+            entry = providers_cfg["providers"].setdefault(provider, {})
+            entry.update(mode="api", api_key_env=api_var)
+            if provider == "openrouter":
+                entry.update(type="codex", endpoint="https://openrouter.ai/api/v1/chat/completions")
         save_json(paths.config / "providers.json", providers_cfg)
 
         # Create .gitignore (standard CLK ignore patterns)
         gitignore_content = """# CLK state
 .clk/
+.env
+.env.*
+!.env.example
 *.log
 *.tmp
 .DS_Store
