@@ -49,7 +49,7 @@ def test_m1_failed_idea_or_brief_write_fails_request_without_launching_worker(
 
     # REST start must fail before spawning a worker thread when _capture_idea fails.
     monkeypatch.setattr(ov_api, "_require_workspace", lambda wid: paths)
-    monkeypatch.setattr(ov_api.sandbox, "in_container", lambda: True)
+    monkeypatch.setattr(ov_api.sandbox, "in_container", lambda **kw: True)
     launched: List[bool] = []
     monkeypatch.setattr(threading.Thread, "start", lambda self: launched.append(True))
 
@@ -105,7 +105,8 @@ def test_m3_telegram_watcher_waits_past_two_hours_up_to_run_budget(tmp_path: Pat
         async def send_message(self, text: str) -> None:
             sent.append(text)
 
-    state = BotState(token="tok", allowlist=set(), client=SimpleNamespace(_c=lambda: _FakeHttp()))
+    state = BotState(token="tok", allowlist=set(), client=SimpleNamespace(_c=lambda: _FakeHttp()),
+                     workspace="ws-r4", activity_log=None)
     asyncio.run(
         _watch_overnight_completion(
             state,
@@ -133,7 +134,7 @@ def test_m4_consecutive_start_retires_previous_force_stop_marker(
     stop_file.write_text("force\n", encoding="utf-8")
 
     monkeypatch.setattr(ov_api, "_require_workspace", lambda wid: paths)
-    monkeypatch.setattr(ov_api.sandbox, "in_container", lambda: True)
+    monkeypatch.setattr(ov_api.sandbox, "in_container", lambda **kw: True)
     monkeypatch.setattr(ov_api, "_start_in_container_async", lambda *a, **k: None)
 
     req = ov_api.OvernightStartRequest(objective="second run", run_name="nightly", allow_unsandboxed=True)
