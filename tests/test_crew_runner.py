@@ -822,3 +822,129 @@ def test_crew_run_cleans_merged_worktrees_and_branches_for_repeat_runs(repo: Pat
     assert "clk/beta" not in names
     assert any(n == "merged/clk/alpha" or n.startswith("merged/clk/alpha-") for n in names)
     assert any(n == "merged/clk/beta" or n.startswith("merged/clk/beta-") for n in names)
+
+
+# ---- fix-round-10 findings -----------------------------------------------------------------------
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_reusing_occupied_id_preserves_dirty_worktree_and_unmerged_commit(repo: Path) -> None:
+    from clk_harness.orchestration.crew.state import create_task, load_task
+    from clk_harness.orchestration.crew.worktrees import create as create_worktree
+
+    paths = _paths(repo)
+    create_task(paths, "alpha", title="original-alpha")
+    wt = create_worktree(paths, "alpha")
+    (wt / "committed.txt").write_text("unmerged-commit\n", encoding="utf-8")
+    _git(wt, "add", "committed.txt")
+    _git(wt, "commit", "-m", "unmerged work")
+    unmerged_sha = _git(wt, "rev-parse", "HEAD").strip()
+    (wt / "draft.txt").write_text("precious-draft\n", encoding="utf-8")
+    done_marker = paths.state / "crew" / "alpha" / "DONE"
+    done_marker.write_text("prior-done\n", encoding="utf-8")
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        headless=lambda task: False, gauntlet=lambda p: [],
+    )
+    plan = {"slices": [
+        {"id": "alpha", "objective": "new-alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "new-beta", "files": ["b.txt"]},
+    ]}
+    assert r.run(plan) == ["failed", "failed"]
+    assert (wt / "draft.txt").read_text(encoding="utf-8") == "precious-draft\n"
+    assert _git(repo, "rev-parse", "clk/alpha").strip() == unmerged_sha
+    assert load_task(paths, "alpha").title == "original-alpha"
+    assert done_marker.read_text(encoding="utf-8") == "prior-done\n"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_reusing_unmerged_branch_without_worktree_preserves_commit(repo: Path) -> None:
+    from clk_harness.orchestration.crew.state import create_task
+    from clk_harness.orchestration.crew.worktrees import create as create_worktree
+    from clk_harness.orchestration.crew.worktrees import remove as remove_worktree
+
+    paths = _paths(repo)
+    create_task(paths, "alpha", title="original-alpha")
+    wt = create_worktree(paths, "alpha")
+    (wt / "committed.txt").write_text("unmerged-only-on-branch\n", encoding="utf-8")
+    _git(wt, "add", "committed.txt")
+    _git(wt, "commit", "-m", "unmerged work")
+    unmerged_sha = _git(wt, "rev-parse", "HEAD").strip()
+    remove_worktree(paths, "alpha")
+    assert not wt.exists()
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        headless=lambda task: False, gauntlet=lambda p: [],
+    )
+    plan = {"slices": [
+        {"id": "alpha", "objective": "new-alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "new-beta", "files": ["b.txt"]},
+    ]}
+    assert r.run(plan) == ["failed", "failed"]
+    assert _git(repo, "rev-parse", "clk/alpha").strip() == unmerged_sha
+    assert not wt.exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_uncommitted_slice_work_is_refused_and_preserved(repo: Path) -> None:
+    paths = _paths(repo)
+
+    def dirty_headless(task):  # noqa: ANN001
+        wt = Path(task.worktree)
+        (wt / f"{task.id}.txt").write_text(f"uncommitted-{task.id}\n", encoding="utf-8")
+        if task.id == "beta":
+            _git(wt, "add", f"{task.id}.txt")
+        return True
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        headless=dirty_headless, gauntlet=lambda wt: [],
+    )
+    plan = {"slices": [
+        {"id": "alpha", "objective": "alpha", "files": ["alpha.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["beta.txt"]},
+    ]}
+    assert r.run(plan) == ["failed", "failed"]
+    assert (paths.state / "crew" / "alpha" / "wt" / "alpha.txt").read_text(encoding="utf-8") == "uncommitted-alpha\n"
+    assert (paths.state / "crew" / "beta" / "wt" / "beta.txt").read_text(encoding="utf-8") == "uncommitted-beta\n"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_uncommitted_repair_work_is_refused_and_preserved(repo: Path) -> None:
+    from clk_harness.orchestration.crew.state import create_task
+
+    paths = _paths(repo)
+    (repo / "base.txt").write_text("main\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main edit")
+    wt = repo / "wt-dirtyrepair"
+    _git(repo, "worktree", "add", "-b", "clk/dirtyrepair", str(wt), "HEAD~1")
+    (wt / "base.txt").write_text("crew\n", encoding="utf-8")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-m", "crew edit")
+
+    task = create_task(paths, "dirtyrepair", title="dirtyrepair")
+    task.worktree = str(wt)
+    retry_attempts = {"n": 0}
+    orig_git = None
+
+    def dirty_repair(t, conflict):  # noqa: ANN001
+        (wt / "repair-draft.txt").write_text("uncommitted-repair\n", encoding="utf-8")
+        return True
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        gauntlet=lambda p: [], repair=dirty_repair, serial=None,
+    )
+    orig_git = r._git
+
+    def counting_git(args):  # noqa: ANN001
+        if args[:2] == ["merge", "--no-ff"]:
+            retry_attempts["n"] += 1
+        return orig_git(args)
+
+    r._git = counting_git  # type: ignore[method-assign]
+    assert r.merge_task(task) == "failed"
+    assert retry_attempts["n"] == 1
+    assert (wt / "repair-draft.txt").read_text(encoding="utf-8") == "uncommitted-repair\n"
