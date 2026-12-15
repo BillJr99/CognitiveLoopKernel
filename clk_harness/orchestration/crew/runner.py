@@ -26,14 +26,17 @@ from typing import Any, Callable, Dict, List, Optional
 from ...config import Paths
 from ...log import get_logger
 from .state import META_FILE, append_status, create_task, save_json, task_dir
-from .worktrees import WorktreeError, archive_branch, wt_dir
-from .worktrees import create as create_worktree
+from .worktrees import DEFAULT_BRANCH_PREFIX, WorktreeError, wt_dir
 from .worktrees import remove as remove_worktree
 
 logger = get_logger(__name__)
 
 #: The crew plan file the chief's plan phase writes.
 PLAN_RELATIVE_PATH = ("crew", "plan.json")
+
+#: Where a successfully merged slice's branch is renamed, so the ``clk/`` namespace stays free for a
+#: later plan with new slice ids. Renaming keeps the commit reachable (branch deletion is not done).
+ARCHIVED_BRANCH_PREFIX = "merged/clk/"
 
 
 def _run_succeeded(result: Any) -> bool:
@@ -187,7 +190,7 @@ class CrewRunner:
                 done_marker.unlink()
             if wt_dir(self.paths, task_id).exists():
                 remove_worktree(self.paths, task_id)
-            worktree = create_worktree(self.paths, task_id, reset_branch=True)
+            worktree = self._create_worktree(task_id)
             task.worktree = str(worktree)
             save_json(task_dir(self.paths, task_id) / META_FILE, task.to_dict())
             append_status(self.paths, task_id, "STARTED", task.title)
@@ -317,6 +320,44 @@ class CrewRunner:
             self._cleanup_merged_slice(task)
             return "merged"
 
+    def _create_worktree(self, task_id: str) -> Path:
+        """Check out a slice worktree on ``clk/<id>``, resetting a branch a prior run left behind."""
+        directory = wt_dir(self.paths, task_id)
+        if directory.exists():
+            raise WorktreeError(f"worktree already exists: {directory}")
+        branch = f"{DEFAULT_BRANCH_PREFIX}{task_id}"
+        try:
+            self._git(["worktree", "add", "-B", branch, str(directory)])
+        except MergeConflict as exc:
+            raise WorktreeError(str(exc)) from exc
+        logger.info("crew: created worktree %s on %s", directory, branch)
+        return directory
+
+    def _archive_branch(self, task_id: str) -> None:
+        """Rename a merged slice's ``clk/<id>`` branch out of the ``clk/`` namespace.
+
+        A successful merge leaves the branch behind; renaming it keeps the merged commit reachable
+        while freeing the ``clk/`` name for a later plan (the worktree is recreated with ``-B``). A
+        repeat run of the same id finds the archived name taken, so it uses the next free suffix.
+        Branch deletion is not used.
+        """
+        branch = f"{DEFAULT_BRANCH_PREFIX}{task_id}"
+        base = f"{ARCHIVED_BRANCH_PREFIX}{task_id}"
+        try:
+            names = set(self._git(["branch", "--format=%(refname:short)"]).split())
+        except MergeConflict:
+            names = set()
+        candidate = base
+        n = 2
+        while candidate in names:
+            candidate = f"{base}-{n}"
+            n += 1
+        try:
+            self._git(["branch", "-m", branch, candidate])
+            logger.info("crew: archived branch %s -> %s", branch, candidate)
+        except MergeConflict:
+            logger.debug("crew: no branch %s to archive", branch)
+
     def _cleanup_merged_slice(self, task: Any) -> None:
         """Detach a merged slice's worktree and archive its branch so the same slice id can run again
         cleanly and a later plan with new ids does not leave stale clk/ branches behind."""
@@ -324,7 +365,7 @@ class CrewRunner:
             remove_worktree(self.paths, task.id)
         except WorktreeError as exc:
             logger.warning("crew: failed to remove worktree for %s: %s", task.id, exc)
-        archive_branch(self.paths, task.id)
+        self._archive_branch(task.id)
 
     def _call_repair(self, task: Any, conflict: Dict[str, Any]) -> bool:
         repair = self.repair
