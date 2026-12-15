@@ -397,6 +397,17 @@ def test_expand_files_treats_relative_and_absolute_the_same(repo: Path) -> None:
 
 
 @pytest.mark.skipif(not GIT, reason="git needed")
+def test_expand_files_normalizes_missing_relative_and_absolute_paths(repo: Path) -> None:
+    missing = repo / "src" / "missing.py"
+    assert not missing.exists()
+    plan = {"slices": [
+        {"id": "alpha", "objective": "a", "files": ["src/missing.py"]},
+        {"id": "beta", "objective": "b", "files": [str(missing)]},
+    ]}
+    assert runner.split_check(plan, repo) == "single"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
 def test_mission_reads_crew_config(repo: Path) -> None:
     from clk_harness.orchestration.mission import MissionRunner
 
@@ -407,3 +418,279 @@ def test_mission_reads_crew_config(repo: Path) -> None:
     assert m.crew.enabled is False
     assert m.crew.auto_split is False
     assert m.crew.max_parallel == 1
+
+
+# ---- fix-round-3 findings ------------------------------------------------------------------------
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_headless_fallback_propagates_failure_and_merges_success(repo: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from clk_harness.orchestration.agent.runner import AgentRunner
+
+    paths = _paths(repo)
+    dispatched: list = []
+
+    def fake_run(self, agent_name, objective, **kwargs):  # noqa: ANN001
+        dispatched.append((self.paths.root, agent_name, objective))
+        if objective == "fail-slice":
+            return SimpleNamespace(response=SimpleNamespace(ok=False, text="boom"))
+        (self.paths.root / "good.txt").write_text("from-headless\n", encoding="utf-8")
+        _git(self.paths.root, "add", ".")
+        _git(self.paths.root, "commit", "-m", "good slice")
+        return SimpleNamespace(response=SimpleNamespace(ok=True, text="ok"))
+
+    monkeypatch.setattr(AgentRunner, "run", fake_run)
+
+    class StubBaseRunner:
+        agents_cfg: dict = {}
+        providers_cfg: dict = {}
+        clk_cfg: dict = {}
+        observer = None
+
+    r = runner.CrewRunner(paths, StubBaseRunner(), launcher=None, backend=FakeBackend(),
+                          headless=None, gauntlet=lambda wt: [], timeout=5.0)
+    plan = {"slices": [
+        {"id": "good", "objective": "good-slice", "files": ["good.txt"]},
+        {"id": "bad", "objective": "fail-slice", "files": ["bad.txt"]},
+    ]}
+    assert r.run(plan) == ["merged", "failed"]
+    assert len(dispatched) == 2
+    assert (paths.state / "crew" / "good" / "DONE").exists()
+    assert not (paths.state / "crew" / "bad" / "DONE").exists()
+    assert (repo / "good.txt").read_text(encoding="utf-8") == "from-headless\n"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_merge_task_leaves_preexisting_merge_untouched(repo: Path) -> None:
+    from clk_harness.orchestration.crew.state import create_task
+
+    paths = _paths(repo)
+    # Create an unrelated merge already in progress in repo.
+    (repo / "base.txt").write_text("main-line\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main edit")
+    _git(repo, "checkout", "-b", "other", "HEAD~1")
+    (repo / "base.txt").write_text("other-line\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "other edit")
+    _git(repo, "checkout", "-")
+    pre = subprocess.run(["git", "merge", "--no-ff", "other"], cwd=str(repo), capture_output=True, text=True)
+    assert pre.returncode != 0
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+
+    wt = repo / "wt-clean"
+    _git(repo, "worktree", "add", "-b", "clk/clean", str(wt), "HEAD")
+    (wt / "clean.txt").write_text("clean\n", encoding="utf-8")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-m", "clean")
+
+    task = create_task(paths, "clean", title="clean")
+    task.worktree = str(wt)
+    called: list = []
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        gauntlet=lambda p: [],
+        repair=lambda t: called.append("repair"),
+        serial=lambda t: called.append("serial") or "serial",
+    )
+    assert r.merge_task(task) == "failed"
+    assert called == []
+    # Pre-existing merge must still be intact.
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_merge_task_stops_when_abort_fails(repo: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.state import create_task
+
+    paths = _paths(repo)
+    wt = repo / "wt-abortfail"
+    _git(repo, "worktree", "add", "-b", "clk/abortfail", str(wt), "HEAD")
+    task = create_task(paths, "abortfail", title="abortfail")
+    task.worktree = str(wt)
+    called: list = []
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        gauntlet=lambda p: [],
+        repair=lambda t: called.append("repair"),
+        serial=lambda t: called.append("serial") or "serial",
+    )
+    merge_active = {"active": False}
+
+    def fake_git(args):  # noqa: ANN001
+        if args[:2] == ["rev-parse", "-q"]:
+            if merge_active["active"]:
+                return "deadbeef\n"
+            raise runner.MergeConflict("no merge")
+        if args[:2] == ["merge", "--no-ff"]:
+            merge_active["active"] = True
+            raise runner.MergeConflict("CONFLICT (content): Merge conflict in base.txt")
+        if args[:2] == ["diff", "--name-only"]:
+            return "base.txt\n"
+        if args[:2] == ["merge", "--abort"]:
+            raise runner.MergeConflict("fatal: cannot abort")
+        return ""
+
+    monkeypatch.setattr(r, "_git", fake_git)
+    assert r.merge_task(task) == "failed"
+    assert called == []
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_merge_task_reruns_gauntlet_after_repair_and_merges_repaired_slice(repo: Path) -> None:
+    from clk_harness.orchestration.crew.state import create_task
+
+    paths = _paths(repo)
+    main_branch = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    (repo / "base.txt").write_text("main\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main edit")
+    wt = repo / "wt-repaired"
+    _git(repo, "worktree", "add", "-b", "clk/repaired", str(wt), "HEAD~1")
+    (wt / "base.txt").write_text("crew\n", encoding="utf-8")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-m", "crew edit")
+
+    task = create_task(paths, "repaired", title="repaired")
+    task.worktree = str(wt)
+    gauntlet_calls: list = []
+    seen_conflicts: list = []
+
+    def repair(t, conflict):  # noqa: ANN001
+        seen_conflicts.append(conflict)
+        res = subprocess.run(["git", "merge", "--no-commit", main_branch], cwd=str(wt), capture_output=True, text=True)
+        if res.returncode != 0:
+            (wt / "base.txt").write_text("main+crew\n", encoding="utf-8")
+            _git(wt, "add", "base.txt")
+        _git(wt, "commit", "-m", "merge main after repair")
+        return True
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        gauntlet=lambda p: gauntlet_calls.append(p) or [],
+        repair=repair,
+        serial=None,
+    )
+    assert r.merge_task(task) == "merged"
+    assert len(gauntlet_calls) == 2
+    assert seen_conflicts and "base.txt" in seen_conflicts[0]["files"]
+    assert (repo / "base.txt").read_text(encoding="utf-8") == "main+crew\n"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_merge_task_rejects_repair_that_fails_gauntlet(repo: Path) -> None:
+    from clk_harness.orchestration.crew.state import create_task
+
+    paths = _paths(repo)
+    main_branch = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    (repo / "base.txt").write_text("main\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main edit")
+    wt = repo / "wt-badrepair"
+    _git(repo, "worktree", "add", "-b", "clk/badrepair", str(wt), "HEAD~1")
+    (wt / "base.txt").write_text("crew\n", encoding="utf-8")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-m", "crew edit")
+
+    task = create_task(paths, "badrepair", title="badrepair")
+    task.worktree = str(wt)
+    gauntlet_calls = {"n": 0}
+
+    def gauntlet(p):  # noqa: ANN001
+        gauntlet_calls["n"] += 1
+        return [] if gauntlet_calls["n"] == 1 else ["tests broke after repair"]
+
+    def repair(t, conflict):  # noqa: ANN001
+        res = subprocess.run(["git", "merge", "--no-commit", main_branch], cwd=str(wt), capture_output=True, text=True)
+        if res.returncode != 0:
+            (wt / "base.txt").write_text("broken-repair\n", encoding="utf-8")
+            _git(wt, "add", "base.txt")
+        _git(wt, "commit", "-m", "bad repair")
+        return True
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        gauntlet=gauntlet,
+        repair=repair,
+        serial=None,
+    )
+    assert r.merge_task(task) == "failed"
+    assert gauntlet_calls["n"] == 2
+    assert (repo / "base.txt").read_text(encoding="utf-8") == "main\n"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_merge_task_skips_retry_when_repair_reports_failure(repo: Path) -> None:
+    from types import SimpleNamespace
+    from clk_harness.orchestration.crew.state import create_task
+
+    paths = _paths(repo)
+    (repo / "base.txt").write_text("main\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main edit")
+    wt = repo / "wt-repfail"
+    _git(repo, "worktree", "add", "-b", "clk/repfail", str(wt), "HEAD~1")
+    (wt / "base.txt").write_text("crew\n", encoding="utf-8")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-m", "crew edit")
+
+    task = create_task(paths, "repfail", title="repfail")
+    task.worktree = str(wt)
+    gauntlet_calls = {"n": 0}
+
+    def gauntlet(p):  # noqa: ANN001
+        gauntlet_calls["n"] += 1
+        return []
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        gauntlet=gauntlet,
+        repair=lambda t, conflict: SimpleNamespace(response=SimpleNamespace(ok=False, text="failed")),
+        serial=None,
+    )
+    assert r.merge_task(task) == "failed"
+    assert gauntlet_calls["n"] == 1
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_mission_crew_repair_runs_in_slice_worktree_with_conflict_context(repo: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from clk_harness.orchestration.agent.runner import AgentRunner
+    from clk_harness.orchestration.crew.state import create_task
+    from clk_harness.orchestration.mission import MissionRunner
+
+    paths = _paths(repo)
+    wt = repo / "wt-mission-repair"
+    _git(repo, "worktree", "add", "-b", "clk/mrep", str(wt), "HEAD")
+    task = create_task(paths, "mrep", title="fix widget")
+    task.worktree = str(wt)
+    seen: list = []
+
+    def fake_run(self, agent_name, objective, **kwargs):  # noqa: ANN001
+        seen.append((self.paths.root, agent_name, objective))
+        return SimpleNamespace(response=SimpleNamespace(ok=True, text="repaired"))
+
+    monkeypatch.setattr(AgentRunner, "run", fake_run)
+
+    class StubRunner:
+        agents_cfg: dict = {}
+        providers_cfg: dict = {}
+        clk_cfg: dict = {}
+        observer = None
+
+    m = MissionRunner(paths, StubRunner(), object())
+    res = m._crew_repair(task, {"files": ["base.txt"], "error": "CONFLICT in base.txt", "branch": "clk/mrep"})
+    assert res.response.ok is True
+    assert len(seen) == 1
+    assert seen[0][0] == wt
+    assert "base.txt" in seen[0][2]
+    assert "CONFLICT in base.txt" in seen[0][2]
