@@ -68,13 +68,6 @@ class AgentRun:
     # actions; downstream consumers (WorkflowRunner._commit) skip in
     # that case to avoid double-committing the same diff.
     committed: bool = False
-    # Unique run identifier shared across activity events, memory records, and `.clk/runs/<run_id>`.
-    run_id: str = ""
-
-
-def make_run_id(started_at: str, agent: str) -> str:
-    """Build a unique per-dispatch run ID so concurrent same-agent runs never collide."""
-    return f"{started_at.replace(':', '-')}-{agent}-{uuid.uuid4().hex[:8]}"
     # Blackboard post ids written by this run via POST blocks. The
     # workflow runner uses these to verify ``WorkflowStage.outputs``
     # contracts and to drive review-stage digests.
@@ -84,6 +77,13 @@ def make_run_id(started_at: str, agent: str) -> str:
     # the same work is not critiqued twice. Carried on the run rather than
     # on the caller's ``extra`` dict, which ``AgentRunner.run`` copies.
     gauntlet_ran: bool = False
+    # Unique run identifier shared across activity events, memory records, and `.clk/runs/<run_id>`.
+    run_id: str = ""
+
+
+def make_run_id(started_at: str, agent: str) -> str:
+    """Build a unique per-dispatch run ID so concurrent same-agent runs never collide."""
+    return f"{started_at.replace(':', '-')}-{agent}-{uuid.uuid4().hex[:8]}"
 
 
 class AgentObserver:
