@@ -254,15 +254,8 @@ def test_telegram_overnight_commands() -> None:
                     "ok": True,
                     "run_name": "nightly",
                     "status": "started",
-                    "end_state": {
-                        "status": "complete",
-                        "reason": "done",
-                        "branch": "overnight/nightly",
-                        "iterations": 2,
-                        "tokens": 1000,
-                        "elapsed_s": 10.0,
-                        "last_sha": "1234567",
-                    },
+                    "run_id": "r1",
+                    "end_state": None,
                 },
             )
 
@@ -293,7 +286,7 @@ def test_telegram_overnight_commands() -> None:
 
     asyncio.run(bot.cmd_overnight(update, ctx_start))
     asyncio.run(bot.cmd_overnight(update, ctx_stop))
-    assert any("overnight/nightly" in r for r in replies)
+    assert any("started" in r.lower() for r in replies)
     assert any("stop" in r.lower() for r in replies)
 
 
@@ -313,7 +306,7 @@ def test_rest_in_container_starts_the_run(tmp_path: Path, monkeypatch) -> None:
     started: List[str] = []
     monkeypatch.setattr(
         overnight_api, "_start_in_container_async",
-        lambda paths, cfg, run_name, req: started.append(run_name),
+        lambda paths, cfg, run_name, req, run_id="": started.append(run_name),
     )
     client = TestClient(api.app)
     resp = client.post("/api/workspaces/ws-rest/overnight", json={"objective": "build widget"})
@@ -445,7 +438,7 @@ def test_rest_allow_unsandboxed_outside_container_starts_the_run(tmp_path: Path,
     started: List[str] = []
     monkeypatch.setattr(
         overnight_api, "_start_in_container_async",
-        lambda paths, cfg, run_name, req: started.append(run_name),
+        lambda paths, cfg, run_name, req, run_id="": started.append(run_name),
     )
     client = TestClient(api.app)
     resp = client.post(
@@ -550,6 +543,7 @@ def test_telegram_overnight_completion_notification() -> None:
         "tokens": 1000,
         "elapsed_s": 10.0,
         "last_sha": "1234567",
+        "run_id": "r1",
     }
 
     class FakeHttp:
@@ -578,7 +572,7 @@ def test_telegram_overnight_completion_notification() -> None:
             replies.append(text)
 
     asyncio.run(
-        bot._watch_overnight_completion(state, FakeChat(), "ws-1", "nightly", poll_interval=0.01)
+        bot._watch_overnight_completion(state, FakeChat(), "ws-1", "nightly", "r1", poll_interval=0.01)
     )
     assert any("overnight/nightly" in r for r in replies)
 
@@ -604,7 +598,7 @@ def test_telegram_overnight_start_watches_completion(monkeypatch) -> None:
         async def post(self, url: str, json: Dict[str, Any] | None = None):  # noqa: ANN001, ANN202
             return SimpleNamespace(
                 raise_for_status=lambda: None,
-                json=lambda: {"ok": True, "run_name": "nightly", "status": "started"},
+                json=lambda: {"ok": True, "run_name": "nightly", "status": "started", "run_id": "r1"},
             )
 
     class FakeClient:

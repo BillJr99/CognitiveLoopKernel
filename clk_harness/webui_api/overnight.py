@@ -17,6 +17,7 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -56,7 +57,7 @@ def _validate_run_name(run_name: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _build_argv(req: OvernightStartRequest, run_name: str) -> List[str]:
+def _build_argv(req: OvernightStartRequest, run_name: str, run_id: str = "") -> List[str]:
     argv: List[str] = ["clk", "overnight"]
     if req.objective.strip():
         argv.append(req.objective.strip())
@@ -74,6 +75,8 @@ def _build_argv(req: OvernightStartRequest, run_name: str) -> List[str]:
         argv += ["--resume", req.resume]
     if run_name != "nightly":
         argv += ["--run-name", run_name]
+    if run_id:
+        argv += ["--run-id", run_id]
     return argv
 
 
@@ -120,13 +123,25 @@ async def get_overnight_status(
     }
 
 
-def _start_in_container_async(paths: Paths, cfg: Dict[str, Any], run_name: str, req: "OvernightStartRequest") -> None:
+def _start_in_container_async(
+    paths: Paths, cfg: Dict[str, Any], run_name: str, req: "OvernightStartRequest", run_id: str = ""
+) -> None:
     """Start the in-container loop on a daemon thread so the API returns promptly."""
-    from ..cli import _make_evaluator, _make_runner
+    from ..cli import _capture_idea, _make_evaluator, _make_runner
     from ..orchestration.overnight import OvernightConfig, OvernightRun
+
+    # The loop reads the workspace idea (agent prompts load idea.json/system_brief.md),
+    # so a run started here must capture its objective like the CLI does, or a workspace
+    # with an old idea runs the wrong task.
+    if req.objective.strip():
+        try:
+            _capture_idea(paths, req.objective.strip())
+        except Exception as exc:
+            log_exception("webui_api.overnight.capture_idea", exc)
 
     ov_cfg = OvernightConfig(
         run_name=run_name,
+        run_id=run_id,
         branch=req.resume or None,
         max_iterations=int(req.max_iterations) if req.max_iterations is not None else 20,
         max_tokens=int(req.max_tokens) if req.max_tokens is not None else 200_000,
@@ -156,7 +171,8 @@ async def start_overnight(
     if not req.objective.strip() and not req.resume:
         raise HTTPException(status_code=400, detail="objective or resume branch is required")
     cfg = load_clk_config(paths)
-    argv = _build_argv(req, run_name)
+    run_id = uuid.uuid4().hex
+    argv = _build_argv(req, run_name, run_id)
     if not sandbox.in_container() and not req.allow_unsandboxed:
         try:
             log_event(
@@ -177,14 +193,14 @@ async def start_overnight(
         except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        end_state = load_end_state(paths, run_name)
         return {
             "ok": True,
             "workspace_id": workspace_id,
             "run_name": run_name,
-            "status": (end_state or {}).get("status") or "started",
+            "run_id": run_id,
+            "status": "started",
             "returncode": 0,
-            "end_state": end_state,
+            "end_state": None,
         }
 
     try:
@@ -201,15 +217,15 @@ async def start_overnight(
         containerized=sandbox.in_container(),
     )
     if sandbox.in_container() or req.allow_unsandboxed:
-        _start_in_container_async(paths, cfg, run_name, req)
-    end_state = load_end_state(paths, run_name)
+        _start_in_container_async(paths, cfg, run_name, req, run_id)
     return {
         "ok": True,
         "workspace_id": workspace_id,
         "run_name": run_name,
-        "status": (end_state or {}).get("status") or "started",
+        "run_id": run_id,
+        "status": "started",
         "argv": argv,
-        "end_state": end_state,
+        "end_state": None,
     }
 
 

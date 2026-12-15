@@ -19,6 +19,7 @@ import contextlib
 import os
 import re
 import signal
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -242,6 +243,8 @@ class InterruptHandler:
         self._kill_pg = kill_pg or self._default_kill_pg
         self._pgid_alive = pgid_alive or self._default_pgid_alive
         self.stop_file = Path(stop_file) if stop_file is not None else None
+        self._watch_stop: Optional[threading.Event] = None
+        self._watch_thread: Optional[threading.Thread] = None
 
     @staticmethod
     def _default_kill_pg(pgid: int) -> None:
@@ -317,6 +320,11 @@ class InterruptHandler:
             self.graceful = True
             logger.info("overnight: interrupt received; finishing the current iteration")
             return "graceful"
+        self._force_kill()
+        raise OvernightForceStop("second interrupt; force-stopped")
+
+    def _force_kill(self) -> None:
+        """Mark the run force-stopped and kill every tracked provider group."""
         self._force = True
         self._prune_exited_pgids()
         for pgid in list(self._pgids):
@@ -324,7 +332,38 @@ class InterruptHandler:
                 self._kill_pg(pgid)
             except Exception as exc:  # keep killing the rest; run still ends
                 logger.warning("overnight: force-stop kill of pgid %d failed: %s", pgid, exc)
-        raise OvernightForceStop("second interrupt; force-stopped")
+
+    def start_watching(self) -> None:
+        """Watch the STOP file during a run; a force marker kills the in-flight provider.
+
+        ``poll`` is checked between iterations, so a provider blocked mid-iteration would
+        otherwise run on after a force request. This daemon thread closes that gap.
+        """
+        if self._watch_thread is not None:
+            return
+        self._watch_stop = threading.Event()
+        self._watch_thread = threading.Thread(target=self._watch, daemon=True)
+        self._watch_thread.start()
+
+    def stop_watching(self) -> None:
+        """Stop the force monitor; safe to call when it was never started."""
+        stop = self._watch_stop
+        thread = self._watch_thread
+        self._watch_stop = None
+        self._watch_thread = None
+        if stop is not None:
+            stop.set()
+        if thread is not None:
+            thread.join(timeout=2)
+
+    def _watch(self) -> None:
+        stop = self._watch_stop
+        assert stop is not None
+        while not stop.is_set():
+            if self.poll() == "force":
+                self._force_kill()
+                return
+            stop.wait(0.5)
 
     def poll(self) -> Optional[str]:
         """'force' / 'graceful' / None from flags and the STOP file."""

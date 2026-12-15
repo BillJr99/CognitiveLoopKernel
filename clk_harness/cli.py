@@ -553,6 +553,9 @@ def build_overnight_argv(args: argparse.Namespace) -> List[str]:
     run_name = getattr(args, "run_name", None)
     if run_name and run_name != "nightly":
         argv += ["--run-name", str(run_name)]
+    run_id = getattr(args, "run_id", None)
+    if run_id:
+        argv += ["--run-id", str(run_id)]
     return argv
 
 
@@ -626,6 +629,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     evaluator = _make_evaluator(paths)
     ov_cfg = OvernightConfig(
         run_name=run_name,
+        run_id=str(getattr(args, "run_id", None) or ""),
         branch=resume or None,
         max_iterations=int(args.max_iterations) if getattr(args, "max_iterations", None) is not None else 20,
         max_tokens=int(args.max_tokens) if getattr(args, "max_tokens", None) is not None else 200_000,
@@ -1197,6 +1201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_overnight.add_argument("--push", action="store_true", help="Push the overnight branch when finished.")
     p_overnight.add_argument("--resume", metavar="BRANCH", help="Resume an existing overnight branch.")
     p_overnight.add_argument("--run-name", default="nightly", help="Overnight run name (default: nightly).")
+    p_overnight.add_argument("--run-id", default="", help="Correlate this run with its end-state.json (a caller-supplied id).")
     p_overnight.add_argument(
         "--i-know-this-is-unsandboxed",
         action="store_true",

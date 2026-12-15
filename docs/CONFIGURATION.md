@@ -192,7 +192,7 @@ ordering without writing files or committing.
 
 ## Overnight force-stop
 
-On a second `SIGINT`, overnight mode force-stops tracked provider process groups by numeric session/group ID; once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
+On a second `SIGINT`, or on a `force` marker in the run's `STOP` file (the REST stop endpoint's `force` flag), overnight mode force-stops tracked provider process groups by numeric session/group ID. A monitor thread watches the file during the run, so a blocked provider is killed at once rather than after its iteration. Once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
 
 ## Overnight container
 

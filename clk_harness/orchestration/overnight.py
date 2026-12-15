@@ -23,6 +23,7 @@ import re
 import signal
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -91,6 +92,8 @@ class OvernightConfig:
     max_wait_h: float = 8.0
     stop_file: Optional[str] = None
     allow_unsandboxed: bool = False
+    #: Correlates one start with its ``end-state.json`` when a run name is reused.
+    run_id: str = ""
 
 
 @dataclass
@@ -272,6 +275,7 @@ class OvernightRun:
         self._branch: Optional[str] = None
         self._base_sha: Optional[str] = None
         self._run_start = 0.0
+        self._run_id = config.run_id or uuid.uuid4().hex
 
     def _resume_branch(self) -> Optional[str]:
         state = load_end_state(self.paths, self.config.run_name)
@@ -442,6 +446,7 @@ class OvernightRun:
             "last_sha": self.git.head_sha(),
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "unsandboxed_override": self._unsandboxed_warning,
+            "run_id": self._run_id,
         }
         (self._dir / END_STATE_FILE).write_text(json.dumps(end, indent=2) + "\n", encoding="utf-8")
 
@@ -480,6 +485,7 @@ class OvernightRun:
             prompt_extra=self._prompt_extra,
         )
         previous_sigint = None
+        self.interrupts.start_watching()
         try:
             try:
                 previous_sigint = signal.signal(signal.SIGINT, self.interrupts.handle_sigint)
@@ -502,6 +508,7 @@ class OvernightRun:
             self._write_end_state("aborted", reason)
             raise
         finally:
+            self.interrupts.stop_watching()
             if previous_sigint is not None:
                 try:
                     signal.signal(signal.SIGINT, previous_sigint)

@@ -124,12 +124,19 @@ async def _watch_overnight_completion(
     chat: Any,
     workspace: str,
     run_name: str,
+    run_id: str,
     *,
     poll_interval: float = 30.0,
+    max_attempts: int = 240,
     sleep: Any = asyncio.sleep,
 ) -> None:
-    """Poll a started run and send its end-of-run summary to the chat that started it."""
-    while True:
+    """Poll a started run and send its summary when this run's id appears.
+
+    The run name is reused, so the previous run's ``end-state.json`` is still there when a
+    new run starts. Only an end state carrying the run id this start returned is this run's;
+    anything else is ignored. The wait is bounded so a failed launch cannot poll forever.
+    """
+    for _ in range(max_attempts):
         await sleep(poll_interval)
         try:
             r = await state.client._c().get(
@@ -142,7 +149,7 @@ async def _watch_overnight_completion(
             log.warning("overnight completion watch for %s failed: %s", run_name, exc)
             continue
         end_state = data.get("end_state")
-        if isinstance(end_state, dict):
+        if isinstance(end_state, dict) and end_state.get("run_id") == run_id:
             summary = format_overnight_summary(end_state, run_name=run_name, token=state.token)
             try:
                 await chat.send_message(redact_token(summary, state.token))
@@ -276,15 +283,13 @@ async def cmd_overnight(update, context) -> None:  # pragma: no cover
         r.raise_for_status()
         data = r.json()
         run_name = str(data.get("run_name") or "nightly")
-        end_state = data.get("end_state")
-        if isinstance(end_state, dict):
-            summary = format_overnight_summary(end_state, run_name=run_name, token=state.token)
-            await _reply(update, summary, token=state.token)
-        else:
-            status = data.get("status", "started")
-            await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {status}", token=state.token)
+        run_id = str(data.get("run_id") or "")
+        # The POST response never carries this run's end state (the previous run's file is
+        # still there), so report the start and let the watcher correlate by run id.
+        await _reply(update, f"Overnight `{run_name}` in `{workspace}`: started", token=state.token)
+        if run_id:
             asyncio.create_task(
-                _watch_overnight_completion(state, update.effective_chat, workspace, run_name)
+                _watch_overnight_completion(state, update.effective_chat, workspace, run_name, run_id)
             )
     except Exception as exc:
         await _reply(update, f"Overnight error: {exc}", token=state.token)
