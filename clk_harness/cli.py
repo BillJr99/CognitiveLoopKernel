@@ -578,10 +578,11 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     )
     run_name = str(getattr(args, "run_name", None) or "nightly")
 
+    if getattr(args, "worktree", False) or getattr(args, "push", False):
+        print("overnight: --worktree and --push are not supported yet", file=sys.stderr)
+        return 2
+
     if not sandbox.in_container() and not allow_unsandboxed:
-        if getattr(args, "worktree", False) or getattr(args, "push", False):
-            print("overnight: --worktree and --push are not supported yet", file=sys.stderr)
-            return 2
         argv = build_overnight_argv(args)
         log_path = paths.logs / f"overnight-{run_name}.log"
         try:
