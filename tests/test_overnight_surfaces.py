@@ -428,3 +428,204 @@ def test_cli_and_tui_use_the_background_launcher(tmp_path: Path, monkeypatch) ->
     worker = Worker(paths, None, None, state, {}, {})  # type: ignore[arg-type]
     worker._do_overnight({"objective": "build widget"})
     assert calls == ["bg"]
+
+
+def test_rest_allow_unsandboxed_outside_container_starts_the_run(tmp_path: Path, monkeypatch) -> None:
+    """Red-first: allow_unsandboxed outside the container must start the loop, not no-op."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from clk_harness import api
+    from clk_harness.webui_api import overnight as overnight_api
+
+    paths = _make_workspace(tmp_path, "ws-unsandboxed")
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: False)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.require_container", lambda **kw: None)
+    started: List[str] = []
+    monkeypatch.setattr(
+        overnight_api, "_start_in_container_async",
+        lambda paths, cfg, run_name, req: started.append(run_name),
+    )
+    client = TestClient(api.app)
+    resp = client.post(
+        "/api/workspaces/ws-unsandboxed/overnight",
+        json={"objective": "build widget", "allow_unsandboxed": True},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert started == ["nightly"]
+
+
+def test_interrupt_handler_reads_force_from_stop_file(tmp_path: Path) -> None:
+    """Red-first: a STOP file holding 'force' must poll as force, not graceful."""
+    from clk_harness.orchestration.overnight_wait import InterruptHandler
+
+    stop = tmp_path / "STOP"
+    stop.write_text("force\n", encoding="utf-8")
+    assert InterruptHandler(stop_file=stop).poll() == "force"
+    stop.write_text("stop\n", encoding="utf-8")
+    assert InterruptHandler(stop_file=stop).poll() == "graceful"
+
+
+def test_rest_force_stop_writes_force_marker(tmp_path: Path, monkeypatch) -> None:
+    """Red-first: force=True must write a marker the interrupt handler reads as force."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from clk_harness import api
+    from clk_harness.webui_api import overnight as overnight_api
+
+    paths = _make_workspace(tmp_path, "ws-force")
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
+    client = TestClient(api.app)
+    resp = client.post(
+        "/api/workspaces/ws-force/overnight/stop",
+        json={"run_name": "nightly", "force": True},
+    )
+    assert resp.status_code == 200
+    stop = paths.state / RUNS_DIRNAME / "nightly" / "STOP"
+    assert stop.read_text(encoding="utf-8").strip() == "force"
+
+
+def test_cli_rejects_invalid_run_name(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Red-first: a run name with '..' must be rejected before any launch."""
+    from clk_harness import cli
+    from clk_harness.orchestration import sandbox_launcher
+
+    paths = _make_workspace(tmp_path, "ws-badname")
+    monkeypatch.chdir(paths.root)
+    monkeypatch.delenv("CLK_IN_CONTAINER", raising=False)
+    monkeypatch.delenv("CLK_OVERNIGHT_UNSANDBOXED", raising=False)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: False)
+    launched: List[int] = []
+    monkeypatch.setattr(
+        sandbox_launcher, "launch_background",
+        lambda *a, **k: launched.append(1) or 0,
+    )
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["overnight", "build widget", "--run-name", "../../escape"])
+    rc = args.func(args)
+    captured = capsys.readouterr()
+    assert rc == 2, (rc, captured.out + captured.err)
+    assert "invalid overnight run_name" in (captured.out + captured.err)
+    assert launched == []
+
+
+def test_tui_rejects_invalid_run_name(tmp_path: Path) -> None:
+    """Red-first: an invalid run name must not escape the state directory."""
+    from clk_harness.tui.commands import Job, Worker
+    from clk_harness.tui.dashboard import DashboardState
+
+    paths = _make_workspace(tmp_path, "tui-badname")
+    state = DashboardState([], paths=paths)
+    worker = Worker(paths, None, None, state, {}, {})  # type: ignore[arg-type]
+    worker._dispatch(Job("overnight", {"action": "stop", "run_name": "../../escape"}))
+    assert not (paths.root / ".clk" / "escape").exists()
+    assert any("invalid overnight run_name" in entry.text for entry in state.log)
+
+
+def test_docker_runner_background_reports_missing_log_dir(tmp_path: Path, monkeypatch) -> None:
+    """Red-first: a missing log directory must raise SandboxLauncherError, not AttributeError."""
+    from clk_harness.orchestration import sandbox_launcher
+
+    monkeypatch.setattr(sandbox_launcher.shutil, "which", lambda _n: "/usr/bin/docker")
+    bad = tmp_path / "missing" / "overnight.log"
+    with pytest.raises(sandbox_launcher.SandboxLauncherError):
+        sandbox_launcher.docker_runner_background(["docker", "version"], log_path=str(bad))
+
+
+def test_telegram_overnight_completion_notification() -> None:
+    """Red-first: the initiating chat gets the end-of-run summary."""
+    pytest.importorskip("httpx")
+    from clk_harness.integrations.telegram import bot
+
+    replies: List[str] = []
+    end_state = {
+        "status": "complete",
+        "reason": "done",
+        "branch": "overnight/nightly",
+        "iterations": 2,
+        "tokens": 1000,
+        "elapsed_s": 10.0,
+        "last_sha": "1234567",
+    }
+
+    class FakeHttp:
+        async def get(self, url: str, params: Dict[str, Any] | None = None):  # noqa: ANN001, ANN202
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"ok": True, "run_name": "nightly", "end_state": end_state},
+            )
+
+    class FakeClient:
+        def _c(self):  # noqa: ANN202
+            return FakeHttp()
+
+    state = bot.BotState(
+        client=FakeClient(),  # type: ignore[arg-type]
+        allowlist={1},
+        workspace="ws-1",
+        activity_log=None,
+        token="123456:fake_token_value_for_testing_only_12345",
+    )
+
+    class FakeChat:
+        id = 1
+
+        async def send_message(self, text: str) -> None:
+            replies.append(text)
+
+    asyncio.run(
+        bot._watch_overnight_completion(state, FakeChat(), "ws-1", "nightly", poll_interval=0.01)
+    )
+    assert any("overnight/nightly" in r for r in replies)
+
+
+def test_telegram_overnight_start_watches_completion(monkeypatch) -> None:
+    """Red-first: /overnight wires the completion watcher for the initiating chat."""
+    pytest.importorskip("httpx")
+    from clk_harness.integrations.telegram import bot
+
+    calls: List[tuple] = []
+
+    def fake_watch(state, chat, workspace, run_name, **kwargs):  # noqa: ANN001, ANN202, ANN003
+        calls.append((workspace, run_name))
+
+        async def _noop() -> None:
+            return None
+
+        return _noop()
+
+    monkeypatch.setattr(bot, "_watch_overnight_completion", fake_watch)
+
+    class FakeHttp:
+        async def post(self, url: str, json: Dict[str, Any] | None = None):  # noqa: ANN001, ANN202
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"ok": True, "run_name": "nightly", "status": "started"},
+            )
+
+    class FakeClient:
+        def _c(self):  # noqa: ANN202
+            return FakeHttp()
+
+    state = bot.BotState(
+        client=FakeClient(),  # type: ignore[arg-type]
+        allowlist={1},
+        workspace="ws-1",
+        activity_log=None,
+        token="123456:fake_token_value_for_testing_only_12345",
+    )
+
+    class FakeChat:
+        id = 1
+
+        async def send_message(self, text: str) -> None:
+            return None
+
+    update = SimpleNamespace(effective_chat=FakeChat(), effective_user=SimpleNamespace(id=1))
+    ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"state": state}), args=["fix", "bugs"])
+    asyncio.run(bot.cmd_overnight(update, ctx))
+    assert calls == [("ws-1", "nightly")]
