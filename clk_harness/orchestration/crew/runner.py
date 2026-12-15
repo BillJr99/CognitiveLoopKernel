@@ -26,10 +26,9 @@ from typing import Any, Callable, Dict, List, Optional
 from ...config import Paths
 from ...log import get_logger
 from .state import META_FILE, append_status, create_task, save_json, task_dir
-from .worktrees import WorktreeError
+from .worktrees import WorktreeError, wt_dir
 from .worktrees import create as create_worktree
 from .worktrees import remove as remove_worktree
-from .worktrees import wt_dir
 
 logger = get_logger(__name__)
 
