@@ -349,6 +349,50 @@ def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> N
         assert launched == [], (flag, launched)
 
 
+def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Red-first: --worktree must be rejected even when already in the container."""
+    from clk_harness import cli
+    from clk_harness.orchestration import sandbox_launcher
+
+    paths = _make_workspace(tmp_path, "ws-cli-in")
+    monkeypatch.chdir(paths.root)
+    monkeypatch.delenv("CLK_OVERNIGHT_UNSANDBOXED", raising=False)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: True)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.require_container", lambda **kw: None)
+    monkeypatch.setattr(cli, "_ensure_initialized", lambda paths: True)
+    monkeypatch.setattr(cli, "load_clk_config", lambda paths: {})
+    monkeypatch.setattr(cli, "_capture_idea", lambda paths, objective: None)
+    monkeypatch.setattr(cli, "_make_runner", lambda paths: None)
+    monkeypatch.setattr(cli, "_make_evaluator", lambda paths: None)
+    monkeypatch.setattr(cli, "init_log_file", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "close_log", lambda: None)
+
+    run_calls: List[int] = []
+
+    class FakeRun:
+        def __init__(self, *a, **k) -> None:
+            run_calls.append(1)
+
+        def run(self):
+            raise AssertionError("overnight must not start for --worktree")
+
+    monkeypatch.setattr("clk_harness.orchestration.overnight.OvernightRun", FakeRun)
+    launched: List[int] = []
+    monkeypatch.setattr(
+        sandbox_launcher, "launch_background",
+        lambda *a, **k: launched.append(1) or 0,
+    )
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["overnight", "build widget", "--worktree"])
+    rc = args.func(args)
+    captured = capsys.readouterr()
+    assert rc == 2, (rc, captured.out + captured.err)
+    assert "not supported" in (captured.out + captured.err).lower()
+    assert launched == []
+    assert run_calls == []
+
+
 def test_cli_and_tui_use_the_background_launcher(tmp_path: Path, monkeypatch) -> None:
     """Red-first: CLI and TUI must launch in the background, not block."""
     from clk_harness import cli
