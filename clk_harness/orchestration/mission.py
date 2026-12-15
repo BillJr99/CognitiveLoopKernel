@@ -430,9 +430,31 @@ class MissionRunner:
         result = evaluator.run()
         return [] if result.ok else [f"gauntlet failed: {result}"]
 
-    def _crew_repair(self, task: Any) -> None:
-        """One repair dispatch for a slice that conflicted."""
-        self.runner.run("engineer", f"Repair the merge conflict for {task.title}")
+    def _crew_repair(self, task: Any, conflict: Optional[Dict[str, Any]] = None) -> Any:
+        """One repair dispatch in the slice worktree with the conflict context."""
+        details = conflict or {}
+        files = ", ".join(details.get("files") or []) or "(unknown files)"
+        error = str(details.get("error") or "").strip()
+        branch = str(details.get("branch") or f"clk/{task.id}")
+        worktree = str(getattr(task, "worktree", "") or details.get("worktree") or "")
+        prompt = (
+            f"Repair the merge conflict for {task.title} on branch {branch} in worktree {worktree}. "
+            f"Conflicted files: {files}."
+        )
+        if error:
+            prompt = f"{prompt}\nConflict output:\n{error}"
+        if worktree and hasattr(self.runner, "agents_cfg"):
+            from .agent.runner import AgentRunner
+
+            repair_runner = AgentRunner(
+                Paths(root=Path(worktree)),
+                self.runner.agents_cfg,
+                self.runner.providers_cfg,
+                self.runner.clk_cfg,
+                self.runner.observer,
+            )
+            return repair_runner.run("engineer", prompt)
+        return self.runner.run("engineer", prompt)
 
     def _crew_serial(self, task: Any) -> Any:
         """Fall back to running one slice serially on the merged tree."""

@@ -13,6 +13,7 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import glob
+import inspect
 import json
 import os
 import subprocess
@@ -31,6 +32,20 @@ logger = get_logger(__name__)
 
 #: The crew plan file the chief's plan phase writes.
 PLAN_RELATIVE_PATH = ("crew", "plan.json")
+
+
+def _run_succeeded(result: Any) -> bool:
+    """Interpret an AgentRunner or callback return value as success/failure."""
+    if result is None:
+        return True
+    if isinstance(result, bool):
+        return result
+    response = getattr(result, "response", None)
+    if response is not None:
+        return bool(getattr(response, "ok", False))
+    if hasattr(result, "ok"):
+        return bool(getattr(result, "ok"))
+    return bool(result)
 
 
 class MergeConflict(Exception):
@@ -162,43 +177,49 @@ class CrewRunner:
             append_status(self.paths, task_id, "STARTED", task.title)
             tasks.append(task)
 
-        finished: Dict[str, bool] = {}
+        outcomes: Dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=self.max_parallel) as pool:
             futures = {pool.submit(self._launch_and_wait, task): task for task in tasks}
             for future in as_completed(futures):
                 task = futures[future]
-                finished[task.id] = bool(future.result())
+                outcomes[task.id] = str(future.result())
 
         results: List[Any] = []
         for task in tasks:
-            if not finished.get(task.id):
+            outcome = outcomes.get(task.id)
+            if outcome == "failed":
+                append_status(self.paths, task.id, "FAILED", "headless execution failed")
+                results.append("failed")
+                continue
+            if outcome != "done":
                 append_status(self.paths, task.id, "TIMEOUT", "did not report DONE")
                 results.append("timeout")
                 continue
             results.append(self.merge_task(task))
         return results
 
-    def _launch_and_wait(self, task: Any) -> bool:
+    def _launch_and_wait(self, task: Any) -> str:
         if self.launcher is None:
-            self._headless(task)
+            if not self._headless(task):
+                logger.warning("crew: headless task %s failed", task.id)
+                return "failed"
             # The headless fallback runs to completion; mark it done so this poll returns instead of
             # waiting out the timeout for a marker the fallback never writes.
             (task_dir(self.paths, task.id) / "DONE").write_text("done\n", encoding="utf-8")
-        else:
-            self.launcher.launch(task, backend=self.backend, paths=self.paths)
+            return "done"
+        self.launcher.launch(task, backend=self.backend, paths=self.paths)
         deadline = self.clock() + self.timeout
         while self.clock() < deadline:
             if (task_dir(self.paths, task.id) / "DONE").is_file():
-                return True
+                return "done"
             time.sleep(0.02)
         logger.warning("crew: task %s did not report DONE in %.0fs", task.id, self.timeout)
-        return False
+        return "timeout"
 
-    def _headless(self, task: Any) -> None:
+    def _headless(self, task: Any) -> bool:
         """The headless fallback: the existing AgentRunner ACTION loop on the worktree Paths."""
         if self.headless is not None:
-            self.headless(task)
-            return
+            return _run_succeeded(self.headless(task))
         if self.agent_runner is None:
             raise RuntimeError("crew: no launcher and no agent runner for a split plan")
         from ..agent.runner import AgentRunner
@@ -208,7 +229,7 @@ class CrewRunner:
             worktree_paths, self.agent_runner.agents_cfg, self.agent_runner.providers_cfg,
             self.agent_runner.clk_cfg, self.agent_runner.observer,
         )
-        agent_runner.run(self.agent_name, task.title)
+        return _run_succeeded(agent_runner.run(self.agent_name, task.title))
 
     def merge_task(self, task: Any) -> Any:
         """Merge one finished slice; a conflict gets one repair, then the serial fallback."""
@@ -218,22 +239,49 @@ class CrewRunner:
                 if problems:
                     append_status(self.paths, task.id, "FAILED", "; ".join(problems))
                     return "failed"
+            if self._merge_in_progress():
+                append_status(self.paths, task.id, "FAILED", "merge already in progress")
+                return "failed"
             try:
                 self._git(["merge", "--no-ff", f"clk/{task.id}", "-m", f"[crew] {task.id}: {task.title}"])
             except MergeConflict as exc:
                 logger.warning("crew: merge of %s conflicted: %s", task.id, exc)
+                if not self._merge_in_progress():
+                    append_status(self.paths, task.id, "FAILED", f"merge error: {exc}")
+                    return "failed"
+                conflict = {
+                    "files": self._conflicted_files(),
+                    "error": str(exc),
+                    "branch": f"clk/{task.id}",
+                    "worktree": str(task.worktree),
+                }
                 # Leave the main repo clean before a repair or the serial fallback.
-                self._abort_merge()
+                if not self._abort_merge():
+                    append_status(self.paths, task.id, "FAILED", "merge abort failed")
+                    return "failed"
                 if self.repair is not None:
-                    self.repair(task)
-                    try:
-                        self._git(["merge", "--no-ff", f"clk/{task.id}",
-                                   "-m", f"[crew] {task.id}: {task.title}"])
-                    except MergeConflict:
-                        self._abort_merge()
-                    else:
-                        append_status(self.paths, task.id, "MERGED", task.title)
-                        return "merged"
+                    if self._call_repair(task, conflict):
+                        if self.gauntlet:
+                            problems = self.gauntlet(Path(task.worktree))
+                            if problems:
+                                append_status(self.paths, task.id, "FAILED", "; ".join(problems))
+                                return "failed"
+                        if self._merge_in_progress():
+                            append_status(self.paths, task.id, "FAILED", "merge already in progress")
+                            return "failed"
+                        try:
+                            self._git(["merge", "--no-ff", f"clk/{task.id}",
+                                       "-m", f"[crew] {task.id}: {task.title}"])
+                        except MergeConflict as retry_exc:
+                            if not self._merge_in_progress():
+                                append_status(self.paths, task.id, "FAILED", f"merge error: {retry_exc}")
+                                return "failed"
+                            if not self._abort_merge():
+                                append_status(self.paths, task.id, "FAILED", "merge abort failed")
+                                return "failed"
+                        else:
+                            append_status(self.paths, task.id, "MERGED", task.title)
+                            return "merged"
                 if self.serial is not None:
                     append_status(self.paths, task.id, "SERIAL", "conflict fell back to serial")
                     return self.serial(task)
@@ -242,12 +290,37 @@ class CrewRunner:
             append_status(self.paths, task.id, "MERGED", task.title)
             return "merged"
 
-    def _abort_merge(self) -> None:
-        """Best-effort `git merge --abort`; a failed abort is ignored."""
+    def _call_repair(self, task: Any, conflict: Dict[str, Any]) -> bool:
+        sig = inspect.signature(self.repair)
+        params = list(sig.parameters.values())
+        accepts_conflict = len(params) >= 2 or any(
+            p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            for p in params
+        )
+        res = self.repair(task, conflict) if accepts_conflict else self.repair(task)
+        return _run_succeeded(res)
+
+    def _merge_in_progress(self) -> bool:
+        try:
+            self._git(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        except MergeConflict:
+            return False
+        return True
+
+    def _conflicted_files(self) -> List[str]:
+        try:
+            out = self._git(["diff", "--name-only", "--diff-filter=U"])
+        except MergeConflict:
+            return []
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def _abort_merge(self) -> bool:
+        """Run `git merge --abort` and confirm MERGE_HEAD is cleared."""
         try:
             self._git(["merge", "--abort"])
         except MergeConflict:
-            pass
+            return False
+        return not self._merge_in_progress()
 
     def _git(self, args: List[str]) -> str:
         try:
