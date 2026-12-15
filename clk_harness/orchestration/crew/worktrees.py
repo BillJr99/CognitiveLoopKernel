@@ -65,13 +65,20 @@ def wt_dir(paths: Paths, task_id: str) -> Path:
     return task_dir(paths, task_id) / WT_DIR_NAME
 
 
-def create(paths: Paths, task_id: str, *, branch_prefix: str = DEFAULT_BRANCH_PREFIX) -> Path:
+def create(
+    paths: Paths,
+    task_id: str,
+    *,
+    branch_prefix: str = DEFAULT_BRANCH_PREFIX,
+    reset_branch: bool = False,
+) -> Path:
     """Check out a worktree for a task on ``<prefix><id>`` from HEAD."""
     directory = wt_dir(paths, task_id)
     if directory.exists():
         raise WorktreeError(f"worktree already exists: {directory}")
     branch = f"{branch_prefix}{task_id}"
-    _git(["worktree", "add", "-b", branch, str(directory)], cwd=paths.root)
+    flag = "-B" if reset_branch else "-b"
+    _git(["worktree", "add", flag, branch, str(directory)], cwd=paths.root)
     logger.info("crew: created worktree %s on %s", directory, branch)
     return directory
 

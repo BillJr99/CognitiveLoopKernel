@@ -26,7 +26,10 @@ from typing import Any, Callable, Dict, List, Optional
 from ...config import Paths
 from ...log import get_logger
 from .state import META_FILE, append_status, create_task, save_json, task_dir
+from .worktrees import WorktreeError
 from .worktrees import create as create_worktree
+from .worktrees import remove as remove_worktree
+from .worktrees import wt_dir
 
 logger = get_logger(__name__)
 
@@ -103,8 +106,10 @@ def split_check(plan: Optional[Dict[str, Any]], root: Optional[Path] = None) -> 
     for slice_spec in slices:
         if slice_spec.get("depends_on"):
             return "single"
-        files = slice_spec.get("files") or []
-        if not files:
+        files = slice_spec.get("files")
+        if not isinstance(files, list) or not files or any(
+            not isinstance(f, str) or not f.strip() for f in files
+        ):
             return "single"
         sets.append(_expand_files(files, root))
     for i in range(len(sets)):
@@ -178,7 +183,12 @@ class CrewRunner:
                 title=str(slice_spec.get("objective") or task_id),
                 shape="ship", mode="local-only", profile="default",
             )
-            worktree = create_worktree(self.paths, task_id)
+            done_marker = task_dir(self.paths, task_id) / "DONE"
+            if done_marker.exists():
+                done_marker.unlink()
+            if wt_dir(self.paths, task_id).exists():
+                remove_worktree(self.paths, task_id)
+            worktree = create_worktree(self.paths, task_id, reset_branch=True)
             task.worktree = str(worktree)
             save_json(task_dir(self.paths, task_id) / META_FILE, task.to_dict())
             append_status(self.paths, task_id, "STARTED", task.title)
@@ -297,6 +307,7 @@ class CrewRunner:
                                 return "failed"
                         else:
                             append_status(self.paths, task.id, "MERGED", task.title)
+                            self._cleanup_merged_slice(task)
                             return "merged"
                 if self.serial is not None:
                     append_status(self.paths, task.id, "SERIAL", "conflict fell back to serial")
@@ -304,7 +315,15 @@ class CrewRunner:
                 append_status(self.paths, task.id, "CONFLICT", "merge conflict")
                 return "failed"
             append_status(self.paths, task.id, "MERGED", task.title)
+            self._cleanup_merged_slice(task)
             return "merged"
+
+    def _cleanup_merged_slice(self, task: Any) -> None:
+        """Detach a merged slice's worktree so the same slice id can run again cleanly."""
+        try:
+            remove_worktree(self.paths, task.id)
+        except WorktreeError as exc:
+            logger.warning("crew: failed to remove worktree for %s: %s", task.id, exc)
 
     def _call_repair(self, task: Any, conflict: Dict[str, Any]) -> bool:
         repair = self.repair
