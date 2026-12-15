@@ -207,6 +207,12 @@ def test_config_overrides_noop_when_file_missing(tmp_path: Path) -> None:
 def test_activate_provider_writes_no_key_values(tmp_path: Path) -> None:
     """Security fix (clk-simple-startup slice 1): key values never reach disk."""
     cases = [
+        ({"CLK_PROVIDER": "codex", "CLK_AUTH_MODE": "apikey",
+          "OPENAI_API_KEY": "fixture-value"}, "codex", "OPENAI_API_KEY", "fixture-value"),
+        ({"CLK_PROVIDER": "gemini", "CLK_AUTH_MODE": "apikey",
+          "GOOGLE_API_KEY": "fixture-value"}, "gemini", "GOOGLE_API_KEY", "fixture-value"),
+        ({"CLK_PROVIDER": "gemini", "CLK_AUTH_MODE": "apikey",
+          "GEMINI_API_KEY": "fixture-value"}, "gemini", "GEMINI_API_KEY", "fixture-value"),
         ({"CLK_PROVIDER": "claude", "CLK_AUTH_MODE": "apikey",
           "ANTHROPIC_API_KEY": "sk-ant-test123"}, "claude", "ANTHROPIC_API_KEY", "sk-ant-test123"),
         ({"CLK_PROVIDER": "openwebui", "CLK_OPENWEBUI_API_KEY": "owui-secret-999"},

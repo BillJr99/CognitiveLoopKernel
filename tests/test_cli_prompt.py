@@ -294,3 +294,18 @@ def test_concurrent_slug_creation_reports_name_taken(tmp_path, monkeypatch, caps
     assert "Name taken" in capsys.readouterr().err
     for name in ("budget", "budget-2", "budget-3"):
         assert list((tmp_path / name).iterdir()) == []
+
+
+def test_prompt_restores_cwd_and_ignores_local_env_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLK_PROVIDER", "shell")
+    for name in ("first", "second"):
+        args = argparse.Namespace(file=None, name=name, headless=True, prompts=["build"])
+        assert cli_mod.cmd_prompt(args) == 0
+        assert Path.cwd() == tmp_path
+    for root in (tmp_path / "first", tmp_path / "second"):
+        ignored = subprocess.run(
+            ["git", "check-ignore", ".env", ".env.backup", ".env.production", ".env.example"],
+            cwd=root, capture_output=True, text=True, check=False,
+        )
+        assert ignored.stdout.splitlines() == [".env", ".env.backup", ".env.production"]

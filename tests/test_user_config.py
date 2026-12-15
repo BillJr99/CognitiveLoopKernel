@@ -214,3 +214,26 @@ def test_a_returned_config_does_not_leak_into_the_next_load(tmp_path, monkeypatc
     again = load_config(tmp_path / "proj")
     assert again["providers"] == {}
     assert again["budget"] == {}
+
+
+def test_unusable_cli_falls_back_to_configured_api(tmp_path):
+    binary = tmp_path / "claude"
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o755)
+    assert detect_provider(
+        env={"OPENAI_API_KEY": "example"},
+        which=lambda name: str(binary) if name == "claude" else None,
+        ollama_probe=lambda url: False,
+    ) == "codex"
+
+
+def test_save_preserves_comments_and_order(tmp_path):
+    target = tmp_path / "config.yaml"
+    write_starter(target)
+    target.write_text(STARTER + "z: 1  # keep this\na: 'quoted # text'\n")
+    save_config(target, {"z": 2, "a": "changed"})
+    text = target.read_text()
+    assert STARTER in text
+    assert "# keep this" in text
+    assert "# text" not in text
+    assert list(yaml.safe_load(text).items()) == [("z", 2), ("a", "changed")]

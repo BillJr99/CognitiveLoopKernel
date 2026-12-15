@@ -275,3 +275,12 @@ def test_clk_bare_word_starts_a_prompt_project(tmp_path: Path) -> None:
     slug = tmp_path / "not-a-real-command"
     assert slug.is_dir()
     assert "not-a-real-command" in (slug / "PROMPT.md").read_text()
+
+
+def test_workspace_venv_is_private(tmp_path):
+    template = tmp_path / "template"
+    original = template / ".clk" / "venv"
+    original.mkdir(parents=True)
+    project = workspace.__wrapped__(tmp_path / "project", template)
+    (project / ".clk" / "venv" / "marker").touch()
+    assert not (original / "marker").exists()
