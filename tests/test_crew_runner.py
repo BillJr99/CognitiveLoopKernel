@@ -760,3 +760,65 @@ def test_one_launcher_failure_does_not_abort_the_run(repo: Path) -> None:
     assert results == ["merged", "failed"]
     assert (repo / "alpha.txt").is_file()
     assert not (repo / "beta.txt").exists()
+
+
+# ---- fix-round-6 findings ------------------------------------------------------------------------
+
+def test_split_check_rejects_non_list_or_non_string_files(tmp_path: Path) -> None:
+    assert runner.split_check(
+        {"slices": [{"id": "a", "files": "ab"}, {"id": "b", "files": "cd"}]},
+        tmp_path,
+    ) == "single"
+    assert runner.split_check(
+        {"slices": [{"id": "a", "files": [123]}, {"id": "b", "files": ["b.py"]}]},
+        tmp_path,
+    ) == "single"
+    assert runner.split_check(
+        {"slices": [{"id": "a", "files": [""]}, {"id": "b", "files": ["b.py"]}]},
+        tmp_path,
+    ) == "single"
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_crew_run_cleans_merged_worktrees_and_branches_for_repeat_runs(repo: Path) -> None:
+    paths = _paths(repo)
+    iteration = {"n": 0}
+
+    def headless(task):  # noqa: ANN001
+        tag = f"{task.id}-run{iteration['n']}\n"
+        (Path(task.worktree) / f"{task.id}.txt").write_text(tag, encoding="utf-8")
+        _git(Path(task.worktree), "add", ".")
+        _git(Path(task.worktree), "commit", "-m", tag.strip())
+
+    r = runner.CrewRunner(
+        paths, None, launcher=None, backend=FakeBackend(),
+        headless=headless, gauntlet=lambda wt: [],
+    )
+    plan = {"slices": [
+        {"id": "alpha", "objective": "alpha", "files": ["alpha.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["beta.txt"]},
+    ]}
+
+    iteration["n"] = 1
+    assert r.run(plan) == ["merged", "merged"]
+    assert (repo / "alpha.txt").read_text(encoding="utf-8") == "alpha-run1\n"
+    assert (repo / "beta.txt").read_text(encoding="utf-8") == "beta-run1\n"
+    assert not (paths.state / "crew" / "alpha" / "wt").exists()
+    assert not (paths.state / "crew" / "beta" / "wt").exists()
+    branches = subprocess.run(
+        ["git", "branch", "--list", "clk/*"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert branches == ""
+
+    iteration["n"] = 2
+    assert r.run(plan) == ["merged", "merged"]
+    assert (repo / "alpha.txt").read_text(encoding="utf-8") == "alpha-run2\n"
+    assert (repo / "beta.txt").read_text(encoding="utf-8") == "beta-run2\n"
+    assert not (paths.state / "crew" / "alpha" / "wt").exists()
+    assert not (paths.state / "crew" / "beta" / "wt").exists()
+    branches = subprocess.run(
+        ["git", "branch", "--list", "clk/*"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert branches == ""
