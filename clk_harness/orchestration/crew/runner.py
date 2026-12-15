@@ -122,11 +122,11 @@ class CrewRunner:
         max_parallel: int = 3,
         clock: Callable[[], float] = time.monotonic,
         gauntlet: Optional[Callable[[Path], List[str]]] = None,
-        repair: Optional[Callable[[Any], None]] = None,
+        repair: Optional[Callable[..., Any]] = None,
         serial: Optional[Callable[[Any], Any]] = None,
         lock: Optional[threading.Lock] = None,
         timeout: float = 600.0,
-        headless: Optional[Callable[[Any], None]] = None,
+        headless: Optional[Callable[[Any], Any]] = None,
         agent_name: str = "engineer",
     ) -> None:
         self.paths = paths
@@ -291,13 +291,16 @@ class CrewRunner:
             return "merged"
 
     def _call_repair(self, task: Any, conflict: Dict[str, Any]) -> bool:
-        sig = inspect.signature(self.repair)
+        repair = self.repair
+        if repair is None:
+            return False
+        sig = inspect.signature(repair)
         params = list(sig.parameters.values())
         accepts_conflict = len(params) >= 2 or any(
             p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
             for p in params
         )
-        res = self.repair(task, conflict) if accepts_conflict else self.repair(task)
+        res = repair(task, conflict) if accepts_conflict else repair(task)
         return _run_succeeded(res)
 
     def _merge_in_progress(self) -> bool:
