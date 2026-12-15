@@ -629,3 +629,138 @@ def test_telegram_overnight_start_watches_completion(monkeypatch) -> None:
     ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"state": state}), args=["fix", "bugs"])
     asyncio.run(bot.cmd_overnight(update, ctx))
     assert calls == [("ws-1", "nightly")]
+
+
+def test_rest_in_container_start_captures_the_objective(tmp_path: Path, monkeypatch) -> None:
+    """Red-first: the in-container REST start must save the objective as the workspace idea."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from clk_harness import api
+    from clk_harness.webui_api import overnight as overnight_api
+
+    paths = _make_workspace(tmp_path, "ws-idea")
+    (paths.state / "idea.json").write_text(
+        json.dumps({"title": "Old", "statement": "old task"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: True)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.require_container", lambda **kw: None)
+    monkeypatch.setattr("clk_harness.cli._make_runner", lambda paths: None)
+    monkeypatch.setattr("clk_harness.cli._make_evaluator", lambda paths: None)
+
+    class FakeRun:
+        def __init__(self, paths, cfg, *, runner, evaluator) -> None:  # noqa: ANN001, ANN002
+            self.cfg = cfg
+
+        def run(self) -> None:
+            return None
+
+    monkeypatch.setattr("clk_harness.orchestration.overnight.OvernightRun", FakeRun)
+    client = TestClient(api.app)
+    resp = client.post("/api/workspaces/ws-idea/overnight", json={"objective": "new task"})
+    assert resp.status_code == 200
+    idea = json.loads((paths.state / "idea.json").read_text(encoding="utf-8"))
+    assert idea["statement"] == "new task"
+
+
+def test_docker_runner_background_log_open_failure_is_clear(tmp_path: Path, monkeypatch) -> None:
+    """Red-first: a missing log directory must report the log path, not a missing docker."""
+    from clk_harness.orchestration import sandbox_launcher
+
+    monkeypatch.setattr(sandbox_launcher.shutil, "which", lambda _n: "/usr/bin/docker")
+    bad = tmp_path / "missing" / "overnight.log"
+    with pytest.raises(sandbox_launcher.SandboxLauncherError) as exc:
+        sandbox_launcher.docker_runner_background(["docker", "version"], log_path=str(bad))
+    assert "overnight.log" in str(exc.value)
+    assert "docker was not found" not in str(exc.value)
+
+
+def test_telegram_consecutive_nightly_runs_notify_only_the_new_run() -> None:
+    """Red-first: the watcher must ignore the previous run's end state and report the new one."""
+    pytest.importorskip("httpx")
+    from clk_harness.integrations.telegram import bot
+
+    replies: List[str] = []
+    end_states = [
+        {"status": "complete", "run_id": "old", "reason": "old run", "branch": "overnight/nightly",
+         "iterations": 1, "tokens": 1, "elapsed_s": 1.0, "last_sha": "oldsha"},
+        {"status": "complete", "run_id": "new", "reason": "new run", "branch": "overnight/nightly",
+         "iterations": 2, "tokens": 2, "elapsed_s": 2.0, "last_sha": "newsha"},
+    ]
+
+    class FakeHttp:
+        async def get(self, url: str, params: Dict[str, Any] | None = None):  # noqa: ANN001, ANN202
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"ok": True, "run_name": "nightly", "end_state": end_states.pop(0)},
+            )
+
+    class FakeClient:
+        def _c(self):  # noqa: ANN202
+            return FakeHttp()
+
+    state = bot.BotState(
+        client=FakeClient(),  # type: ignore[arg-type]
+        allowlist={1},
+        workspace="ws-1",
+        activity_log=None,
+        token="123456:fake_token_value_for_testing_only_12345",
+    )
+
+    class FakeChat:
+        id = 1
+
+        async def send_message(self, text: str) -> None:
+            replies.append(text)
+
+    asyncio.run(
+        bot._watch_overnight_completion(state, FakeChat(), "ws-1", "nightly", "new", poll_interval=0.01)
+    )
+    assert len(replies) == 1
+    assert "newsha" in replies[0]
+    assert "oldsha" not in replies[0]
+
+
+def test_telegram_watcher_bounds_the_wait() -> None:
+    """Red-first: the watcher gives up after max_attempts instead of polling forever."""
+    pytest.importorskip("httpx")
+    from clk_harness.integrations.telegram import bot
+
+    replies: List[str] = []
+
+    class FakeHttp:
+        async def get(self, url: str, params: Dict[str, Any] | None = None):  # noqa: ANN001, ANN202
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {
+                    "ok": True,
+                    "run_name": "nightly",
+                    "end_state": {"status": "complete", "run_id": "other", "last_sha": "x"},
+                },
+            )
+
+    class FakeClient:
+        def _c(self):  # noqa: ANN202
+            return FakeHttp()
+
+    state = bot.BotState(
+        client=FakeClient(),  # type: ignore[arg-type]
+        allowlist={1},
+        workspace="ws-1",
+        activity_log=None,
+        token="123456:fake_token_value_for_testing_only_12345",
+    )
+
+    class FakeChat:
+        id = 1
+
+        async def send_message(self, text: str) -> None:
+            replies.append(text)
+
+    asyncio.run(
+        bot._watch_overnight_completion(
+            state, FakeChat(), "ws-1", "nightly", "new", poll_interval=0.01, max_attempts=3
+        )
+    )
+    assert replies == []

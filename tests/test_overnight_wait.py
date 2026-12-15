@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -251,6 +253,38 @@ def test_second_interrupt_force_stops_and_writes_end_state(tmp_path: Path) -> No
     assert result.status == "aborted"
     assert "force" in result.reason
     assert load_end_state(paths, "force")["status"] == "aborted"
+
+
+def test_force_marker_kills_a_blocked_provider_during_the_run(tmp_path: Path) -> None:
+    """Red-first: a force STOP file kills the in-flight provider group while the run is blocked."""
+    killed: List[int] = []
+    handler = InterruptHandler(
+        kill_pg=lambda pgid: (killed.append(pgid), os.killpg(pgid, signal.SIGKILL)),
+        stop_file=tmp_path / "STOP",
+    )
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    handler.note_pgid(proc.pid)
+
+    class Blocked(_FakeProvider):
+        def invoke(self, req):  # noqa: ANN001, ANN202
+            (tmp_path / "STOP").write_text("force\n", encoding="utf-8")
+            proc.wait()
+            return AgentResponse(ok=False, text="", error="blocked")
+
+    paths = Paths(tmp_path)
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="blocked", max_iterations=3),
+        runner=_make_runner(paths, Blocked([])),
+        evaluator=_FakeEval(ok=True),
+        git=FakeGit(),
+        interrupts=handler,
+    )
+    result = run.run(dry_run=True)
+    assert result.status == "aborted"
+    assert "force" in result.reason
+    assert killed == [proc.pid]
+    assert proc.poll() is not None
 
 
 def test_wait_until_heartbeats_and_honors_stop() -> None:
