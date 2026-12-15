@@ -89,8 +89,15 @@ def split_check(plan: Optional[Dict[str, Any]], root: Optional[Path] = None) -> 
     Each slice needs at least one file. Two slices sharing a file (or a glob that expands to a file
     another slice lists) are not independent, so the mission runs as one workflow, exactly as before.
     """
-    slices = (plan or {}).get("slices") or []
-    if len(slices) < 2:
+    slices = (plan or {}).get("slices")
+    # A malformed plan (slices not a list of objects, ids missing/repeated) falls back to the
+    # normal workflow instead of raising mid-mission.
+    if not isinstance(slices, list) or len(slices) < 2:
+        return "single"
+    ids = [str(slice_spec.get("id") or "") for slice_spec in slices]
+    if any(not sid for sid in ids) or len(set(ids)) != len(ids):
+        return "single"
+    if any(not isinstance(slice_spec, dict) for slice_spec in slices):
         return "single"
     sets: List[set] = []
     for slice_spec in slices:
@@ -200,14 +207,23 @@ class CrewRunner:
 
     def _launch_and_wait(self, task: Any) -> str:
         if self.launcher is None:
-            if not self._headless(task):
+            try:
+                ok = self._headless(task)
+            except Exception as exc:  # noqa: BLE001 - a broken fallback marks this slice failed
+                logger.warning("crew: headless run failed for %s: %s", task.id, exc)
+                return "failed"
+            if not ok:
                 logger.warning("crew: headless task %s failed", task.id)
                 return "failed"
             # The headless fallback runs to completion; mark it done so this poll returns instead of
             # waiting out the timeout for a marker the fallback never writes.
             (task_dir(self.paths, task.id) / "DONE").write_text("done\n", encoding="utf-8")
             return "done"
-        self.launcher.launch(task, backend=self.backend, paths=self.paths)
+        try:
+            self.launcher.launch(task, backend=self.backend, paths=self.paths)
+        except Exception as exc:  # noqa: BLE001 - one bad slice must not abort the run
+            logger.warning("crew: launch failed for %s: %s", task.id, exc)
+            return "failed"
         deadline = self.clock() + self.timeout
         while self.clock() < deadline:
             if (task_dir(self.paths, task.id) / "DONE").is_file():

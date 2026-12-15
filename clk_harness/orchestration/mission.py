@@ -482,7 +482,13 @@ class MissionRunner:
         # default: workflow engine. A disjoint CREW plan takes over the phase; otherwise today's
         # behaviour is unchanged.
         if not dry_run:
-            crew_results = self.crew.maybe_run(phase)
+            # A malformed plan or a broken worktree must fall back to today's workflow, exactly as
+            # the ralph and autoresearch engines do above.
+            try:
+                crew_results = self.crew.maybe_run(phase)
+            except Exception as exc:
+                log_exception("orchestration.mission._run_phase.crew", exc)
+                crew_results = None
             if crew_results is not None:
                 return list(crew_results)
         wf_name = phase.workflow or phase.id
