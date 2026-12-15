@@ -27,7 +27,7 @@ from ...config import Paths
 from ...log import get_logger
 from .state import META_FILE, append_status, create_task, save_json, task_dir
 from .worktrees import WorktreeError, wt_dir
-from .worktrees import create as create_worktree
+from .worktrees import archive_branch, create as create_worktree
 from .worktrees import remove as remove_worktree
 
 logger = get_logger(__name__)
@@ -318,11 +318,13 @@ class CrewRunner:
             return "merged"
 
     def _cleanup_merged_slice(self, task: Any) -> None:
-        """Detach a merged slice's worktree so the same slice id can run again cleanly."""
+        """Detach a merged slice's worktree and archive its branch so the same slice id can run again
+        cleanly and a later plan with new ids does not leave stale clk/ branches behind."""
         try:
             remove_worktree(self.paths, task.id)
         except WorktreeError as exc:
             logger.warning("crew: failed to remove worktree for %s: %s", task.id, exc)
+        archive_branch(self.paths, task.id)
 
     def _call_repair(self, task: Any, conflict: Dict[str, Any]) -> bool:
         repair = self.repair

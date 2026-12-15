@@ -29,6 +29,10 @@ logger = get_logger(__name__)
 #: Default branch prefix for task worktrees.
 DEFAULT_BRANCH_PREFIX = "clk/"
 
+#: Where a successfully merged slice's branch is renamed, so the clk/ namespace stays free for a
+#: later plan with new slice ids. Renaming keeps the commit reachable (branch deletion is not done).
+ARCHIVED_BRANCH_PREFIX = "merged/clk/"
+
 #: Default cap for concurrent crew worktrees.
 DEFAULT_MAX_PARALLEL = 3
 
@@ -81,6 +85,29 @@ def create(
     _git(["worktree", "add", flag, branch, str(directory)], cwd=paths.root)
     logger.info("crew: created worktree %s on %s", directory, branch)
     return directory
+
+
+def archive_branch(paths: Paths, task_id: str) -> None:
+    """Rename a merged slice's ``clk/<id>`` branch out of the ``clk/`` namespace.
+
+    A successful merge leaves the branch behind; renaming it keeps the merged commit reachable
+    while freeing the ``clk/`` name for a later plan (the worktree is recreated with ``-B``). A repeat
+    run of the same id finds the archived name taken, so it uses the next free suffix. Branch
+    deletion is not used.
+    """
+    branch = f"{DEFAULT_BRANCH_PREFIX}{task_id}"
+    base = f"{ARCHIVED_BRANCH_PREFIX}{task_id}"
+    names = set(_git(["branch", "--format=%(refname:short)"], cwd=paths.root).split())
+    candidate = base
+    n = 2
+    while candidate in names:
+        candidate = f"{base}-{n}"
+        n += 1
+    try:
+        _git(["branch", "-m", branch, candidate], cwd=paths.root)
+        logger.info("crew: archived branch %s -> %s", branch, candidate)
+    except WorktreeError:
+        logger.debug("crew: no branch %s to archive", branch)
 
 
 def remove(paths: Paths, task_id: str) -> None:
