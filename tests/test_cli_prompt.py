@@ -264,3 +264,22 @@ def test_slug_is_ascii(workdir: Path) -> None:
     proc = _run_clk("café app", cwd=workdir)
     assert proc.returncode == 0, proc.stderr
     assert (workdir / "caf-app").is_dir()
+
+
+def test_concurrent_slug_creation_reports_name_taken(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLK_PROVIDER", "shell")
+    mkdir = Path.mkdir
+
+    def competing_mkdir(path, *args, **kwargs):
+        if path.parent == tmp_path:
+            mkdir(path)
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", competing_mkdir)
+    args = argparse.Namespace(file=None, name="budget", headless=True, prompts=["build"])
+
+    assert cli_mod.cmd_prompt(args) == 1
+    assert "Name taken" in capsys.readouterr().err
+    for name in ("budget", "budget-2", "budget-3"):
+        assert list((tmp_path / name).iterdir()) == []

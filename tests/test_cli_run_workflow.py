@@ -95,3 +95,17 @@ def test_known_workflow_name_still_reaches_the_runner(
     assert rc == 0, capsys.readouterr().err
     assert seen["workflow"] == "wf:engineering.yaml"
     assert seen["dry_run"] is True
+
+
+def test_named_workflow_requires_once_before_starting_a_mission(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(_project(tmp_path, ("custom",)))
+    driven = []
+    monkeypatch.setattr(cli_mod, "_drive_mission", lambda *a, **k: driven.append(True) or 0)
+
+    rc = cli_mod.cmd_run(_args(workflow="custom"))
+
+    assert driven == []
+    assert rc == 2
+    assert "--workflow requires --once" in capsys.readouterr().err
