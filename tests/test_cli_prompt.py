@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ from clk_harness import cli as cli_mod
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _run_clk(*args, cwd: Path) -> subprocess.CompletedProcess:
+def _run_clk(*args, cwd: Path, stdin: str = "") -> subprocess.CompletedProcess:
     """Run the real CLI in a subprocess with the shell provider."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
@@ -37,7 +38,7 @@ def _run_clk(*args, cwd: Path) -> subprocess.CompletedProcess:
         env=env,
         capture_output=True,
         text=True,
-        input="",
+        input=stdin,
         check=False,
     )
 
@@ -184,3 +185,82 @@ def test_setup_alias_warns(workdir: Path) -> None:
     proc = _run_clk("kickoff", "--setup", cwd=workdir)
     # Warning is printed before the interactive wizard is attempted.
     assert "deprecated" in proc.stderr.lower()
+
+
+# ---------------------------------------------------------------------------
+# fix round 1: findings from review-cheap-9ffc2e6a428f-pi.md
+# ---------------------------------------------------------------------------
+
+def test_prompt_project_is_initialized(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = _run_clk("build a budget app", cwd=workdir)
+    assert proc.returncode == 0, proc.stderr
+    slug = workdir / "build-a-budget-app"
+    # The app recognizes a project by .clk/config/clk.config.json.
+    assert (slug / ".clk" / "config" / "clk.config.json").is_file()
+    monkeypatch.chdir(slug)
+    assert cli_mod.is_initialized(cli_mod.project_paths())
+
+
+def test_prompt_persists_detected_provider(workdir: Path) -> None:
+    proc = _run_clk("build a budget app", cwd=workdir)
+    assert proc.returncode == 0, proc.stderr
+    slug = workdir / "build-a-budget-app"
+    cfg = json.loads((slug / ".clk" / "config" / "clk.config.json").read_text(encoding="utf-8"))
+    assert cfg["default_provider"] == "shell"
+    providers = json.loads((slug / ".clk" / "config" / "providers.json").read_text(encoding="utf-8"))
+    assert providers["active"] == "shell"
+
+
+def test_piped_stdin_creates_project(workdir: Path) -> None:
+    proc = _run_clk(cwd=workdir, stdin="build from stdin\n")
+    assert proc.returncode == 0, proc.stderr
+    slug = workdir / "build-from-stdin"
+    assert slug.is_dir()
+    assert "build from stdin" in (slug / "PROMPT.md").read_text()
+
+
+def test_name_flag_rejects_path(workdir: Path) -> None:
+    proc = _run_clk("--name", "../escape", "build a budget", cwd=workdir)
+    assert proc.returncode != 0
+    assert not (workdir.parent / "escape").exists()
+
+
+def test_taken_slug_fails_instead_of_reusing(workdir: Path) -> None:
+    for name in ("budget-app", "budget-app-2", "budget-app-3"):
+        (workdir / name).mkdir()
+    original = workdir / "budget-app" / "PROMPT.md"
+    original.write_text("original")
+    proc = _run_clk("--name", "budget-app", "build a budget", cwd=workdir)
+    assert proc.returncode != 0
+    assert original.read_text() == "original"
+
+
+def test_headless_is_documented_stub(workdir: Path) -> None:
+    proc = _run_clk("build a budget app", "--headless", cwd=workdir)
+    assert proc.returncode == 0, proc.stderr
+    assert "not implemented" in proc.stderr.lower()
+    assert "P2-1c" in proc.stderr
+
+
+def test_f_file_keeps_body_with_its_heading(workdir: Path) -> None:
+    spec = workdir / "spec.md"
+    spec.write_text(
+        "# First Goal\n"
+        "Do the first thing.\n\n"
+        "## Second Goal\n"
+        "Do the second thing.\n"
+    )
+    proc = _run_clk("-f", str(spec), "--name", "from-file", cwd=workdir)
+    assert proc.returncode == 0, proc.stderr
+    content = (workdir / "from-file" / "PROMPT.md").read_text()
+    primary = content.split("## Primary Goal", 1)[1].split("## Additional Goals", 1)[0]
+    assert "First Goal" in primary
+    assert "Do the first thing." in primary
+    additional = content.split("## Additional Goals", 1)[1]
+    assert "Do the first thing." not in additional
+
+
+def test_slug_is_ascii(workdir: Path) -> None:
+    proc = _run_clk("café app", cwd=workdir)
+    assert proc.returncode == 0, proc.stderr
+    assert (workdir / "caf-app").is_dir()
