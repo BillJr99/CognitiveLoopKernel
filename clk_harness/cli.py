@@ -689,7 +689,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 2
         wf_path = paths.workflows / f"{wf_name_arg}.yaml"
         if not wf_path.exists():
-            print(f"workflow not found: {wf_path}", file=sys.stderr)
+            print(
+                f"workflow not found: {wf_path.relative_to(paths.root)}",
+                file=sys.stderr,
+            )
             return 2
     if not getattr(args, "once", False):
         return _drive_mission(args, log_label="run", objective=None)
@@ -704,7 +707,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     wf_name = wf_name_arg or load_clk_config(paths).get("default_workflow") or "engineering"
     wf_path = paths.workflows / f"{wf_name}.yaml"
     if not wf_path.exists():
-        print(f"workflow not found: {wf_path}", file=sys.stderr)
+        print(
+            f"workflow not found: {wf_path.relative_to(paths.root)}",
+            file=sys.stderr,
+        )
         return 2
     try:
         wf = load_workflow(wf_path)
@@ -1273,7 +1279,13 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[_g],
         help="Drive the autonomous mission to a code-gated done (use --once for a single cycle).",
     )
-    p_run.add_argument("--workflow", help="Workflow name for --once (default: engineering).")
+    p_run.add_argument(
+        "--workflow",
+        help=(
+            "Workflow name, validated against .clk/config/workflows/ "
+            "(default: engineering)."
+        ),
+    )
     p_run.add_argument("--once", action="store_true",
                        help="Run a single workflow pass instead of the full mission (legacy).")
     p_run.add_argument("--resume", action="store_true", help="Resume an existing mission plan.")

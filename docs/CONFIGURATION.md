@@ -182,7 +182,9 @@ Set it per project in `clk.config.json`:
 - Edit `.clk/config/agents.json` to bind specific agents to specific
   providers (e.g. `engineer` -> `claude`, `researcher` -> `ollama`).
 - Edit `.clk/config/workflows/*.yaml` to add new stages or new
-  workflows. Reference any new workflow with `clk run --workflow NAME`.
+  workflows. Reference any new workflow with `clk run --workflow NAME`;
+  the name must already exist under `.clk/config/workflows/`, or `clk run`
+  exits 2 with `workflow not found` before it drives anything.
 - `clk configure --set key=value` updates `.clk/config/clk.config.json`.
 ## Dry-run mode
 
