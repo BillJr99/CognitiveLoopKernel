@@ -27,7 +27,6 @@ from ...config import Paths
 from ...log import get_logger
 from .state import META_FILE, append_status, create_task, save_json, task_dir
 from .worktrees import DEFAULT_BRANCH_PREFIX, WorktreeError, wt_dir
-from .worktrees import remove as remove_worktree
 
 logger = get_logger(__name__)
 
@@ -177,9 +176,15 @@ class CrewRunner:
         if split_check(plan, self.paths.root) != "crew":
             return []
         slices = plan.get("slices") or []
+        ordered_slots: List[Any] = []
         tasks = []
         for index, slice_spec in enumerate(slices):
             task_id = str(slice_spec.get("id") or f"slice{index}")
+            occupied = self._slice_is_occupied(task_id)
+            if occupied is not None:
+                logger.warning("crew: refusing slice %s (%s); existing work preserved", task_id, occupied)
+                ordered_slots.append(None)
+                continue
             task = create_task(
                 self.paths, task_id,
                 title=str(slice_spec.get("objective") or task_id),
@@ -188,13 +193,12 @@ class CrewRunner:
             done_marker = task_dir(self.paths, task_id) / "DONE"
             if done_marker.exists():
                 done_marker.unlink()
-            if wt_dir(self.paths, task_id).exists():
-                remove_worktree(self.paths, task_id)
             worktree = self._create_worktree(task_id)
             task.worktree = str(worktree)
             save_json(task_dir(self.paths, task_id) / META_FILE, task.to_dict())
             append_status(self.paths, task_id, "STARTED", task.title)
             tasks.append(task)
+            ordered_slots.append(task)
 
         outcomes: Dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=self.max_parallel) as pool:
@@ -204,7 +208,10 @@ class CrewRunner:
                 outcomes[task.id] = str(future.result())
 
         results: List[Any] = []
-        for task in tasks:
+        for task in ordered_slots:
+            if task is None:
+                results.append("failed")
+                continue
             outcome = outcomes.get(task.id)
             if outcome == "failed":
                 append_status(self.paths, task.id, "FAILED", "headless execution failed")
@@ -252,7 +259,7 @@ class CrewRunner:
             raise RuntimeError("crew: no launcher and no agent runner for a split plan")
         from ..agent.runner import AgentRunner
 
-        worktree_paths = Paths(root=Path(task.worktree))
+        worktree_paths = Paths.for_worktree(self.paths, Path(task.worktree))
         agent_runner = AgentRunner(
             worktree_paths, self.agent_runner.agents_cfg, self.agent_runner.providers_cfg,
             self.agent_runner.clk_cfg, self.agent_runner.observer,
@@ -262,6 +269,9 @@ class CrewRunner:
     def merge_task(self, task: Any) -> Any:
         """Merge one finished slice; a conflict gets one repair, then the serial fallback."""
         with self._lock:
+            if self._worktree_dirty(Path(task.worktree)):
+                append_status(self.paths, task.id, "FAILED", "worktree has uncommitted changes")
+                return "failed"
             if self.gauntlet:
                 problems = self.gauntlet(Path(task.worktree))
                 if problems:
@@ -289,6 +299,9 @@ class CrewRunner:
                     return "failed"
                 if self.repair is not None:
                     if self._call_repair(task, conflict):
+                        if self._worktree_dirty(Path(task.worktree)):
+                            append_status(self.paths, task.id, "FAILED", "worktree has uncommitted changes after repair")
+                            return "failed"
                         if self.gauntlet:
                             problems = self.gauntlet(Path(task.worktree))
                             if problems:
@@ -320,14 +333,46 @@ class CrewRunner:
             self._cleanup_merged_slice(task)
             return "merged"
 
+    def _branch_exists(self, branch: str) -> bool:
+        try:
+            self._git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"])
+        except MergeConflict:
+            return False
+        return True
+
+    def _slice_is_occupied(self, task_id: str) -> Optional[str]:
+        """Return a reason if this slice id still has a live worktree or unmerged clk/ branch."""
+        directory = wt_dir(self.paths, task_id)
+        if directory.exists():
+            return f"worktree already exists: {directory}"
+        branch = f"{DEFAULT_BRANCH_PREFIX}{task_id}"
+        if self._branch_exists(branch):
+            return f"unmerged branch already exists: {branch}"
+        return None
+
+    def _worktree_dirty(self, worktree: Path) -> bool:
+        """True if the slice worktree has staged, unstaged, or untracked changes (or cannot be checked)."""
+        try:
+            result = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+            )
+        except OSError:
+            return True
+        if result.returncode != 0:
+            return True
+        return bool(result.stdout.strip())
+
     def _create_worktree(self, task_id: str) -> Path:
-        """Check out a slice worktree on ``clk/<id>``, resetting a branch a prior run left behind."""
+        """Check out a fresh slice worktree on a new ``clk/<id>`` branch (never resetting existing ones)."""
         directory = wt_dir(self.paths, task_id)
         if directory.exists():
             raise WorktreeError(f"worktree already exists: {directory}")
         branch = f"{DEFAULT_BRANCH_PREFIX}{task_id}"
         try:
-            self._git(["worktree", "add", "-B", branch, str(directory)])
+            self._git(["worktree", "add", "-b", branch, str(directory)])
         except MergeConflict as exc:
             raise WorktreeError(str(exc)) from exc
         logger.info("crew: created worktree %s on %s", directory, branch)
@@ -337,9 +382,8 @@ class CrewRunner:
         """Rename a merged slice's ``clk/<id>`` branch out of the ``clk/`` namespace.
 
         A successful merge leaves the branch behind; renaming it keeps the merged commit reachable
-        while freeing the ``clk/`` name for a later plan (the worktree is recreated with ``-B``). A
-        repeat run of the same id finds the archived name taken, so it uses the next free suffix.
-        Branch deletion is not used.
+        while freeing the ``clk/`` name for a later plan. A repeat run of the same id finds the
+        archived name taken, so it uses the next free suffix. Branch deletion is not used.
         """
         branch = f"{DEFAULT_BRANCH_PREFIX}{task_id}"
         base = f"{ARCHIVED_BRANCH_PREFIX}{task_id}"
@@ -359,12 +403,19 @@ class CrewRunner:
             logger.debug("crew: no branch %s to archive", branch)
 
     def _cleanup_merged_slice(self, task: Any) -> None:
-        """Detach a merged slice's worktree and archive its branch so the same slice id can run again
-        cleanly and a later plan with new ids does not leave stale clk/ branches behind."""
-        try:
-            remove_worktree(self.paths, task.id)
-        except WorktreeError as exc:
-            logger.warning("crew: failed to remove worktree for %s: %s", task.id, exc)
+        """Detach a clean merged slice's worktree (non-forced) and archive its branch."""
+        directory = wt_dir(self.paths, task.id)
+        if directory.exists():
+            try:
+                self._git(["worktree", "remove", str(directory)])
+            except MergeConflict as exc:
+                logger.warning("crew: leaving worktree %s intact: %s", directory, exc)
+                return
+        else:
+            try:
+                self._git(["worktree", "prune"])
+            except MergeConflict:
+                pass
         self._archive_branch(task.id)
 
     def _call_repair(self, task: Any, conflict: Dict[str, Any]) -> bool:

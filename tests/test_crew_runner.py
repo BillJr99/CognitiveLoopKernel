@@ -352,17 +352,26 @@ def test_merge_task_aborts_then_retries_after_repair(repo: Path) -> None:
 
 
 @pytest.mark.skipif(not GIT, reason="git needed")
-def test_headless_fallback_marks_done(repo: Path) -> None:
+def test_headless_fallback_marks_done(repo: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.agent.runner import AgentRunner
+
     paths = _paths(repo)
+
+    def fake_run(self, agent_name, objective, **kwargs):  # noqa: ANN001
+        (self.paths.root / f"{objective}.txt").write_text(f"{objective}\n", encoding="utf-8")
+        _git(self.paths.root, "add", ".")
+        _git(self.paths.root, "commit", "-m", f"headless {objective}")
+        return SimpleNamespace(response=SimpleNamespace(ok=True, text="ok"))
+
+    monkeypatch.setattr(AgentRunner, "run", fake_run)
 
     class SilentAgentRunner:
         agents_cfg: dict = {}
         providers_cfg: dict = {}
         clk_cfg: dict = {}
         observer = None
-
-        def run(self, agent_name, objective):  # noqa: ANN001
-            return None
 
     r = runner.CrewRunner(paths, SilentAgentRunner(), launcher=None, backend=FakeBackend(),
                           headless=None, gauntlet=lambda wt: [], timeout=5.0)
@@ -372,6 +381,8 @@ def test_headless_fallback_marks_done(repo: Path) -> None:
     ])
     assert r.run(r._load_plan()) == ["merged", "merged"]
     assert (paths.state / "crew" / "alpha" / "DONE").exists()
+    assert (repo / "alpha.txt").read_text(encoding="utf-8") == "alpha\n"
+    assert (repo / "beta.txt").read_text(encoding="utf-8") == "beta\n"
 
 
 @pytest.mark.skipif(not GIT, reason="git needed")
