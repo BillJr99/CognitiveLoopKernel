@@ -226,9 +226,11 @@ async def cmd_overnight(update, context) -> None:  # pragma: no cover
             data = r.json()
             end_state = data.get("end_state")
             if isinstance(end_state, dict):
-                await _reply(update, format_overnight_summary(end_state, run_name=run_name, token=state.token), token=state.token)
+                summary = format_overnight_summary(end_state, run_name=run_name, token=state.token)
+                await _reply(update, summary, token=state.token)
             else:
-                await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {data.get('status', 'idle')}", token=state.token)
+                status = data.get("status", "idle")
+                await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {status}", token=state.token)
             return
         objective = " ".join(args).strip()
         r = await state.client._c().post(
@@ -240,9 +242,11 @@ async def cmd_overnight(update, context) -> None:  # pragma: no cover
         run_name = str(data.get("run_name") or "nightly")
         end_state = data.get("end_state")
         if isinstance(end_state, dict):
-            await _reply(update, format_overnight_summary(end_state, run_name=run_name, token=state.token), token=state.token)
+            summary = format_overnight_summary(end_state, run_name=run_name, token=state.token)
+            await _reply(update, summary, token=state.token)
         else:
-            await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {data.get('status', 'started')}", token=state.token)
+            status = data.get("status", "started")
+            await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {status}", token=state.token)
     except Exception as exc:
         await _reply(update, f"Overnight error: {exc}", token=state.token)
 
