@@ -389,6 +389,27 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         # Extra critique lenses layered on top of the preset's.
         "focus": [],
     },
+    # Hands-off (overnight) container (s20): when a run is outside CLK's
+    # Docker container, orchestration/sandbox_launcher.py re-executes it in
+    # the CLK image. The launcher mounts only the target worktree at /work.
+    "overnight": {
+        "container": {
+            # The CLK image to re-execute into (built from the Dockerfile).
+            "image": "clk",
+            # Resource caps applied to the container.
+            "memory": "4g",
+            "cpus": 2,
+            "pids": 512,
+            # Provider variables passed by NAME only (--env NAME); the values
+            # stay in the host environment and never reach the command line.
+            "env_names": [],
+            # Optional network allowlist. When set, a user-defined network is
+            # used (see docs/CONFIGURATION.md, "Overnight container"); when
+            # null, the normal bridge is used and the docs carry a warning.
+            "allow_hosts": None,
+            "network": "clk-overnight",
+        }
+    },
 }
 
 DEFAULT_PROVIDERS: Dict[str, Any] = {

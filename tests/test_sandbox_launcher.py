@@ -103,3 +103,70 @@ def test_launch_prints_and_runs_the_command(tmp_path) -> None:
 def test_resolve_image_default_and_config() -> None:
     assert resolve_image({}) == "clk"
     assert resolve_image(_cfg(image="clk:nightly")) == "clk:nightly"
+
+
+def test_env_names_from_config() -> None:
+    cmd = build_docker_command(_cfg(env_names=["ANTHROPIC_API_KEY"]), "/tmp/wt", None, ["clk", "overnight"])
+    assert _values(cmd, "--env") == ["ANTHROPIC_API_KEY"]
+
+
+def test_omitted_env_names_reads_config() -> None:
+    cmd = build_docker_command(_cfg(env_names=["ANTHROPIC_API_KEY"]), "/tmp/wt")
+    assert _values(cmd, "--env") == ["ANTHROPIC_API_KEY"]
+
+
+def test_explicit_empty_list_overrides_config() -> None:
+    cmd = build_docker_command(_cfg(env_names=["ANTHROPIC_API_KEY"]), "/tmp/wt", [], ["clk"])
+    assert _values(cmd, "--env") == []
+
+
+def test_env_names_reject_a_value_on_the_command_line() -> None:
+    with pytest.raises(SandboxLauncherError):
+        build_docker_command(_cfg(), "/tmp/wt", ["KEY=secret"], ["clk", "overnight"])
+
+
+def test_rejection_does_not_echo_the_value() -> None:
+    for names, sentinel in ((["KEY=secret"], "secret"), (["BAD NAME"], "BAD NAME")):
+        with pytest.raises(SandboxLauncherError) as exc:
+            build_docker_command(_cfg(), "/tmp/wt", names, ["clk"])
+        assert sentinel not in str(exc.value)
+    with pytest.raises(SandboxLauncherError) as exc:
+        build_docker_command(_cfg(env_names=["KEY=secret"]), "/tmp/wt", None, ["clk"])
+    assert "secret" not in str(exc.value)
+
+
+def test_scalar_string_is_rejected_not_iterated() -> None:
+    with pytest.raises(SandboxLauncherError):
+        build_docker_command(_cfg(), "/tmp/wt", "ABC", ["clk", "overnight"])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("names", [["ABC", None], ["ABC", True], ["ABC", 7]])
+def test_non_string_items_are_rejected(names: list) -> None:
+    with pytest.raises(SandboxLauncherError):
+        build_docker_command(_cfg(), "/tmp/wt", names, ["clk", "overnight"])
+
+
+def test_malformed_names_fail_before_the_runner() -> None:
+    runner = FakeRunner()
+    with pytest.raises(SandboxLauncherError):
+        launch(runner, _cfg(env_names=["KEY=secret"]), "/tmp/wt", None, ["clk"])
+    assert runner.commands == []
+
+
+def test_trailing_newline_name_is_rejected() -> None:
+    with pytest.raises(SandboxLauncherError):
+        build_docker_command(_cfg(), "/tmp/wt", ["ABC\n"], ["clk", "overnight"])
+
+
+@pytest.mark.parametrize("name", ["1BAD", "BAD NAME", "BAD-NAME", ""])
+def test_env_names_reject_invalid_names(name: str) -> None:
+    with pytest.raises(SandboxLauncherError):
+        build_docker_command(_cfg(), "/tmp/wt", [name], ["clk", "overnight"])
+
+
+@pytest.mark.parametrize("bad", ["", False, 0, {}])
+def test_malformed_configured_env_names_are_rejected(bad: Any) -> None:
+    runner = FakeRunner()
+    with pytest.raises(SandboxLauncherError):
+        launch(runner, _cfg(env_names=bad), "/tmp/wt", None, ["clk"])
+    assert runner.commands == []
