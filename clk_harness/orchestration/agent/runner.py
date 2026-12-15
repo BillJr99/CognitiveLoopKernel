@@ -870,7 +870,7 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
         )
         prompt = self.render_prompt(agent, sample_objective, {"phase": "consensus_sample", "agent": agent_name})
         started = datetime.now().isoformat(timespec="seconds")
-        run_id = f"{started.replace(':','-')}-{label}"
+        run_id = make_run_id(started, label)
         timeout_s = int((self.clk_cfg.get("provider_timeout_s") or 300))
         no_output_timeout_s = int((self.clk_cfg.get("provider_no_output_timeout_s") or 0))
 
@@ -927,7 +927,7 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
             response=resp,
             started_at=started,
             finished_at=finished,
-            run_id=make_run_id(started, label),
+            run_id=run_id,
         )
         self._record(arun, prompt, provider.describe())
         if self.observer is not None:
