@@ -124,6 +124,10 @@ def clk_project(tmp_path: Path) -> Path:
     """
     proj = tmp_path / "proj"
     proj.mkdir()
+    # The harness git-inits and commits, so these tests need git on PATH.
+    # bill-precheck runs clk in python:3.11-slim, which has no git.
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
     # Provide a local git identity so commits don't fail in CI / containers
     # that lack a global config.
     subprocess.run(["git", "init", "-q"], cwd=str(proj), check=False)
