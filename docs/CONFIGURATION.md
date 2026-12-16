@@ -182,7 +182,8 @@ Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks
 Claude, Codex and Gemini on PATH, then configured API variables, then local
 Ollama. When an API fallback exists, CLK checks Claude and Codex login
 status and checks whether Gemini can print its version. Each check has
-three seconds. A failed check skips that candidate. A version check cannot
+three seconds. A failed check skips that candidate. CLK skips Claude
+when its status reports only API key authentication. A version check cannot
 confirm a Gemini login. CLK makes no model request during these checks.
 
 For an API fallback, the project records the variable name in
@@ -190,8 +191,10 @@ For an API fallback, the project records the variable name in
 environment files and allow `.env.example`. Git continues tracking files
 already committed.
 
-Saving YAML keeps the supplied mapping order and collects comments at the
-top of the file. Quoted values containing a hash remain data.
+Saving YAML keeps the supplied mapping order and places section and inline
+comments above their keys. Quoted values containing a hash remain data.
+If the YAML scanner cannot read the old file, saving replaces it with the
+validated settings and drops the old comments.
 
 ## Customization
 

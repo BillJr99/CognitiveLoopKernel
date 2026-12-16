@@ -10,6 +10,7 @@ written by CLK.
 from __future__ import annotations
 
 import copy
+import json
 import math as _math
 import os
 import re
@@ -164,23 +165,59 @@ def write_starter(path: Path) -> bool:
     return True
 
 
+def _yaml_notes(source: str) -> tuple[dict[tuple[str, ...], int], list[tuple[int, str]]]:
+    """Index mapping keys and comments outside quoted and block scalars."""
+    keys: dict[tuple[str, ...], int] = {}
+    notes = []
+    parents: list[tuple[int, str]] = []
+    end = 0
+    key = False
+    for token in yaml.scan(source):
+        mark = token.start_mark
+        for line in source[end:mark.index].splitlines(keepends=True):
+            if line.lstrip().startswith("#"):
+                notes.append((source.count("\n", 0, end), line.strip()))
+            end += len(line)
+        if key and isinstance(token, yaml.tokens.ScalarToken):
+            while parents and parents[-1][0] >= mark.column:
+                parents.pop()
+            parents.append((mark.column, token.value))
+            keys[tuple(name for _, name in parents)] = mark.line
+        key = isinstance(token, yaml.tokens.KeyToken)
+        end = token.end_mark.index
+    return keys, notes
+
+
+def _restore_notes(source: str, text: str) -> str:
+    try:
+        old, notes = _yaml_notes(source)
+    except yaml.YAMLError:
+        # An explicit save can repair a file with an unfinished scalar.
+        return text
+    if not notes:
+        return text
+    new, _ = _yaml_notes(text)
+    lines = text.splitlines(keepends=True)
+    before: dict[int, list[str]] = {}
+    for line, note in notes:
+        # Inline notes belong to this key, standalone notes to the next one.
+        path = next((path for path, row in old.items() if row >= line), ())
+        row = new.get(path, 0)
+        indent = len(lines[row]) - len(lines[row].lstrip())
+        before.setdefault(row, []).append(" " * indent + note + "\n")
+    for row in sorted(before, reverse=True):
+        lines[row:row] = before[row]
+    return "".join(lines)
+
+
 def save_config(path: Path, data: Mapping[str, Any]) -> None:
     target = Path(path)
     _check_no_literals(dict(data), "", target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    # PyYAML discards comments. Keep comments between tokens as a header,
-    # without mistaking hashes inside quoted or multiline values for notes.
-    comments = []
-    if target.is_file():
-        source = target.read_text(encoding="utf-8")
-        end = 0
-        for token in yaml.scan(source):
-            for line in source[end:token.start_mark.index].splitlines():
-                if line.lstrip().startswith("#"):
-                    comments.append(line.lstrip() + "\n")
-            end = token.end_mark.index
     text = yaml.safe_dump(dict(data), sort_keys=False)
-    target.write_text("".join(comments) + text, encoding="utf-8")
+    if target.is_file():
+        text = _restore_notes(target.read_text(encoding="utf-8"), text)
+    target.write_text(text, encoding="utf-8")
 
 
 def _ollama_reachable(url: str) -> bool:
@@ -213,19 +250,30 @@ def detect_provider_choice(
         binary = which(cli)
         if not binary:
             continue
-        # Check login only when there is an API alternative. Never capture
-        # provider output or start a session during discovery.
+        # Check login only when there is an API alternative. Discard status
+        # output after checking whether Claude has an independent login.
         if fallback:
             args = {"claude": ["auth", "status"], "codex": ["login", "status"]}.get(name, ["--version"])
             try:
                 result = subprocess.run(
-                    [binary, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    [binary, *args], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if name == "claude" else subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, timeout=3, check=False,
                 )
             except (OSError, subprocess.TimeoutExpired):
                 continue
             if result.returncode:
                 continue
+            if name == "claude":
+                try:
+                    status = json.loads(result.stdout)
+                except ValueError:
+                    continue
+                if not isinstance(status, dict) or status.get("loggedIn") is not True:
+                    continue
+                method = str(status.get("authMethod", "")).lower().replace("-", "_")
+                if method in {"api_key", "apikey"} or (not method and status.get("apiKeySource")):
+                    continue
         return name, None
     if fallback:
         return fallback

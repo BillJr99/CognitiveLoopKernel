@@ -48,6 +48,16 @@ def initialized_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def workspace(tmp_path: Path, initialized_template: Path) -> Path:
     # Copy mutable files, preserving the interpreter links inside the venv.
     shutil.copytree(initialized_template, tmp_path, dirs_exist_ok=True, symlinks=True)
+    # Console scripts and activation scripts embed the original absolute path.
+    venv = Path(".clk/venv")
+    old = os.fsencode(initialized_template / venv)
+    new = os.fsencode(tmp_path / venv)
+    for script in (tmp_path / venv / "bin").glob("*"):
+        if script.is_symlink() or not script.is_file():
+            continue
+        content = script.read_bytes()
+        if old in content and b"\0" not in content:
+            script.write_bytes(content.replace(old, new))
     return tmp_path
 
 
