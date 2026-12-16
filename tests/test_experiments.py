@@ -1,6 +1,5 @@
 """Tests for the experiment tracking API."""
 
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -275,7 +274,7 @@ def test_checkout_unregistered_directory_does_not_detach_the_project(
 
     before = api._run_git(["symbolic-ref", "--short", "HEAD"], cwd=tmp_path)
 
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(RuntimeError):
         api.checkout(exp.n)
 
     after = api._run_git(["symbolic-ref", "--short", "HEAD"], cwd=tmp_path)

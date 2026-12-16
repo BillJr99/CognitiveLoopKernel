@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -236,15 +235,18 @@ class ExperimentsAPI:
 
         # Detach so this does not collide with the experiment's own
         # worktree, which already has the branch checked out.
-        if detached_path.is_dir() and self._is_registered_worktree(detached_path):
+        if detached_path.is_dir():
+            if not self._is_registered_worktree(detached_path):
+                # A plain directory has no worktree metadata, so ``git checkout``
+                # inside it walks up, finds the enclosing project and detaches its
+                # main checkout. Refuse rather than touch it; a caller who wants a
+                # fresh view removes the directory first.
+                raise RuntimeError(
+                    f"Not a registered worktree of this project: {detached_path}"
+                )
             # Reuse a view Git registered as a worktree of this project.
             self._run_git(["checkout", "--detach", branch_name], cwd=detached_path)
         else:
-            # A plain directory has no worktree metadata, so Git would walk up,
-            # find the enclosing project and detach its main checkout. Create
-            # the view properly instead (``worktree add`` needs an absent path).
-            if detached_path.is_dir():
-                shutil.rmtree(detached_path)
             self._run_git(
                 ["worktree", "add", "--detach", str(detached_path), branch_name]
             )
@@ -253,20 +255,26 @@ class ExperimentsAPI:
         return detached_path
 
     def _is_registered_worktree(self, path: Path) -> bool:
-        """True when ``path`` is a worktree Git itself registered for this project.
+        """True only when Git records ``path`` itself as a worktree of this project.
 
-        ``git checkout`` run inside a plain directory walks up to the enclosing
-        repository; checking the administrative record first keeps a stray folder
-        from detaching the project's main checkout.
+        Two conditions, both checked against Git's own records: ``path`` resolves
+        to a top level (so a directory inside the project is not mistaken for it)
+        and that resolved path is one Git lists in ``worktree list``. A directory
+        inside the main checkout fails the second test, because Git lists the
+        project root there and not the subdirectory.
         """
         try:
-            root = self._run_git(["rev-parse", "--show-toplevel"], cwd=path).strip()
+            root = Path(
+                self._run_git(["rev-parse", "--show-toplevel"], cwd=path).strip()
+            ).resolve()
         except subprocess.CalledProcessError:
+            return False
+        if root != Path(path).resolve():
             return False
         listing = self._run_git(["worktree", "list", "--porcelain"])
         for entry in listing.split("worktree ")[1:]:
             recorded = entry.splitlines()[0].strip()
-            if Path(recorded) == Path(root):
+            if Path(recorded).resolve() == root:
                 return True
         return False
 
@@ -302,7 +310,7 @@ class ExperimentsAPI:
                     # string) carries no fields; skipping it keeps later outcomes
                     # readable instead of raising AttributeError on ``record.get``.
                     if not isinstance(record, dict):
-                        log(f"Skipping non-object experiments.jsonl line: {line}")
+                        log("Skipping a non-object experiments.jsonl line")
                         continue
                     # Start records carry no score; use the outcome record.
                     if record.get("n") == n and "score" in record:
