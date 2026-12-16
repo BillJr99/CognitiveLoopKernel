@@ -19,6 +19,7 @@ import contextlib
 import os
 import re
 import signal
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -239,9 +240,14 @@ class InterruptHandler:
         self._force = False
         self._pgids: List[int] = []
         self._pgid_procs: Dict[int, Any] = {}
+        # The watcher thread prunes and kills while the main thread notes and forgets; one lock
+        # keeps those compound sequences from interleaving (M1, review of 6dc356282f32).
+        self._lock = threading.RLock()
         self._kill_pg = kill_pg or self._default_kill_pg
         self._pgid_alive = pgid_alive or self._default_pgid_alive
         self.stop_file = Path(stop_file) if stop_file is not None else None
+        self._watch_stop: Optional[threading.Event] = None
+        self._watch_thread: Optional[threading.Thread] = None
 
     @staticmethod
     def _default_kill_pg(pgid: int) -> None:
@@ -281,29 +287,32 @@ class InterruptHandler:
 
     def note_pgid(self, pgid: int, proc: Any = None) -> None:
         """Remember a provider process group (and optional Popen handle) to kill on force-stop."""
-        if pgid not in self._pgids:
-            self._pgids.append(pgid)
-        if proc is not None:
-            self._pgid_procs[pgid] = proc
+        with self._lock:
+            if pgid not in self._pgids:
+                self._pgids.append(pgid)
+            if proc is not None:
+                self._pgid_procs[pgid] = proc
 
     def forget_pgid(self, pgid: int) -> None:
         """Drop a group only once no live members remain in that session/group."""
-        if self._pgid_alive(pgid):
-            return
-        if pgid in self._pgids:
-            self._pgids.remove(pgid)
-        self._pgid_procs.pop(pgid, None)
+        with self._lock:
+            if self._pgid_alive(pgid):
+                return
+            if pgid in self._pgids:
+                self._pgids.remove(pgid)
+            self._pgid_procs.pop(pgid, None)
 
     def _prune_exited_pgids(self) -> None:
         """Drop any tracked process whose leader exited and whose session/group is now empty."""
-        for pgid, proc in list(self._pgid_procs.items()):
-            try:
-                if proc.poll() is not None and not self._pgid_alive(pgid):
-                    if pgid in self._pgids:
-                        self._pgids.remove(pgid)
-                    self._pgid_procs.pop(pgid, None)
-            except Exception:
-                continue
+        with self._lock:
+            for pgid, proc in list(self._pgid_procs.items()):
+                try:
+                    if proc.poll() is not None and not self._pgid_alive(pgid):
+                        if pgid in self._pgids:
+                            self._pgids.remove(pgid)
+                        self._pgid_procs.pop(pgid, None)
+                except Exception:
+                    continue
 
     @property
     def force_requested(self) -> bool:
@@ -317,26 +326,71 @@ class InterruptHandler:
             self.graceful = True
             logger.info("overnight: interrupt received; finishing the current iteration")
             return "graceful"
-        self._force = True
-        self._prune_exited_pgids()
-        for pgid in list(self._pgids):
-            try:
-                self._kill_pg(pgid)
-            except Exception as exc:  # keep killing the rest; run still ends
-                logger.warning("overnight: force-stop kill of pgid %d failed: %s", pgid, exc)
+        self._force_kill()
         raise OvernightForceStop("second interrupt; force-stopped")
+
+    def _force_kill(self) -> None:
+        """Mark the run force-stopped and kill every tracked provider group."""
+        with self._lock:
+            self._force = True
+            self._prune_exited_pgids()
+            for pgid in list(self._pgids):
+                try:
+                    self._kill_pg(pgid)
+                except Exception as exc:  # keep killing the rest; run still ends
+                    logger.warning("overnight: force-stop kill of pgid %d failed: %s", pgid, exc)
+
+    def start_watching(self) -> None:
+        """Watch the STOP file during a run; a force marker kills the in-flight provider.
+
+        ``poll`` is checked between iterations, so a provider blocked mid-iteration would
+        otherwise run on after a force request. This daemon thread closes that gap.
+        """
+        if self._watch_thread is not None:
+            return
+        stop = threading.Event()
+        self._watch_stop = stop
+        self._watch_thread = threading.Thread(target=self._watch, args=(stop,), daemon=True)
+        self._watch_thread.start()
+
+    def stop_watching(self) -> None:
+        """Stop the force monitor; safe to call when it was never started."""
+        stop = self._watch_stop
+        thread = self._watch_thread
+        self._watch_stop = None
+        self._watch_thread = None
+        if stop is not None:
+            stop.set()
+        if thread is not None:
+            thread.join(timeout=2)
+
+    def _watch(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            if self.poll() == "force":
+                # Keep watching after the kill: a provider spawned after a marker that arrived
+                # before any group was noted must still be stopped (M2, review of 6dc356282f32).
+                self._force_kill()
+            stop.wait(0.5)
+
+    def _read_stop_file(self) -> Optional[str]:
+        if self.stop_file is None:
+            return None
+        try:
+            if self.stop_file.exists():
+                marker = self.stop_file.read_text(encoding="utf-8").strip().lower()
+                return "force" if marker.startswith("force") else "graceful"
+        except OSError as exc:
+            logger.warning("overnight: cannot read STOP file: %s", exc)
+        return None
 
     def poll(self) -> Optional[str]:
         """'force' / 'graceful' / None from flags and the STOP file."""
         self._prune_exited_pgids()
         if self._force:
             return "force"
+        file_stop = self._read_stop_file()
+        if file_stop == "force":
+            return "force"
         if self.graceful:
             return "graceful"
-        if self.stop_file is not None:
-            try:
-                if self.stop_file.exists():
-                    return "graceful"
-            except OSError as exc:
-                logger.warning("overnight: cannot stat STOP file: %s", exc)
-        return None
+        return file_stop

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import uuid
 import venv
 from datetime import datetime
 from pathlib import Path
@@ -299,16 +300,13 @@ def _capture_idea(paths: Paths, statement: str, title: Optional[str] = None) -> 
         "captured_at": datetime.now().isoformat(timespec="seconds"),
         "tags": [],
     }
-    save_json(paths.state / "idea.json", payload)
+    save_json(paths.state / "idea.json", payload, raise_on_error=True)
     brief_path = paths.state / "system_brief.md"
-    try:
-        brief_path.write_text(
-            f"# System brief\n\n**Title:** {title}\n\n## Idea\n{statement}\n\n"
-            f"## Captured at\n{payload['captured_at']}\n",
-            encoding="utf-8",
-        )
-    except Exception as exc:
-        log_exception("cli._capture_idea.brief", exc)
+    brief_path.write_text(
+        f"# System brief\n\n**Title:** {title}\n\n## Idea\n{statement}\n\n"
+        f"## Captured at\n{payload['captured_at']}\n",
+        encoding="utf-8",
+    )
     return title
 
 
@@ -519,7 +517,7 @@ def cmd_idea(args: argparse.Namespace) -> int:
         "captured_at": datetime.now().isoformat(timespec="seconds"),
         "tags": args.tag or [],
     }
-    save_json(paths.state / "idea.json", payload)
+    save_json(paths.state / "idea.json", payload, raise_on_error=True)
 
     brief_path = paths.state / "system_brief.md"
     brief = textwrap.dedent(
@@ -706,6 +704,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 2
     if not getattr(args, "once", False):
+        wf_name = getattr(args, "workflow", None)
+        if wf_name:
+            wf_path = project_paths().workflows / f"{wf_name}.yaml"
+            if not wf_path.exists():
+                print(f"workflow not found: {wf_path}", file=sys.stderr)
+                return 2
         return _drive_mission(args, log_label="run", objective=None)
 
     paths = project_paths()
@@ -749,6 +753,177 @@ def cmd_mission(args: argparse.Namespace) -> int:
         except Exception as exc:
             log_exception("cli.cmd_mission.capture_idea", exc)
     return _drive_mission(args, log_label="mission", objective=objective)
+
+
+def build_overnight_argv(args: argparse.Namespace) -> List[str]:
+    """Reconstruct the ``clk overnight`` argv for container re-execution."""
+    argv: List[str] = ["clk", "overnight"]
+    objective = getattr(args, "objective", None)
+    if objective:
+        argv.append(str(objective))
+    if getattr(args, "max_iterations", None) is not None:
+        argv += ["--max-iterations", str(args.max_iterations)]
+    if getattr(args, "max_tokens", None) is not None:
+        argv += ["--max-tokens", str(args.max_tokens)]
+    if getattr(args, "max_hours", None) is not None:
+        argv += ["--max-hours", str(args.max_hours)]
+    if getattr(args, "worktree", False):
+        argv.append("--worktree")
+    if getattr(args, "push", False):
+        argv.append("--push")
+    if getattr(args, "resume", None):
+        argv += ["--resume", str(args.resume)]
+    run_name = getattr(args, "run_name", None)
+    if run_name and run_name != "nightly":
+        argv += ["--run-name", str(run_name)]
+    run_id = getattr(args, "run_id", None)
+    if run_id:
+        argv += ["--run-id", str(run_id)]
+    return argv
+
+
+def cmd_overnight(args: argparse.Namespace) -> int:
+    """Hands-off overnight loop; re-executes inside CLK's Docker container by default."""
+    from .orchestration import sandbox, sandbox_launcher
+    from .orchestration.overnight import (
+        OvernightAlreadyRunningError,
+        OvernightConfig,
+        OvernightError,
+        OvernightRun,
+        clear_active_run,
+        require_reservation,
+        run_serialized_start,
+        validate_run_name,
+    )
+    from .utils.activity_log import log_event
+
+    paths = project_paths()
+    if not _ensure_initialized(paths):
+        return 2
+
+    cfg = load_clk_config(paths)
+    objective = (getattr(args, "objective", None) or "").strip()
+    resume = getattr(args, "resume", None)
+    if not objective and not resume:
+        print("overnight: provide an objective or --resume BRANCH", file=sys.stderr)
+        return 2
+
+    allow_unsandboxed = bool(getattr(args, "allow_unsandboxed", False)) or (
+        os.environ.get(sandbox.OVERRIDE_ENV) == "1"
+    )
+    try:
+        run_name = validate_run_name(str(getattr(args, "run_name", None) or "nightly"))
+    except OvernightError as exc:
+        print(f"overnight: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "worktree", False) or getattr(args, "push", False):
+        print("overnight: --worktree and --push are not supported yet", file=sys.stderr)
+        return 2
+
+    existing_run_id = str(getattr(args, "run_id", None) or "").strip()
+
+    if not sandbox.in_container() and not allow_unsandboxed:
+        run_id = existing_run_id or uuid.uuid4().hex
+        argv = build_overnight_argv(args)
+        if not existing_run_id:
+            argv += ["--run-id", run_id]
+        log_path = paths.logs / f"overnight-{run_name}.log"
+        try:
+            def _launch_docker() -> object:
+                return sandbox_launcher.launch_background(
+                    sandbox_launcher.docker_runner_background,
+                    cfg,
+                    str(paths.root),
+                    argv=argv,
+                    log_path=str(log_path),
+                )
+
+            handle = run_serialized_start(paths, run_name, run_id, _launch_docker)
+            log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
+            print(f"overnight started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}", file=sys.stderr)
+        except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
+            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            print(
+                f"overnight refused outside container: {exc} "
+                f"(pass {sandbox.OVERRIDE_FLAG} to override)",
+                file=sys.stderr,
+            )
+            return 2
+        return 0
+
+    try:
+        sandbox.require_container(allow_override=allow_unsandboxed)
+    except sandbox.SandboxRefused as exc:
+        log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+        print(f"overnight refused: {exc}", file=sys.stderr)
+        return 2
+
+    init_log_file(paths.logs, f"overnight-{run_name}")
+    # Reserve the run before touching idea.json, system_brief.md or STOP. A child started by a
+    # parent (--run-id) must match the parent's reservation; a direct start makes its own.
+    run_id = existing_run_id or uuid.uuid4().hex
+    try:
+        if existing_run_id:
+            require_reservation(paths, run_name, run_id)
+        else:
+            run_serialized_start(paths, run_name, run_id, lambda: None)
+    except OvernightError as exc:
+        log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+        print(f"overnight refused: {exc}", file=sys.stderr)
+        close_log()
+        return 2
+    try:
+        if objective:
+            try:
+                _capture_idea(paths, objective)
+            except Exception as exc:
+                log_exception("cli.cmd_overnight.capture_idea", exc)
+                log_event(paths, "overnight_aborted", run_name=run_name, reason=f"failed to capture idea: {exc}")
+                print(f"overnight failed: could not capture objective: {exc}", file=sys.stderr)
+                close_log()
+                return 2
+        runner = _make_runner(paths)
+        evaluator = _make_evaluator(paths)
+        ov_cfg = OvernightConfig(
+            run_name=run_name,
+            run_id=run_id,
+            branch=resume or None,
+            max_iterations=int(args.max_iterations) if getattr(args, "max_iterations", None) is not None else 20,
+            max_tokens=int(args.max_tokens) if getattr(args, "max_tokens", None) is not None else 200_000,
+            max_hours=float(args.max_hours) if getattr(args, "max_hours", None) is not None else 8.0,
+            allow_unsandboxed=allow_unsandboxed,
+        )
+        log_event(
+            paths,
+            "overnight_started",
+            run_name=run_name,
+            objective=objective,
+            containerized=sandbox.in_container(),
+        )
+        try:
+            run = OvernightRun(paths, ov_cfg, runner=runner, evaluator=evaluator)
+            result = run.run()
+        except (OvernightError, sandbox.SandboxRefused) as exc:
+            log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+            print(f"overnight failed: {exc}", file=sys.stderr)
+            close_log()
+            return 2
+    finally:
+        clear_active_run(paths, run_name, run_id)
+    log_event(
+        paths,
+        "overnight_completed" if result.status == "complete" else "overnight_aborted",
+        run_name=run_name,
+        status=result.status,
+        reason=result.reason,
+        branch=result.branch,
+        iterations=result.iterations,
+        tokens=result.tokens,
+    )
+    print(run.summary())
+    close_log()
+    return 0 if result.status == "complete" else 1
 
 
 def cmd_loop(args: argparse.Namespace) -> int:
@@ -1317,6 +1492,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_mission.add_argument("--max-cycles", type=int, help="Override mission.max_total_cycles.")
     p_mission.add_argument("--dry-run", action="store_true")
     p_mission.set_defaults(func=cmd_mission)
+
+    p_overnight = sub.add_parser(
+        "overnight",
+        parents=[_g],
+        help="Run a hands-off overnight loop inside CLK's container.",
+    )
+    p_overnight.add_argument("objective", nargs="?", help="The overnight objective (optional with --resume).")
+    p_overnight.add_argument("--max-iterations", type=int, help="Maximum overnight iterations.")
+    p_overnight.add_argument("--max-tokens", type=int, help="Maximum total tokens for the overnight run.")
+    p_overnight.add_argument("--max-hours", type=float, help="Maximum wall-clock hours for the overnight run.")
+    p_overnight.add_argument("--worktree", action="store_true", help="Run inside an isolated crew worktree.")
+    p_overnight.add_argument("--push", action="store_true", help="Push the overnight branch when finished.")
+    p_overnight.add_argument("--resume", metavar="BRANCH", help="Resume an existing overnight branch.")
+    p_overnight.add_argument("--run-name", default="nightly", help="Overnight run name (default: nightly).")
+    p_overnight.add_argument(
+        "--run-id", default="", help="Correlate this run with its end-state.json.")
+    p_overnight.add_argument(
+        "--i-know-this-is-unsandboxed",
+        action="store_true",
+        dest="allow_unsandboxed",
+        help="Allow running outside CLK's Docker container.",
+    )
+    p_overnight.set_defaults(func=cmd_overnight)
 
     p_loop = sub.add_parser("loop", help="Run a Ralph or autoresearch loop.", parents=[_g])
     p_loop.add_argument("--mode", choices=["ralph", "autoresearch"], default="ralph")

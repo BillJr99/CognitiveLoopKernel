@@ -151,7 +151,13 @@ def load_json(path: Path, default: Optional[Dict[str, Any]] = None) -> Dict[str,
         return dict(default or {})
 
 
-def save_json(path: Path, data: Dict[str, Any], *, backup: bool = True) -> None:
+def save_json(
+    path: Path,
+    data: Dict[str, Any],
+    *,
+    backup: bool = True,
+    raise_on_error: bool = False,
+) -> None:
     """Atomically write JSON to ``path``.
 
     Writes to a sibling tempfile, fsyncs, rotates the previous file to
@@ -182,6 +188,8 @@ def save_json(path: Path, data: Dict[str, Any], *, backup: bool = True) -> None:
     except Exception as exc:
         print(f"[config.save_json] failed to write {path}: {exc}", file=sys.stderr)
         traceback.print_exc()
+        if raise_on_error:
+            raise
 
 
 # Default config payloads -----------------------------------------------------

@@ -217,15 +217,18 @@ ordering without writing files or committing.
 
 ## Overnight force-stop
 
-On a second `SIGINT`, overnight mode force-stops tracked provider process groups by numeric session/group ID; once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
+On a second `SIGINT`, or on a `force` marker in the run's `STOP` file (the REST stop endpoint's `force` flag), overnight mode force-stops tracked provider process groups by numeric session/group ID. A monitor thread watches the file during the run, so a blocked provider is killed at once rather than after its iteration. Once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
 
 ## Overnight container
 
 Overnight (hands-off) mode may only run live inside CLK's Docker container
 (`clk_harness/orchestration/sandbox.py`). When `clk overnight` starts outside
 it, `clk_harness/orchestration/sandbox_launcher.py` re-executes the same
-command inside the CLK image through one injectable docker runner. The
-launcher prints the exact command (env names only) before running it.
+command inside the CLK image through one injectable docker runner, in the
+background (`launch_background`), so the CLI, REST route and TUI return
+promptly while the container runs. The launcher prints the exact command
+(env names only) and the log path before starting it. `--worktree` and
+`--push` are rejected with exit code 2 until they are implemented.
 
 Defaults in `.clk/config/clk.config.json`:
 

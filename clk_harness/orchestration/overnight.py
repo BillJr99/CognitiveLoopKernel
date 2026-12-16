@@ -18,14 +18,24 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import re
 import signal
 import subprocess
+import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, Iterator, List, Optional, TypeVar, cast
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from ..config import Paths
 from ..log import get_logger
@@ -55,10 +65,166 @@ RUNS_DIRNAME = "overnight"
 NOTES_FILE = "notes.md"
 #: Machine-readable sidecar written at the end of every run.
 END_STATE_FILE = "end-state.json"
+#: Active-run marker holding the current run_id while a run is in flight.
+ACTIVE_RUN_FILE = "ACTIVE"
+#: Advisory lock file serializing same-name starts across processes.
+START_LOCK_FILE = ".start.lock"
+#: A run name is one path segment: no ``..``, no separators, 1-64 characters.
+SAFE_RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+_T = TypeVar("_T")
+_START_LOCKS_GUARD = threading.Lock()
+_START_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def validate_run_name(run_name: str) -> str:
+    """Return a safe overnight run name, or raise :class:`OvernightError`.
+
+    Every surface that builds a run directory or log path from a name goes
+    through here, so ``..`` and separators can never escape ``state`` or
+    ``logs``.
+    """
+    name = (run_name or "nightly").strip()
+    if not SAFE_RUN_NAME.fullmatch(name) or ".." in name:
+        raise OvernightError(f"invalid overnight run_name: {run_name!r}")
+    return name
 
 
 class OvernightError(Exception):
     """The overnight run refuses to start or continue."""
+
+
+class OvernightAlreadyRunningError(OvernightError):
+    """Another overnight run with the same name is still active."""
+
+
+@contextlib.contextmanager
+def _overnight_start_lock(run_dir: Path) -> Iterator[None]:
+    """Serialize same-name starts both in-process and across processes."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    key = str(run_dir.resolve())
+    with _START_LOCKS_GUARD:
+        tlock = _START_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _START_LOCKS[key] = tlock
+    with tlock:
+        lock_file = run_dir / START_LOCK_FILE
+        with lock_file.open("a+", encoding="utf-8") as fh:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def get_active_run_id(paths: Paths, run_name: str) -> Optional[str]:
+    """Return the active run_id for ``run_name``, or ``None`` if idle/finished."""
+    run_dir = paths.state / RUNS_DIRNAME / run_name
+    active_path = run_dir / ACTIVE_RUN_FILE
+    try:
+        active_id = active_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not active_id:
+        return None
+    end_state = load_end_state(paths, run_name)
+    if end_state and str(end_state.get("run_id") or "").strip() == active_id:
+        return None
+    return active_id
+
+
+def clear_active_run(paths: Paths, run_name: str, run_id: str = "") -> None:
+    """Clear ``ACTIVE`` for ``run_name`` when it belongs to ``run_id``."""
+    run_dir = paths.state / RUNS_DIRNAME / run_name
+    active_path = run_dir / ACTIVE_RUN_FILE
+    if not active_path.exists():
+        return
+    with _overnight_start_lock(run_dir):
+        try:
+            current = active_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not run_id or current == run_id:
+            try:
+                active_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def run_serialized_start(
+    paths: Paths,
+    run_name: str,
+    run_id: str,
+    launch: Callable[[], _T],
+) -> _T:
+    """Serialize same-name starts, reject overlaps, and retire a stale STOP only on success.
+
+    If a previous run is still active, raises :class:`OvernightAlreadyRunningError`
+    without touching ``STOP``. Otherwise moves any stale ``STOP`` aside, writes
+    ``ACTIVE`` and then calls ``launch``; if either raises, ``ACTIVE`` is rolled
+    back and the previous ``STOP`` is restored (unless a newer ``STOP`` was written).
+    """
+    run_dir = paths.state / RUNS_DIRNAME / run_name
+    stop_path = run_dir / "STOP"
+    retiring_path = run_dir / f".STOP.retiring.{run_id}"
+    with _overnight_start_lock(run_dir):
+        active_id = get_active_run_id(paths, run_name)
+        if active_id is not None:
+            raise OvernightAlreadyRunningError(
+                f"overnight run '{run_name}' is already active (run_id={active_id})"
+            )
+        active_path = run_dir / ACTIVE_RUN_FILE
+        moved_stop = False
+        try:
+            os.replace(str(stop_path), str(retiring_path))
+            moved_stop = True
+        except FileNotFoundError:
+            pass
+
+        def _restore_stop() -> None:
+            if moved_stop and retiring_path.exists() and not stop_path.exists():
+                try:
+                    os.replace(str(retiring_path), str(stop_path))
+                except OSError:
+                    pass
+
+        # Publish the reservation before launching so a fast worker's cleanup finds it.
+        try:
+            active_path.write_text(f"{run_id}\n", encoding="utf-8")
+        except BaseException:
+            active_path.unlink(missing_ok=True)
+            _restore_stop()
+            raise
+        try:
+            result = launch()
+        except BaseException:
+            try:
+                if active_path.read_text(encoding="utf-8").strip() == run_id:
+                    active_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _restore_stop()
+            raise
+        if moved_stop:
+            try:
+                retiring_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return result
+
+
+def require_reservation(paths: Paths, run_name: str, run_id: str) -> None:
+    """Admit a child start only when its parent reserved exactly ``run_id``."""
+    run_dir = paths.state / RUNS_DIRNAME / run_name
+    with _overnight_start_lock(run_dir):
+        active_id = get_active_run_id(paths, run_name)
+    if active_id != run_id:
+        raise OvernightError(
+            f"run_id {run_id} has no matching reservation for '{run_name}' (active: {active_id or 'none'})"
+        )
 
 
 @dataclass
@@ -75,6 +241,8 @@ class OvernightConfig:
     max_wait_h: float = 8.0
     stop_file: Optional[str] = None
     allow_unsandboxed: bool = False
+    #: Correlates one start with its ``end-state.json`` when a run name is reused.
+    run_id: str = ""
 
 
 @dataclass
@@ -256,6 +424,7 @@ class OvernightRun:
         self._branch: Optional[str] = None
         self._base_sha: Optional[str] = None
         self._run_start = 0.0
+        self._run_id = config.run_id or uuid.uuid4().hex
 
     def _resume_branch(self) -> Optional[str]:
         state = load_end_state(self.paths, self.config.run_name)
@@ -426,15 +595,25 @@ class OvernightRun:
             "last_sha": self.git.head_sha(),
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "unsandboxed_override": self._unsandboxed_warning,
+            "run_id": self._run_id,
         }
         (self._dir / END_STATE_FILE).write_text(json.dumps(end, indent=2) + "\n", encoding="utf-8")
 
     def run(self, *, dry_run: bool = False) -> OvernightResult:
         """Run the loop; always writes ``end-state.json`` first on the way out."""
+        try:
+            return self._run_body(dry_run=dry_run)
+        finally:
+            clear_active_run(self.paths, self.config.run_name, self._run_id)
+
+    def _run_body(self, *, dry_run: bool = False) -> OvernightResult:
         if not self.git.is_repo():
             raise OvernightError(f"overnight: {self.paths.root} is not a git repository")
         if not self.git.is_clean():
             raise OvernightError("overnight: refusing to start on a dirty tree; commit or stash first")
+        # A CLI run without --run-id gets a random id; print it so a caller can correlate it with
+        # end-state.json (review L1 of 6dc356282f32: only the REST path sets a known id).
+        logger.info("overnight: run %s id %s", self.config.run_name, self._run_id)
         # Hands-off mode may only run live inside the container. Dry runs
         # neither commit nor apply actions, so the guard skips them.
         self._unsandboxed_warning = None
@@ -464,6 +643,7 @@ class OvernightRun:
             prompt_extra=self._prompt_extra,
         )
         previous_sigint = None
+        self.interrupts.start_watching()
         try:
             try:
                 previous_sigint = signal.signal(signal.SIGINT, self.interrupts.handle_sigint)
@@ -486,6 +666,7 @@ class OvernightRun:
             self._write_end_state("aborted", reason)
             raise
         finally:
+            self.interrupts.stop_watching()
             if previous_sigint is not None:
                 try:
                     signal.signal(signal.SIGINT, previous_sigint)

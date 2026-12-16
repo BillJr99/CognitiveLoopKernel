@@ -21,12 +21,13 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from pathlib import Path
-from typing import Optional, Set
+from typing import Any, Optional, Set
 
 from .auth import is_allowed, load_allowlist
 from .clk_client import CLKClient, default_base_url
-from .formatters import TELEGRAM_MAX, chunk, code_block, redact_token, tail
+from .formatters import TELEGRAM_MAX, chunk, code_block, format_overnight_summary, redact_token, tail
 from .streamer import Coalescer, format_event, interesting_events
 
 log = logging.getLogger("clk.telegram")
@@ -57,6 +58,7 @@ CLK Telegram bot commands:
   /status               - workspaces + recent task summary
   /run <objective>      - kick off a single CLK run
   /loop [args]          - kick off the Ralph/autoresearch loop
+  /overnight <obj>|stop|status - run, stop, or inspect an overnight loop
   /plan <topic>         - run the planning workflow
   /idea <text>          - capture an idea
   /cancel [task_id]     - cancel a running task (latest if omitted)
@@ -116,6 +118,62 @@ def _user_id(update) -> Optional[int]:
     if update is None or update.effective_user is None:
         return None
     return update.effective_user.id
+
+
+async def _watch_overnight_completion(
+    state: BotState,
+    chat: Any,
+    workspace: str,
+    run_name: str,
+    run_id: str,
+    *,
+    poll_interval: float = 30.0,
+    max_hours: float = 8.0,
+    margin_seconds: float = 1800.0,
+    max_attempts: Optional[int] = None,
+    clock: Any = time.monotonic,
+    sleep: Any = asyncio.sleep,
+) -> None:
+    """Poll a started run and send its summary when this run's id appears.
+
+    The run name is reused, so the previous run's ``end-state.json`` is still there when a
+    new run starts. Only an end state carrying the run id this start returned is this run's;
+    anything else is ignored. The wait is bounded by the run's ``max_hours`` budget plus a
+    safety margin (or ``max_attempts`` when explicitly provided) so a failed launch cannot
+    poll forever while long runs still deliver their completion summary.
+    """
+    deadline = clock() + max(0.0, float(max_hours)) * 3600.0 + max(0.0, float(margin_seconds))
+    attempts = 0
+    while True:
+        if max_attempts is not None:
+            if attempts >= max_attempts:
+                return
+        elif clock() >= deadline:
+            return
+        attempts += 1
+        await sleep(poll_interval)
+        try:
+            r = await state.client._c().get(
+                f"/api/workspaces/{workspace}/overnight",
+                params={"run_name": run_name},
+            )
+            r.raise_for_status()
+            data = r.json()
+        except Exception as exc:  # a transient API error is not the end of the run
+            log.warning("overnight completion watch for %s failed: %s", run_name, exc)
+            continue
+        end_state = data.get("end_state")
+        if isinstance(end_state, dict) and end_state.get("run_id") == run_id:
+            summary = format_overnight_summary(end_state, run_name=run_name, token=state.token)
+            try:
+                await chat.send_message(redact_token(summary, state.token))
+            except Exception as exc:
+                log.warning(
+                    "overnight completion notice to chat %s failed: %s",
+                    getattr(chat, "id", "?"),
+                    exc,
+                )
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +252,61 @@ async def cmd_run(update, context) -> None:  # pragma: no cover
 async def cmd_loop(update, context) -> None:  # pragma: no cover
     text = " ".join(context.args) if context.args else ""
     await _start_command(update, context, "loop", text)
+
+
+async def cmd_overnight(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    workspace = state.workspace_for(chat_id)
+    if not workspace:
+        await _reply(update, "No workspace selected. Use /workspace <id> first.", token=state.token)
+        return
+    args = list(context.args or [])
+    sub = args[0].lower() if args else "status"
+    try:
+        if sub == "stop":
+            run_name = args[1] if len(args) > 1 else "nightly"
+            r = await state.client._c().post(
+                f"/api/workspaces/{workspace}/overnight/stop",
+                json={"run_name": run_name},
+            )
+            r.raise_for_status()
+            await _reply(update, f"Overnight stop requested for `{run_name}` in `{workspace}`.", token=state.token)
+            return
+        if sub == "status":
+            run_name = args[1] if len(args) > 1 else "nightly"
+            r = await state.client._c().get(
+                f"/api/workspaces/{workspace}/overnight",
+                params={"run_name": run_name},
+            )
+            r.raise_for_status()
+            data = r.json()
+            end_state = data.get("end_state")
+            if isinstance(end_state, dict):
+                summary = format_overnight_summary(end_state, run_name=run_name, token=state.token)
+                await _reply(update, summary, token=state.token)
+            else:
+                status = data.get("status", "idle")
+                await _reply(update, f"Overnight `{run_name}` in `{workspace}`: {status}", token=state.token)
+            return
+        objective = " ".join(args).strip()
+        r = await state.client._c().post(
+            f"/api/workspaces/{workspace}/overnight",
+            json={"objective": objective},
+        )
+        r.raise_for_status()
+        data = r.json()
+        run_name = str(data.get("run_name") or "nightly")
+        run_id = str(data.get("run_id") or "")
+        # The POST response never carries this run's end state (the previous run's file is
+        # still there), so report the start and let the watcher correlate by run id.
+        await _reply(update, f"Overnight `{run_name}` in `{workspace}`: started", token=state.token)
+        if run_id:
+            asyncio.create_task(
+                _watch_overnight_completion(state, update.effective_chat, workspace, run_name, run_id)
+            )
+    except Exception as exc:
+        await _reply(update, f"Overnight error: {exc}", token=state.token)
 
 
 async def cmd_plan(update, context) -> None:  # pragma: no cover
@@ -336,6 +449,7 @@ def build_application(
     app.add_handler(CommandHandler("status", cmd_status, filters=allow_filter))
     app.add_handler(CommandHandler("run", cmd_run, filters=allow_filter))
     app.add_handler(CommandHandler("loop", cmd_loop, filters=allow_filter))
+    app.add_handler(CommandHandler("overnight", cmd_overnight, filters=allow_filter))
     app.add_handler(CommandHandler("plan", cmd_plan, filters=allow_filter))
     app.add_handler(CommandHandler("idea", cmd_idea, filters=allow_filter))
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=allow_filter))

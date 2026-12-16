@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -253,6 +255,38 @@ def test_second_interrupt_force_stops_and_writes_end_state(tmp_path: Path) -> No
     assert load_end_state(paths, "force")["status"] == "aborted"
 
 
+def test_force_marker_kills_a_blocked_provider_during_the_run(tmp_path: Path) -> None:
+    """Red-first: a force STOP file kills the in-flight provider group while the run is blocked."""
+    killed: List[int] = []
+    handler = InterruptHandler(
+        kill_pg=lambda pgid: (killed.append(pgid), os.killpg(pgid, signal.SIGKILL)),
+        stop_file=tmp_path / "STOP",
+    )
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    handler.note_pgid(proc.pid)
+
+    class Blocked(_FakeProvider):
+        def invoke(self, req):  # noqa: ANN001, ANN202
+            (tmp_path / "STOP").write_text("force\n", encoding="utf-8")
+            proc.wait()
+            return AgentResponse(ok=False, text="", error="blocked")
+
+    paths = Paths(tmp_path)
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="blocked", max_iterations=3),
+        runner=_make_runner(paths, Blocked([])),
+        evaluator=_FakeEval(ok=True),
+        git=FakeGit(),
+        interrupts=handler,
+    )
+    result = run.run(dry_run=True)
+    assert result.status == "aborted"
+    assert "force" in result.reason
+    assert killed == [proc.pid]
+    assert proc.poll() is not None
+
+
 def test_wait_until_heartbeats_and_honors_stop() -> None:
     clock = FakeClock()
     beats: List[Any] = []
@@ -427,6 +461,52 @@ def test_force_stop_kills_surviving_descendant_after_leader_exits() -> None:
     with pytest.raises(OvernightForceStop):
         handler.handle_sigint()
     assert killed == [4242]
+
+
+def test_force_kill_and_note_pgid_are_thread_safe() -> None:
+    """The watcher thread must not miss a group the main thread notes while it kills."""
+    killed: List[int] = []
+    handler = InterruptHandler(kill_pg=killed.append)
+    handler.note_pgid(1)
+    # Simulate the watcher holding a snapshot while note_pgid appends concurrently.
+    import threading
+
+    started = threading.Event()
+
+    def watch() -> None:
+        started.set()
+        handler._force_kill()
+
+    t = threading.Thread(target=watch)
+    t.start()
+    started.wait(timeout=5)
+    for i in range(2, 40):
+        handler.note_pgid(i)
+    t.join(timeout=5)
+    # Every group noted before the kill ran must be killed; groups noted after are the caller's.
+    assert set(killed) <= {i for i in range(1, 40)}, killed
+    assert 1 in killed
+    # The two threads share one lock, so the prune and the note cannot interleave.
+    assert isinstance(handler._lock, type(threading.RLock()))
+
+
+def test_force_marker_before_any_pgid_kills_a_provider_spawned_later() -> None:
+    """A force STOP written before the first provider is spawned must not be lost."""
+    import time
+
+    killed: List[int] = []
+    handler = InterruptHandler(kill_pg=killed.append)
+    handler.poll = lambda: "force"  # type: ignore[method-assign]
+    handler.start_watching()
+    # Give the watcher time to consume the marker while no pgid is tracked.
+    time.sleep(0.2)
+    # The provider group is noted only after the marker was consumed; the watcher
+    # must still be watching, or this group runs to completion.
+    handler.note_pgid(7)
+    time.sleep(0.4)
+    handler.stop_watching()
+    assert handler.force_requested is True
+    assert 7 in killed
 
 
 def test_next_clock_time_month_end() -> None:
