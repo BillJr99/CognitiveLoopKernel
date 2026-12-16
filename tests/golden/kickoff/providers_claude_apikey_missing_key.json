@@ -2,7 +2,7 @@
   "active": "claude",
   "providers": {
     "claude": {
-      "api_key": "",
+      "api_key_env": "ANTHROPIC_API_KEY",
       "args": [
         "--print"
       ],
