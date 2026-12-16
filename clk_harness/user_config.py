@@ -102,8 +102,49 @@ def _key_like_value(value: str, key: str | None = None, path: str = "") -> bool:
     return False
 
 
+def _mcp_env_path(path: str) -> bool:
+    """True for a server ``env`` map inside ``mcp``.
+
+    Its keys are environment variable *names* (``TOKEN``, ``API_KEY``),
+    not credential fields, and its values are ``${VAR}`` references
+    checked by :func:`clk_harness.mcp_client.check_server_env`. Only a
+    map under ``mcp`` and named ``env`` is skipped, so every other
+    credential-shaped key is still refused.
+    """
+    parts = [part.lower() for part in path.split(".")] if path else []
+    return len(parts) >= 3 and parts[0] == "mcp" and parts[-1] == "env"
+
+
+def _check_mcp_env(data: Dict[str, Any], source: Path) -> None:
+    """Refuse a literal value in any ``mcp`` server ``env`` entry.
+
+    The forbidden-field walk skips an ``env`` map, because its keys are
+    variable names; the value rule is the one :mod:`clk_harness.mcp_client`
+    enforces, applied here so the YAML path cannot hold a literal either.
+    """
+    mcp = data.get("mcp")
+    if not isinstance(mcp, dict):
+        return
+    block = mcp.get("config") if isinstance(mcp.get("config"), dict) else mcp
+    servers = block.get("mcpServers")
+    if not isinstance(servers, dict):
+        return
+    from .mcp_client import MCPError, check_server_env
+
+    for name, spec in servers.items():
+        if isinstance(spec, dict):
+            try:
+                check_server_env(spec.get("env"), source)
+            except MCPError as exc:
+                raise ConfigError(str(exc)) from exc
+
+
 def _check_no_literals(node: Any, path: str, source: Path, key: str | None = None) -> None:
     if isinstance(node, dict):
+        if _mcp_env_path(path):
+            # An ``env`` map is validated by _check_mcp_env; its keys are
+            # variable names, not credential fields.
+            return
         for k, value in node.items():
             dotted = f"{path}.{k}" if path else str(k)
             if str(k).lower() in _FORBIDDEN_FIELDS:
@@ -130,6 +171,7 @@ def _load_file(path: Path) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: top level must be a mapping")
     _check_no_literals(data, "", path)
+    _check_mcp_env(data, path)
     return data
 
 
@@ -213,6 +255,7 @@ def _restore_notes(source: str, text: str) -> str:
 def save_config(path: Path, data: Mapping[str, Any]) -> None:
     target = Path(path)
     _check_no_literals(dict(data), "", target)
+    _check_mcp_env(dict(data), target)
     target.parent.mkdir(parents=True, exist_ok=True)
     text = yaml.safe_dump(dict(data), sort_keys=False)
     if target.is_file():

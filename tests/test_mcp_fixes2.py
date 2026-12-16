@@ -9,7 +9,6 @@ being documented where an agent reads it.
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -145,8 +144,8 @@ def test_dispatch_does_not_rewrite_a_tracked_config_file(tmp_path: Path) -> None
 def test_generated_passthrough_is_not_at_the_project_root(paths: Paths) -> None:
     target = mcp_client.write_config_file(paths.root, {"tiny": {"command": "x"}})
     assert target.parent == paths.root
-    generated = mcp_client.write_passthrough(paths, {"tiny": {"command": "x"}})
-    assert generated.parent == paths.harness
+    generated = mcp_client.write_passthrough(paths.root, {"tiny": {"command": "x"}})
+    assert generated.parent == paths.clk
     assert generated.exists()
 
 

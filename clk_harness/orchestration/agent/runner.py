@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from ...config import Paths
 from ...log import get_logger, log_exception
-from ...mcp_client import MCPError, load_servers, write_config_file
+from ...mcp_client import MCPError, load_servers, write_passthrough
 from ...providers import AgentProvider, AgentRequest, AgentResponse, load_provider
 from ...utils.activity_log import log_event
 from .. import casting as _casting
@@ -89,7 +89,12 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
                 self._mcp_servers = {}
             if self._mcp_servers:
                 try:
-                    self._mcp_config_path = write_config_file(self.paths.root, self._mcp_servers)
+                    # A tracked .mcp.json is user-owned, so the harness
+                    # keeps its pass-through copy under .clk/ instead of
+                    # rewriting the project root.
+                    self._mcp_config_path = write_passthrough(
+                        self.paths.root, self._mcp_servers
+                    )
                     self._mcp_config_written = True
                 except Exception as exc:
                     log_exception("orchestration.agent.mcp_setup.write", exc)

@@ -271,8 +271,8 @@ if $LOCAL; then
 
   # Best-effort install of dev deps without clobbering the user's env.
   python3 -m pip install --quiet --upgrade pip || true
-  python3 -m pip install --quiet -e ".[api,dev]" || \
-    python3 -m pip install --quiet PyYAML fastapi uvicorn pydantic pytest pytest-asyncio httpx
+  python3 -m pip install --quiet -e ".[api,dev,mcp]" || \
+    python3 -m pip install --quiet PyYAML fastapi uvicorn pydantic pytest pytest-asyncio httpx mcp
 
   fail=0
   for path in "${TEST_PATHS[@]}"; do
@@ -368,7 +368,7 @@ cd /work
 
 echo "[in-container] installing Python test dependencies"
 pip install --quiet --upgrade pip
-pip install --quiet -e ".[api,dev]" pytest pytest-asyncio httpx
+pip install --quiet -e ".[api,dev,mcp]" pytest pytest-asyncio httpx
 
 # Disable the background API auto-launcher so test fixtures don't fight
 # for ports 8001 vs the per-test free_port fixture.

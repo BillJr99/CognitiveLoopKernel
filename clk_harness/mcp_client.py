@@ -72,8 +72,11 @@ def check_server_env(env: Any, source: Path) -> None:
         text = "" if value is None else str(value)
         match = _ENV_REF_RE.match(text)
         if not match or not (match.group(1) or match.group(2)):
+            # The value is refused, so it is never echoed: only the
+            # variable name reaches the message or a log.
             raise MCPError(
-                f"{source}: env {name} must be a $VAR or ${{VAR}} reference, got {text!r}"
+                f"{source}: env {name} must be a $VAR or ${{VAR}} reference, "
+                "not a literal value"
             )
 
 
@@ -267,6 +270,27 @@ def load_config_file(root: Path) -> Dict[str, Any]:
     )
 
 
+def write_passthrough(root: Path, servers: Dict[str, Any]) -> Path:
+    """Write the pass-through copy under ``.clk/``, never the project root.
+
+    A tracked ``.mcp.json`` is user-owned config, so the harness reads it
+    and keeps its own copy in the git-ignored harness directory.
+    """
+    from .config import CLK_DIR_NAME
+
+    target = Path(root) / CLK_DIR_NAME / "mcp.json"
+    payload = {"mcpServers": dict(servers or {})}
+    for spec in payload["mcpServers"].values():
+        if isinstance(spec, dict):
+            check_server_env(spec.get("env"), target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
 def mcp_cli_request(
     config_path: Path,
     *,
@@ -304,5 +328,6 @@ __all__ = [
     "mcp_cli_request",
     "resolve_env",
     "write_config_file",
+    "write_passthrough",
     "ConfigError",
 ]
