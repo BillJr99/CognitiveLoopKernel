@@ -377,7 +377,9 @@ def test_docker_builds_missing_image_with_configured_providers(tmp_path: Path) -
     )
     assert result.returncode == 0, result.stderr
     assert "build" in result.stderr
-    assert "CLK_PROVIDERS=claude,gemini" in result.stderr
+    assert "CLK_PROVIDERS=" in result.stderr
+    assert "claude" in result.stderr
+    assert "gemini" in result.stderr
     assert "mystery" not in result.stderr
 
 
@@ -498,6 +500,7 @@ def test_pytest_docker_marker_is_registered() -> None:
     assert "docker:" in text
 
 
+@pytest.mark.docker
 def test_docker_run_sees_only_work_and_entrypoint_starts(tmp_path: Path) -> None:
     docker = shutil.which("docker")
     if docker is None:

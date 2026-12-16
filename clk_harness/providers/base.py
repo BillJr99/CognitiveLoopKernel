@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..container import safety_hook_enabled
 from ..log import get_logger
 
 _spawn_state = threading.local()
@@ -379,14 +380,21 @@ YOLO_FLAGS: Dict[str, List[str]] = {
 }
 
 
-def yolo_args(provider: str, environ: Optional[Dict[str, str]] = None) -> List[str]:
+def yolo_args(
+    provider: str,
+    config: Optional[Dict[str, Any]] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> List[str]:
     """Return the skip-permission flags for ``provider`` when autonomous.
 
-    Empty on a native run unless ``CLK_YOLO=1``; the container sets
-    ``CLK_IN_DOCKER=1`` so its workers always get the flags.
+    ``CLK_YOLO=1`` always skips. Otherwise the safety hook decides: ON keeps
+    the provider's own permission prompts, OFF (the container default, or a
+    ``team.hook: false`` config) skips them.
     """
     env = os.environ if environ is None else environ
-    if env.get("CLK_IN_DOCKER") != "1" and env.get("CLK_YOLO") != "1":
+    if env.get("CLK_YOLO") == "1":
+        return list(YOLO_FLAGS.get(provider, []))
+    if safety_hook_enabled(config, env):
         return []
     return list(YOLO_FLAGS.get(provider, []))
 

@@ -69,3 +69,6 @@ follow_imports = "normal"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
+markers = [
+    "docker: real container run (skipped when the docker daemon is unavailable)",
+]

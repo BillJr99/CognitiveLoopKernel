@@ -18,13 +18,33 @@ def in_docker(environ: Optional[Dict[str, str]] = None) -> bool:
     return env.get("CLK_IN_DOCKER") == "1"
 
 
+def _config_hook(environ: Dict[str, str]) -> Optional[bool]:
+    """Read ``team.hook`` from the merged user/project config, if present."""
+    try:
+        from .config import find_project_root
+        from .user_config import load_config
+
+        config = load_config(find_project_root())
+    except Exception:
+        return None
+    team = config.get("team") if isinstance(config, dict) else None
+    if isinstance(team, dict) and isinstance(team.get("hook"), bool):
+        return team["hook"]
+    return None
+
+
 def safety_hook_enabled(
     config: Optional[Dict[str, Any]] = None,
     environ: Optional[Dict[str, str]] = None,
 ) -> bool:
     """Resolve the safety-hook default, honoring an explicit config override."""
+    env = os.environ if environ is None else environ
     if isinstance(config, dict):
         team = config.get("team")
         if isinstance(team, dict) and isinstance(team.get("hook"), bool):
             return team["hook"]
-    return not in_docker(environ)
+    else:
+        override = _config_hook(env)
+        if override is not None:
+            return override
+    return not in_docker(env)

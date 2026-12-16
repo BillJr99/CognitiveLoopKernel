@@ -14,7 +14,7 @@ VENV="$ROOT/.venv"
 if [ ! -x "$VENV/bin/clk" ]; then
   if command -v uv >/dev/null 2>&1; then
     uv venv "$VENV"
-    uv pip install -e "$ROOT"
+    uv pip install --python "$VENV/bin/python" -e "$ROOT"
   else
     python3 -m venv "$VENV"
     "$VENV/bin/pip" install -e "$ROOT"
@@ -33,7 +33,7 @@ done
 
 if [ "$yolo" -eq 1 ]; then
   export CLK_YOLO=1
-else
+elif [ "${CLK_YOLO:-}" != "1" ]; then
   printf 'warning: permissions are NOT skipped unless --yolo is passed\n' >&2
 fi
 

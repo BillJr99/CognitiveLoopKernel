@@ -145,4 +145,4 @@ VOLUME /workspaces
 
 # Run with -it for the interactive TUI (the default). For non-interactive
 # use (CI, scripting) pass -e CLK_NO_TUI=true and omit -it.
-ENTRYPOINT ["./kickoff.sh"]
+ENTRYPOINT ["/app/kickoff.sh"]
