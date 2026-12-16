@@ -87,7 +87,7 @@ class ClaudeProvider(AgentProvider):
         return self.config.get("command") or "claude"
 
     def _api_key(self) -> str:
-        return self.config.get("api_key") or os.environ.get("ANTHROPIC_API_KEY") or ""
+        return self.config.get("api_key") or os.environ.get(self.config.get("api_key_env") or "ANTHROPIC_API_KEY") or ""
 
     def available(self) -> bool:
         if self._mode() == "api":

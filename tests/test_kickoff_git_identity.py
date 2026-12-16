@@ -1,8 +1,11 @@
 """CLK_GIT_NAME / CLK_GIT_EMAIL must never rewrite the user's global git config."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from clk_harness import kickoff
 
@@ -12,6 +15,7 @@ def _git(home: Path, *args: str) -> str:
     return subprocess.run(["git", *args], env=env, capture_output=True, text=True).stdout.strip()
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_git_identity_leaves_global_config_alone(tmp_path: Path) -> None:
     subprocess.run(["git", "config", "--file", str(tmp_path / ".gitconfig"), "user.name", "Real Person"], check=True)
     env = {"HOME": str(tmp_path), "CLK_GIT_NAME": "CLK", "CLK_GIT_EMAIL": "clk@x.invalid"}
