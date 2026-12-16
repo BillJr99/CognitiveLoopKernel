@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 from typing import Any, Coroutine, Dict, List, Optional
 
-from .user_config import ConfigError, _key_like_value, project_config_path
+from .user_config import ConfigError, project_config_path
 
 MCP_CONFIG_NAME = ".mcp.json"
 MCP_MISSING_MESSAGE = (
@@ -57,30 +57,23 @@ def _ensure_mcp() -> Any:
     return mcp
 
 
-def _check_env(env: Any, source: Path) -> None:
-    """Refuse literal key values in a server ``env`` map.
+def check_server_env(env: Any, source: Path) -> None:
+    """Refuse every non-reference value in a server ``env`` map.
 
-    Entries must be ``$VAR`` or ``${VAR}`` references; a literal value is
-    refused through the slice 1 key check so a pasted secret cannot reach
-    the environment of a spawned server.
+    Entries must be ``$VAR`` or ``${VAR}`` references. A literal value is
+    refused whatever the key is called, so a pasted secret (or any value
+    CLK never read from the environment) cannot reach a spawned server.
     """
     if env is None:
         return
     if not isinstance(env, dict):
-        raise MCPError(f"{source}: server env must be a mapping of variable names")
+        raise MCPError(f"{source}: server env must be a mapping of variable references")
     for name, value in env.items():
         text = "" if value is None else str(value)
-        if text.startswith("$"):
-            ref = text[2:-1] if text.startswith("${") and text.endswith("}") else text[1:]
-            if not _ENV_NAME_RE.match(ref):
-                raise MCPError(
-                    f"{source}: env {name} must be a $VAR or ${{VAR}} reference, got {text!r}"
-                )
-            continue
-        if _key_like_value(text, key=str(name)):
+        match = _ENV_REF_RE.match(text)
+        if not match or not (match.group(1) or match.group(2)):
             raise MCPError(
-                f"{source}: refusing literal key value at env.{name}; "
-                "use a ${VAR} reference instead"
+                f"{source}: env {name} must be a $VAR or ${{VAR}} reference, got {text!r}"
             )
 
 
@@ -97,7 +90,7 @@ def _server_entries(payload: Any, source: Path) -> Dict[str, Any]:
     for name, spec in block.items():
         if not isinstance(spec, dict):
             raise MCPError(f"{source}: server {name} must be a mapping")
-        _check_env(spec.get("env"), source)
+        check_server_env(spec.get("env"), source)
     return dict(block)
 
 
@@ -250,16 +243,28 @@ class MCPClient:
 def write_config_file(root: Path, servers: Dict[str, Any]) -> Path:
     """Write the effective server map to ``<root>/.mcp.json``.
 
-    Used to hand CLI providers one file. Only variable-name references
-    are written; :func:`_check_env` has already refused literal values.
+    Used to hand CLI providers one file. Every server ``env`` entry is a
+    variable-name reference, so no value is ever written here.
     """
     target = Path(root) / MCP_CONFIG_NAME
+    payload = {"mcpServers": dict(servers or {})}
+    for name, spec in payload["mcpServers"].items():
+        if isinstance(spec, dict):
+            check_server_env(spec.get("env"), target)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
-        json.dumps({"mcpServers": servers}, indent=2, sort_keys=True) + "\n",
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     return target
+
+
+def load_config_file(root: Path) -> Dict[str, Any]:
+    """Return the server map from a written config file, validated."""
+    return _server_entries(
+        json.loads((Path(root) / MCP_CONFIG_NAME).read_text(encoding="utf-8")),
+        Path(root) / MCP_CONFIG_NAME,
+    )
 
 
 def mcp_cli_request(
@@ -293,6 +298,8 @@ __all__ = [
     "MCPClient",
     "MCP_MISSING_MESSAGE",
     "MCP_CONFIG_NAME",
+    "check_server_env",
+    "load_config_file",
     "load_servers",
     "mcp_cli_request",
     "resolve_env",

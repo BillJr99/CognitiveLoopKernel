@@ -50,7 +50,7 @@ def test_load_order_config_used_without_mcp_json(paths: Paths) -> None:
 
 def test_literal_key_in_env_refused(paths: Paths) -> None:
     servers = {"fs": {"command": "npx", "env": {"OPENAI_API_KEY": "sk-ant-literal"}}}
-    with pytest.raises(mcp_client.MCPError, match="literal key value"):
+    with pytest.raises(mcp_client.MCPError, match="must be a \\$VAR"):
         mcp_client.load_servers(paths.root, {"mcp": {"config": {"mcpServers": servers}}})
 
 
@@ -110,7 +110,7 @@ def test_action_mcp_rejects_literal_key_value(paths: Paths) -> None:
         mcp_servers={"tiny": {"command": "python", "args": [], "env": {"TOKEN": "sk-ant-literal"}}},
     )
     assert result.errors
-    assert "refusing literal key" in result.errors[0]
+    assert "must be a $VAR" in result.errors[0]
 
 
 def test_cli_passthrough_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -595,23 +595,33 @@ def _do_mcp(
     result: ActionResult,
     servers: Optional[Dict[str, Any]],
 ) -> None:
-    """Call one MCP tool. ``servers`` comes from ``load_servers``; without
-    it the action is skipped, since nothing can be started."""
-    if not servers:
-        result.skipped.append("mcp: no servers configured")
-        return
+    """Call one MCP tool.
+
+    ``servers`` is an explicit override (used by tests). Without it the
+    effective server map is loaded from the project's ``.mcp.json`` or the
+    config's ``mcp:`` key, so the production dispatch path needs no caller
+    change. A server whose ``env`` holds a literal value is refused.
+    """
     if not action.server or not action.tool:
         result.skipped.append("mcp: SERVER and TOOL are required")
         return
     try:
-        from ..mcp_client import MCPClient
-        from ..user_config import _check_no_literals
+        from ..mcp_client import MCPClient, check_server_env, load_servers
 
-        _check_no_literals(dict(servers), "", paths.root)
+        resolved = dict(servers) if servers is not None else load_servers(paths.root)
+        if not resolved:
+            result.skipped.append("mcp: no servers configured")
+            return
+        spec = resolved.get(action.server)
+        if spec is None:
+            raise ValueError(f"unknown MCP server: {action.server}")
+        if not isinstance(spec, dict):
+            raise ValueError(f"MCP server {action.server} must be a mapping")
+        check_server_env(spec.get("env"), paths.root / ".mcp.json")
         args = json.loads(action.args) if action.args.strip() else {}
         if not isinstance(args, dict):
             raise ValueError("ARGS must be a JSON object")
-        client = MCPClient(servers)
+        client = MCPClient({action.server: spec})
         try:
             output = client.call_tool(action.server, action.tool, args)
         finally:

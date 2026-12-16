@@ -14,10 +14,12 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ...config import Paths
 from ...log import get_logger, log_exception
+from ...mcp_client import MCPError, load_servers, write_config_file
 from ...providers import AgentProvider, AgentRequest, AgentResponse, load_provider
 from ...utils.activity_log import log_event
 from .. import casting as _casting
@@ -56,6 +58,11 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
         # Serialises the mutable per-author TODOS store (.clk/state/todos.json)
         # so parallel dispatches sharing one agent name can't tear the write.
         self._todos_lock = threading.Lock()
+        # MCP servers loaded once per project; ``mcp_config_path`` is the
+        # file handed to CLI providers that own their own MCP support.
+        self._mcp_servers: Optional[Dict[str, Any]] = None
+        self._mcp_config_path: Optional[Path] = None
+        self._mcp_config_written = False
 
     # -- public ------------------------------------------------------------
 
@@ -64,6 +71,67 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
         if cfg is None:
             cfg = {"prompt": f"{name}.md", "provider": None, "role": ""}
         return AgentSpec.from_config(name, cfg)
+
+    # -- MCP --------------------------------------------------------------
+
+    def mcp_setup(self) -> Dict[str, Any]:
+        """Load the project's MCP servers and write the pass-through file.
+
+        Called once per dispatch, before the prompt is rendered and the
+        provider invoked. A failure is logged and leaves MCP disabled; it
+        never blocks a run.
+        """
+        if self._mcp_servers is None:
+            try:
+                self._mcp_servers = load_servers(self.paths.root)
+            except MCPError as exc:
+                logger.warning(f"mcp: {exc}")
+                self._mcp_servers = {}
+            if self._mcp_servers:
+                try:
+                    self._mcp_config_path = write_config_file(self.paths.root, self._mcp_servers)
+                    self._mcp_config_written = True
+                except Exception as exc:
+                    log_exception("orchestration.agent.mcp_setup.write", exc)
+                    self._mcp_config_path = None
+        return self._mcp_servers or {}
+
+    def mcp_tools_block(self) -> str:
+        """Render the servers' tool names for the prompt, or ""."""
+        servers = self.mcp_setup()
+        if not servers:
+            return ""
+        from ...mcp_client import MCPClient
+
+        lines: List[str] = []
+        try:
+            client = MCPClient(servers)
+        except MCPError as exc:
+            return f"MCP tools: (unavailable: {exc})"
+        try:
+            for name in sorted(servers):
+                try:
+                    tools = client.list_tools(name)
+                except MCPError as exc:
+                    lines.append(f"- {name}: unavailable ({exc})")
+                    continue
+                for tool in tools:
+                    lines.append(f"- {name}.{tool['name']}: {tool['description']}")
+        finally:
+            client.close()
+        if not lines:
+            return ""
+        return (
+            "MCP servers are configured. Call their tools with ACTION: mcp "
+            "(SERVER, TOOL, ARGS as a JSON object). Available tools:\n"
+            + "\n".join(lines) + "\n"
+        )
+
+    def mcp_request_metadata(self) -> Dict[str, Any]:
+        """Metadata for a CLI provider, carrying the pass-through file."""
+        if self.mcp_setup() and self._mcp_config_path is not None:
+            return {"mcp_config": str(self._mcp_config_path)}
+        return {}
 
     def get_provider(self, name: Optional[str]) -> AgentProvider:
         import os as _os
@@ -559,6 +627,9 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
         agent = self.get_agent(agent_name)
         provider = self.get_provider(agent.provider)
         prompt = self.render_prompt(agent, objective, extra)
+        mcp_block = self.mcp_tools_block()
+        if mcp_block:
+            prompt = prompt.rstrip() + "\n\n" + mcp_block
         is_dry = self.clk_cfg.get("dry_run", False) if dry_run is None else dry_run
 
         observer = self.observer
@@ -608,6 +679,7 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
             no_output_timeout_s=no_output_timeout_s,
             on_progress=_on_progress,
             capabilities=list(agent.capabilities or []),
+            metadata=self.mcp_request_metadata(),
         )
         started = datetime.now().isoformat(timespec="seconds")
         run_id = make_run_id(started, agent.name)
