@@ -155,9 +155,15 @@ def _stdio_spec(spec: Dict[str, Any]):
 async def _server_session(spec: Dict[str, Any]):
     """Start one server and yield an initialized ``ClientSession``."""
     if spec.get("type") == "http" or spec.get("url"):
-        from mcp.client.streamable_http import streamablehttp_client
+        from mcp.client import streamable_http as _http
 
-        client = streamablehttp_client(str(spec.get("url") or ""), headers=dict(spec.get("headers") or {}))
+        # The SDK names this entry point ``streamable_http_client`` in
+        # current releases; resolve it through the module so the import
+        # happens at call time, not statically.
+        factory = getattr(_http, "streamable_http_client", None) or getattr(
+            _http, "streamablehttp_client"
+        )
+        client = factory(str(spec.get("url") or ""), headers=dict(spec.get("headers") or {}))
     else:
         from mcp import stdio_client
 

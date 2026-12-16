@@ -125,7 +125,8 @@ def _check_mcp_env(data: Dict[str, Any], source: Path) -> None:
     mcp = data.get("mcp")
     if not isinstance(mcp, dict):
         return
-    block = mcp.get("config") if isinstance(mcp.get("config"), dict) else mcp
+    inner = mcp.get("config")
+    block: Any = inner if isinstance(inner, dict) else mcp
     servers = block.get("mcpServers")
     if not isinstance(servers, dict):
         return
