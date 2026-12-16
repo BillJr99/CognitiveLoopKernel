@@ -667,7 +667,13 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             max_hours=float(args.max_hours) if getattr(args, "max_hours", None) is not None else 8.0,
             allow_unsandboxed=allow_unsandboxed,
         )
-        log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=sandbox.in_container())
+        log_event(
+            paths,
+            "overnight_started",
+            run_name=run_name,
+            objective=objective,
+            containerized=sandbox.in_container(),
+        )
         try:
             run = OvernightRun(paths, ov_cfg, runner=runner, evaluator=evaluator)
             result = run.run()

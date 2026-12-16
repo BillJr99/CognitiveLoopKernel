@@ -9,7 +9,7 @@ import threading
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, List
 
 import pytest
 from fastapi import HTTPException
