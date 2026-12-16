@@ -1,5 +1,6 @@
 """Tests for the experiment tracking API."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -252,3 +253,42 @@ def test_read_outcome_skips_blank_and_bad_lines(tmp_path: Path) -> None:
     api.experiments_jsonl.write_text("\n{not json\n\n" + text)
 
     assert api._read_outcome(exp.n) == (0.3, "meh")
+
+
+def test_checkout_unregistered_directory_does_not_detach_the_project(
+    tmp_path: Path,
+) -> None:
+    """High: an existing but unregistered directory must never be detached in place.
+
+    ``checkout`` refreshes a view with ``git checkout --detach`` run inside that
+    directory. A plain directory has no worktree metadata of its own, so Git walks up,
+    discovers the enclosing project, and detaches its main checkout. The checkout must
+    verify the path is a registered worktree before refreshing it.
+    """
+    api = ExperimentsAPI(tmp_path)
+    exp = api.start("test-slug")
+
+    # A stray directory sitting where a refreshed view would go.
+    stray = api.worktrees_dir / f"checkout-{exp.n}-detached"
+    stray.mkdir(parents=True)
+    (stray / "notes.txt").write_text("not a worktree")
+
+    before = api._run_git(["symbolic-ref", "--short", "HEAD"], cwd=tmp_path)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        api.checkout(exp.n)
+
+    after = api._run_git(["symbolic-ref", "--short", "HEAD"], cwd=tmp_path)
+    assert after == before, "the project checkout was left detached"
+    assert (stray / "notes.txt").read_text() == "not a worktree"
+
+
+def test_read_outcome_skips_non_object_records(tmp_path: Path) -> None:
+    """Medium: a decoded value that is not an object must not crash ``record.get``."""
+    api = ExperimentsAPI(tmp_path)
+    exp = api.start("test-slug")
+    api.discard(exp.n, 0.4, "ok")
+    text = api.experiments_jsonl.read_text()
+    api.experiments_jsonl.write_text("null\n[1, 2]\n\"a string\"\n" + text)
+
+    assert api._read_outcome(exp.n) == (0.4, "ok")
