@@ -67,13 +67,14 @@ def test_literal_key_refused(tmp_path, monkeypatch):
 def test_key_like_string_refused(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
     proj = tmp_path / "proj"
+    fixture_key = "sk-" + "ant-abcdefghijklmnopqrstuvwxyz0123456789"
     _write(
         proj / ".clk" / "config.yaml",
-        {"providers": {"x": {"type": "openai-compatible", "base_url": "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789"}}},
+        {"providers": {"x": {"type": "openai-compatible", "base_url": fixture_key}}},
     )
     with pytest.raises(ConfigError) as exc:
         load_config(proj)
-    assert "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789" not in str(exc.value)
+    assert fixture_key not in str(exc.value)
 
 
 def test_env_name_ok(tmp_path, monkeypatch):
@@ -132,10 +133,11 @@ def test_save_refuses_literal_key_and_leaves_file_untouched(tmp_path):
 
 def test_save_refuses_key_like_string(tmp_path):
     target = tmp_path / "config.yaml"
-    bad = {"providers": {"a": {"type": "x", "base_url": "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789"}}}
+    fixture_key = "sk-" + "ant-abcdefghijklmnopqrstuvwxyz0123456789"
+    bad = {"providers": {"a": {"type": "x", "base_url": fixture_key}}}
     with pytest.raises(ConfigError) as exc:
         save_config(target, bad)
-    assert "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789" not in str(exc.value)
+    assert fixture_key not in str(exc.value)
     assert not target.exists()
 
 
@@ -179,11 +181,12 @@ def test_env_name_key_like_value_refused(tmp_path, monkeypatch):
 def test_embedded_key_like_token_refused(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
     proj = tmp_path / "proj"
-    for value in ("Bearer sk-ant-secret1234567890", " sk-ant-secret1234567890"):
+    fixture_key = "sk-" + "ant-secret1234567890"
+    for value in ("Bearer " + fixture_key, " " + fixture_key):
         _write(proj / ".clk" / "config.yaml", {"providers": {"p": {"type": "x", "base_url": value}}})
         with pytest.raises(ConfigError) as exc:
             load_config(proj)
-        assert "sk-ant-secret1234567890" not in str(exc.value)
+        assert fixture_key not in str(exc.value)
 
 
 def test_empty_config_returns_schema_defaults(tmp_path, monkeypatch):
