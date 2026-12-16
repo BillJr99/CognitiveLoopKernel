@@ -40,9 +40,18 @@ def _tiny_mcp_cfg() -> dict:
     }
 
 
+def _make_runner(paths: Paths, clk_cfg: dict) -> AgentRunner:
+    return AgentRunner(
+        paths=paths,
+        agents_cfg={"agents": {"worker": {"prompt": "worker.md", "provider": "shell"}}},
+        providers_cfg={"providers": {"shell": {"type": "shell"}}},
+        clk_cfg=clk_cfg,
+    )
+
+
 def test_runner_loads_mcp_servers_from_clk_cfg(paths: Paths) -> None:
     cfg = {**DEFAULT_CLK_CONFIG, **_tiny_mcp_cfg()}
-    runner = AgentRunner(paths=paths, clk_cfg=cfg)
+    runner = _make_runner(paths, cfg)
     servers = runner.mcp_setup()
     assert "tiny" in servers
     meta = runner.mcp_request_metadata()
@@ -71,7 +80,7 @@ def test_runner_and_actions_load_mcp_from_project_config_yaml(
     (paths.root / ".clk" / "config.yaml").write_text(
         yaml.safe_dump(_tiny_mcp_cfg()), encoding="utf-8"
     )
-    runner = AgentRunner(paths=paths, clk_cfg=dict(DEFAULT_CLK_CONFIG))
+    runner = _make_runner(paths, dict(DEFAULT_CLK_CONFIG))
     assert "tiny" in runner.mcp_setup()
 
     text = 'ACTION: mcp\nSERVER: tiny\nTOOL: echo\nARGS: {"text": "yaml"}\nEND_ACTION\n'
