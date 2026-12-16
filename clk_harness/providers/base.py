@@ -363,6 +363,34 @@ def run_streaming(
                 hook[1](proc.pid)
 
 
+# Per-provider flags that skip the CLI's own permission prompts. They are
+# applied only inside the container (CLK_IN_DOCKER=1, set by the image) or
+# when a native run explicitly opts in with CLK_YOLO=1. The container is the
+# safety boundary, so its workers run fully autonomous; native runs keep the
+# provider's prompts unless the user asks for --yolo.
+YOLO_FLAGS: Dict[str, List[str]] = {
+    "claude": ["--dangerously-skip-permissions"],
+    "codex": ["--dangerously-bypass-approvals-and-sandbox"],
+    "gemini": ["--approval-mode=yolo"],
+    "opencode": ["--dangerously-skip-permissions"],
+    # pi has no permission gate of its own, so there is nothing to skip.
+    "pi": [],
+    "shell": [],
+}
+
+
+def yolo_args(provider: str, environ: Optional[Dict[str, str]] = None) -> List[str]:
+    """Return the skip-permission flags for ``provider`` when autonomous.
+
+    Empty on a native run unless ``CLK_YOLO=1``; the container sets
+    ``CLK_IN_DOCKER=1`` so its workers always get the flags.
+    """
+    env = os.environ if environ is None else environ
+    if env.get("CLK_IN_DOCKER") != "1" and env.get("CLK_YOLO") != "1":
+        return []
+    return list(YOLO_FLAGS.get(provider, []))
+
+
 class AgentProvider:
     """Abstract base. Subclasses must implement :meth:`invoke`."""
 

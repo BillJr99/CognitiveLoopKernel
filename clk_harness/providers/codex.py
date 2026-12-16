@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict
 
-from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming
+from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming, yolo_args
 
 _DEFAULT_API_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 _DEFAULT_API_MODEL = "gpt-4o-mini"
@@ -51,7 +51,7 @@ class CodexProvider(AgentProvider):
 
         # codex exec takes the prompt as a positional arg, not stdin.
         args = list(self.config.get("args") or ["exec"])
-        cmd = [self._cmd(), *args, req.prompt]
+        cmd = [self._cmd(), *args, *yolo_args(self.type_name), req.prompt]
         try:
             rc, stdout, stderr = run_streaming(
                 cmd,
