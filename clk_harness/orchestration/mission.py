@@ -255,7 +255,7 @@ class MissionRunner:
     # -- public ------------------------------------------------------------
 
     def run(self, objective: Optional[str] = None, *, resume: bool = False,
-            dry_run: bool = False) -> MissionPlan:
+            dry_run: bool = False, workflow: Optional[str] = None) -> MissionPlan:
         objective = objective or self._idea_objective()
         if not objective:
             logger.warning("mission: no objective and no captured idea; nothing to do")
@@ -266,7 +266,7 @@ class MissionRunner:
         if plan is None:
             if self.charter_first:
                 charter = _charter.bootstrap_charter(self.paths, self.runner, objective, dry_run=dry_run)
-            plan = self._bootstrap_plan(objective, charter, dry_run=dry_run)
+            plan = self._bootstrap_plan(objective, charter, dry_run=dry_run, workflow=workflow)
         else:
             charter = _charter.load_charter(self.paths)
             logger.info(f"mission: resuming plan with {len(plan.phases)} phases "
@@ -375,7 +375,8 @@ class MissionRunner:
     def _mission_complete(self, plan: MissionPlan) -> bool:
         return (self.paths.state / "done_granted.md").exists() and plan.all_done()
 
-    def _bootstrap_plan(self, objective: str, charter, *, dry_run: bool) -> MissionPlan:
+    def _bootstrap_plan(self, objective: str, charter, *, dry_run: bool,
+                        workflow: Optional[str] = None) -> MissionPlan:
         now = datetime.now().isoformat(timespec="seconds")
         plan = MissionPlan(
             objective=objective,
@@ -385,7 +386,9 @@ class MissionRunner:
             status="planning",
         )
         phases: List[PhaseSpec] = []
-        if not dry_run:
+        if workflow:
+            phases = [PhaseSpec(id=workflow, workflow=workflow)]
+        elif not dry_run:
             try:
                 run = self.runner.run(
                     "chief",

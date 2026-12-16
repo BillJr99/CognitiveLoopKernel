@@ -176,13 +176,38 @@ Set it per project in `clk.config.json`:
 ```json
 { "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
 ```
+## Prompt startup
+
+Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks
+Claude, Codex and Gemini on PATH, then configured API variables, then local
+Ollama. When an API fallback exists, CLK checks Claude and Codex login
+status and checks whether Gemini can print its version. Each check has
+three seconds. A failed check skips that candidate. CLK skips Claude
+when its status reports only API key authentication. A version check cannot
+confirm a Gemini login. CLK makes no model request during these checks.
+
+For an API fallback, the project records the variable name in
+`api_key_env` and uses API mode. The generated Git rules ignore local
+environment files and allow `.env.example`. Git continues tracking files
+already committed.
+
+Saving YAML keeps the supplied mapping order and places section and inline
+comments above their keys. Quoted values containing a hash remain data.
+If the YAML scanner cannot read the old file, saving replaces it with the
+validated settings and drops the old comments.
+
 ## Customization
 
 - Edit prompts in `.clk/prompts/` to change agent behavior.
 - Edit `.clk/config/agents.json` to bind specific agents to specific
   providers (e.g. `engineer` -> `claude`, `researcher` -> `ollama`).
 - Edit `.clk/config/workflows/*.yaml` to add new stages or new
-  workflows. Reference any new workflow with `clk run --workflow NAME`.
+  workflows. Use `clk run --workflow NAME` to start a mission whose initial
+  plan has one phase running `NAME.yaml`. The usual mission checks and
+  retries still apply. Use `clk run --once --workflow NAME` for a single pass.
+  Supply the file name without the extension or a directory. An unknown name
+  exits with status 2 and `workflow not found`. Use `clk run --resume` on its
+  own to continue a saved plan. Combining it with `--workflow` exits with status 2.
 - `clk configure --set key=value` updates `.clk/config/clk.config.json`.
 ## Dry-run mode
 

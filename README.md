@@ -23,6 +23,15 @@ pip install -e ".[api]"   # from a clone; or use ./kickoff.sh from a bare clone
 clk                       # launches the TUI; type your idea to begin
 ```
 
+`clk "prompt"` creates a new project folder from a prompt (several prompts, a
+`-f FILE`, or piped stdin all work), and `clk --headless "prompt"` creates the
+project and exits. The headless loop itself is not implemented yet; it arrives
+with P2-1c. See [provider selection](docs/CONFIGURATION.md#prompt-startup) for startup checks and API fallback.
+
+After capturing an idea, run `clk run --workflow engineering` to start a
+mission with the engineering workflow. Add `--once` for a single pass.
+See [workflow configuration](docs/CONFIGURATION.md) for custom workflows.
+
 See [docs/QUICKSTART.md](docs/QUICKSTART.md) for the full walk-through
 (setup wizard, `.env` defaults, CLI overrides, and the lower-level CLI),
 or pick your path below.

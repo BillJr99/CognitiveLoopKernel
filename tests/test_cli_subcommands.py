@@ -8,6 +8,7 @@ orchestration without any external API.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,10 +36,28 @@ def _run_clk(*args, cwd: Path, stdin: str | None = None, env_extra: dict | None 
     )
 
 
-@pytest.fixture
-def workspace(tmp_path: Path) -> Path:
-    proc = _run_clk("init", "--name", "subcmd-test", cwd=tmp_path)
+@pytest.fixture(scope="module")
+def initialized_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("subcmd-template")
+    proc = _run_clk("init", "--name", "subcmd-test", cwd=root)
     assert proc.returncode == 0, proc.stderr
+    return root
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, initialized_template: Path) -> Path:
+    # Copy mutable files, preserving the interpreter links inside the venv.
+    shutil.copytree(initialized_template, tmp_path, dirs_exist_ok=True, symlinks=True)
+    # Console scripts and activation scripts embed the original absolute path.
+    venv = Path(".clk/venv")
+    old = os.fsencode(initialized_template / venv)
+    new = os.fsencode(tmp_path / venv)
+    for script in (tmp_path / venv / "bin").glob("*"):
+        if script.is_symlink() or not script.is_file():
+            continue
+        content = script.read_bytes()
+        if old in content and b"\0" not in content:
+            script.write_bytes(content.replace(old, new))
     return tmp_path
 
 
@@ -248,6 +267,37 @@ def test_clk_loop_dry_run(workspace: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_clk_unknown_subcommand_exits_nonzero(workspace: Path) -> None:
-    proc = _run_clk("not-a-real-command", cwd=workspace)
+def test_clk_unknown_flag_exits_nonzero(tmp_path: Path) -> None:
+    proc = _run_clk("--not-a-real-flag", cwd=tmp_path)
     assert proc.returncode != 0
+
+
+def test_clk_bare_word_starts_a_prompt_project(tmp_path: Path) -> None:
+    # Slice 2: a non-flag first argument is a prompt (proposal section 2), so an
+    # unknown word names a new project instead of raising an argparse error.
+    proc = _run_clk("not-a-real-command", cwd=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    slug = tmp_path / "not-a-real-command"
+    assert slug.is_dir()
+    assert "not-a-real-command" in (slug / "PROMPT.md").read_text()
+
+
+def test_workspace_venv_is_private(tmp_path):
+    template = tmp_path / "template"
+    original = template / ".clk" / "venv"
+    original.mkdir(parents=True)
+    project = workspace.__wrapped__(tmp_path / "project", template)
+    (project / ".clk" / "venv" / "marker").touch()
+    assert not (original / "marker").exists()
+
+
+def test_workspace_venv_scripts_use_project_interpreter(tmp_path):
+    template = tmp_path / "template"
+    scripts = template / ".clk/venv/bin"
+    scripts.mkdir(parents=True)
+    original = f"#!{scripts}/python\n"
+    (scripts / "pip").write_text(original)
+    project = workspace.__wrapped__(tmp_path / "project", template)
+    copied = project / ".clk/venv/bin"
+    assert (copied / "pip").read_text() == f"#!{copied}/python\n"
+    assert (scripts / "pip").read_text() == original
