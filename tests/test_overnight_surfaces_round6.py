@@ -16,9 +16,10 @@ from fastapi import HTTPException
 
 from clk_harness import cli
 from clk_harness.config import Paths
-from clk_harness.orchestration import sandbox_launcher
+from clk_harness.orchestration import overnight as ov_mod
+from clk_harness.orchestration import sandbox, sandbox_launcher
 from clk_harness.orchestration.overnight import RUNS_DIRNAME
-from clk_harness.tui.commands import CommandDispatcher
+from clk_harness.tui.commands import Worker
 from clk_harness.webui_api import overnight as ov_api
 
 
@@ -67,8 +68,8 @@ def test_m1_cli_aborts_before_runner_on_idea_json_failure(
     paths = _make_workspace(tmp_path)
     monkeypatch.setattr(cli, "project_paths", lambda: paths)
     monkeypatch.setattr(cli, "_ensure_initialized", lambda p: True)
-    monkeypatch.setattr(cli.sandbox, "in_container", lambda **kw: True)
-    monkeypatch.setattr(cli.sandbox, "require_container", lambda **kw: None)
+    monkeypatch.setattr(sandbox, "in_container", lambda **kw: True)
+    monkeypatch.setattr(sandbox, "require_container", lambda **kw: None)
 
     orig_open = os.open
 
@@ -80,7 +81,7 @@ def test_m1_cli_aborts_before_runner_on_idea_json_failure(
     monkeypatch.setattr(os, "open", fail_idea_open)
     created: List[str] = []
     monkeypatch.setattr(cli, "_make_runner", lambda p: created.append("runner"))
-    monkeypatch.setattr(cli, "OvernightRun", lambda *a, **k: created.append("run"))
+    monkeypatch.setattr(ov_mod, "OvernightRun", lambda *a, **k: created.append("run"))
 
     args = Namespace(
         objective="new task",
@@ -105,8 +106,8 @@ def test_m1_cli_aborts_before_runner_on_system_brief_failure(
     paths = _make_workspace(tmp_path)
     monkeypatch.setattr(cli, "project_paths", lambda: paths)
     monkeypatch.setattr(cli, "_ensure_initialized", lambda p: True)
-    monkeypatch.setattr(cli.sandbox, "in_container", lambda **kw: True)
-    monkeypatch.setattr(cli.sandbox, "require_container", lambda **kw: None)
+    monkeypatch.setattr(sandbox, "in_container", lambda **kw: True)
+    monkeypatch.setattr(sandbox, "require_container", lambda **kw: None)
 
     orig_write_text = Path.write_text
 
@@ -118,7 +119,7 @@ def test_m1_cli_aborts_before_runner_on_system_brief_failure(
     monkeypatch.setattr(Path, "write_text", fail_brief)
     created: List[str] = []
     monkeypatch.setattr(cli, "_make_runner", lambda p: created.append("runner"))
-    monkeypatch.setattr(cli, "OvernightRun", lambda *a, **k: created.append("run"))
+    monkeypatch.setattr(ov_mod, "OvernightRun", lambda *a, **k: created.append("run"))
 
     args = Namespace(
         objective="new task",
@@ -146,7 +147,7 @@ def test_m4_tui_stop_then_same_name_start_retires_stale_stop_and_preserves_post_
         add_log=lambda msg, level="INFO": logs.append(f"{level}:{msg}"),
         set_phase=lambda phase, busy=False: None,
     )
-    disp = object.__new__(CommandDispatcher)
+    disp = object.__new__(Worker)
     disp.paths = paths
     disp.state = state
     disp.clk_cfg = {}
@@ -190,11 +191,11 @@ def test_m4_tui_stop_then_same_name_start_retires_stale_stop_and_preserves_post_
 
     monkeypatch.setattr(cli, "project_paths", lambda: paths)
     monkeypatch.setattr(cli, "_ensure_initialized", lambda p: True)
-    monkeypatch.setattr(cli.sandbox, "in_container", lambda **kw: True)
-    monkeypatch.setattr(cli.sandbox, "require_container", lambda **kw: None)
+    monkeypatch.setattr(sandbox, "in_container", lambda **kw: True)
+    monkeypatch.setattr(sandbox, "require_container", lambda **kw: None)
     monkeypatch.setattr(cli, "_make_runner", lambda p: object())
     monkeypatch.setattr(cli, "_make_evaluator", lambda p: object())
-    monkeypatch.setattr(cli, "OvernightRun", _FakeRun)
+    monkeypatch.setattr(ov_mod, "OvernightRun", _FakeRun)
 
     child_args = Namespace(
         objective="ship fix",
@@ -237,11 +238,11 @@ def test_m4_cli_direct_start_retires_stale_stop(
 
     monkeypatch.setattr(cli, "project_paths", lambda: paths)
     monkeypatch.setattr(cli, "_ensure_initialized", lambda p: True)
-    monkeypatch.setattr(cli.sandbox, "in_container", lambda **kw: True)
-    monkeypatch.setattr(cli.sandbox, "require_container", lambda **kw: None)
+    monkeypatch.setattr(sandbox, "in_container", lambda **kw: True)
+    monkeypatch.setattr(sandbox, "require_container", lambda **kw: None)
     monkeypatch.setattr(cli, "_make_runner", lambda p: object())
     monkeypatch.setattr(cli, "_make_evaluator", lambda p: object())
-    monkeypatch.setattr(cli, "OvernightRun", _FakeRun)
+    monkeypatch.setattr(ov_mod, "OvernightRun", _FakeRun)
 
     args = Namespace(
         objective="direct cli run",

@@ -27,7 +27,16 @@ from pydantic import BaseModel
 from ..config import Paths, load_clk_config
 from ..log import get_logger, log_exception
 from ..orchestration import sandbox, sandbox_launcher
-from ..orchestration.overnight import END_STATE_FILE, RUNS_DIRNAME, OvernightError, load_end_state, validate_run_name
+from ..orchestration.overnight import (
+    END_STATE_FILE,
+    RUNS_DIRNAME,
+    OvernightAlreadyRunningError,
+    OvernightError,
+    clear_active_run,
+    load_end_state,
+    run_serialized_start,
+    validate_run_name,
+)
 from ..utils.activity_log import log_event
 from .router import _require_workspace, router
 
@@ -151,6 +160,8 @@ def _start_in_container_async(
             OvernightRun(paths, ov_cfg, runner=_make_runner(paths), evaluator=_make_evaluator(paths)).run()
         except Exception as exc:  # background thread: record and stop
             log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+        finally:
+            clear_active_run(paths, run_name, run_id)
 
     threading.Thread(target=_target, daemon=True).start()
 
@@ -170,16 +181,21 @@ async def start_overnight(
     cfg = load_clk_config(paths)
     run_id = uuid.uuid4().hex
     argv = _build_argv(req, run_name, run_id)
-    # Retire any stale STOP marker from a prior run of this name before accepting a new start;
-    # any stop arriving after this point (even before provider registration) is preserved.
-    stale_stop = paths.state / RUNS_DIRNAME / run_name / "STOP"
-    try:
-        stale_stop.unlink(missing_ok=True)
-    except OSError as exc:
-        log_exception("webui_api.overnight.clear_stale_stop", exc)
-        raise HTTPException(status_code=500, detail=f"failed to clear previous STOP marker: {exc}") from exc
     if not sandbox.in_container() and not req.allow_unsandboxed:
         try:
+            log_path = paths.logs / f"overnight-{run_name}.log"
+            run_serialized_start(
+                paths,
+                run_name,
+                run_id,
+                lambda: sandbox_launcher.launch_background(
+                    sandbox_launcher.docker_runner_background,
+                    cfg,
+                    str(paths.root),
+                    argv=argv,
+                    log_path=str(log_path),
+                ),
+            )
             log_event(
                 paths,
                 "overnight_started",
@@ -187,14 +203,9 @@ async def start_overnight(
                 objective=req.objective.strip(),
                 containerized=True,
             )
-            log_path = paths.logs / f"overnight-{run_name}.log"
-            sandbox_launcher.launch_background(
-                sandbox_launcher.docker_runner_background,
-                cfg,
-                str(paths.root),
-                argv=argv,
-                log_path=str(log_path),
-            )
+        except OvernightAlreadyRunningError as exc:
+            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -214,6 +225,21 @@ async def start_overnight(
         log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if sandbox.in_container() or req.allow_unsandboxed:
+        try:
+            run_serialized_start(
+                paths,
+                run_name,
+                run_id,
+                lambda: _start_in_container_async(paths, cfg, run_name, req, run_id),
+            )
+        except OvernightAlreadyRunningError as exc:
+            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            log_exception("webui_api.overnight.start_in_container", exc)
+            log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+            raise HTTPException(status_code=500, detail=f"failed to start overnight run: {exc}") from exc
     log_event(
         paths,
         "overnight_started",
@@ -221,13 +247,6 @@ async def start_overnight(
         objective=req.objective.strip(),
         containerized=sandbox.in_container(),
     )
-    if sandbox.in_container() or req.allow_unsandboxed:
-        try:
-            _start_in_container_async(paths, cfg, run_name, req, run_id)
-        except Exception as exc:
-            log_exception("webui_api.overnight.start_in_container", exc)
-            log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
-            raise HTTPException(status_code=500, detail=f"failed to start overnight run: {exc}") from exc
     return {
         "ok": True,
         "workspace_id": workspace_id,

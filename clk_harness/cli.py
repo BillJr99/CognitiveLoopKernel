@@ -23,6 +23,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import uuid
 import venv
 from datetime import datetime
 from pathlib import Path
@@ -291,7 +292,7 @@ def _capture_idea(paths: Paths, statement: str, title: Optional[str] = None) -> 
         "captured_at": datetime.now().isoformat(timespec="seconds"),
         "tags": [],
     }
-    save_json(paths.state / "idea.json", payload)
+    save_json(paths.state / "idea.json", payload, raise_on_error=True)
     brief_path = paths.state / "system_brief.md"
     brief_path.write_text(
         f"# System brief\n\n**Title:** {title}\n\n## Idea\n{statement}\n\n"
@@ -314,7 +315,7 @@ def cmd_idea(args: argparse.Namespace) -> int:
         "captured_at": datetime.now().isoformat(timespec="seconds"),
         "tags": args.tag or [],
     }
-    save_json(paths.state / "idea.json", payload)
+    save_json(paths.state / "idea.json", payload, raise_on_error=True)
 
     brief_path = paths.state / "system_brief.md"
     brief = textwrap.dedent(
@@ -559,7 +560,15 @@ def build_overnight_argv(args: argparse.Namespace) -> List[str]:
 def cmd_overnight(args: argparse.Namespace) -> int:
     """Hands-off overnight loop; re-executes inside CLK's Docker container by default."""
     from .orchestration import sandbox, sandbox_launcher
-    from .orchestration.overnight import OvernightConfig, OvernightError, OvernightRun, validate_run_name
+    from .orchestration.overnight import (
+        OvernightAlreadyRunningError,
+        OvernightConfig,
+        OvernightError,
+        OvernightRun,
+        clear_active_run,
+        run_serialized_start,
+        validate_run_name,
+    )
     from .utils.activity_log import log_event
 
     paths = project_paths()
@@ -586,20 +595,31 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         print("overnight: --worktree and --push are not supported yet", file=sys.stderr)
         return 2
 
+    existing_run_id = str(getattr(args, "run_id", None) or "").strip()
+
     if not sandbox.in_container() and not allow_unsandboxed:
+        run_id = existing_run_id or uuid.uuid4().hex
         argv = build_overnight_argv(args)
+        if not existing_run_id:
+            argv += ["--run-id", run_id]
         log_path = paths.logs / f"overnight-{run_name}.log"
         try:
+            def _launch_docker() -> object:
+                return sandbox_launcher.launch_background(
+                    sandbox_launcher.docker_runner_background,
+                    cfg,
+                    str(paths.root),
+                    argv=argv,
+                    log_path=str(log_path),
+                )
+
+            if existing_run_id:
+                handle = _launch_docker()
+            else:
+                handle = run_serialized_start(paths, run_name, run_id, _launch_docker)
             log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
-            handle = sandbox_launcher.launch_background(
-                sandbox_launcher.docker_runner_background,
-                cfg,
-                str(paths.root),
-                argv=argv,
-                log_path=str(log_path),
-            )
             print(f"overnight started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}", file=sys.stderr)
-        except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
+        except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
             print(
                 f"overnight refused outside container: {exc} "
@@ -622,26 +642,42 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             _capture_idea(paths, objective)
         except Exception as exc:
             log_exception("cli.cmd_overnight.capture_idea", exc)
-    runner = _make_runner(paths)
-    evaluator = _make_evaluator(paths)
-    ov_cfg = OvernightConfig(
-        run_name=run_name,
-        run_id=str(getattr(args, "run_id", None) or ""),
-        branch=resume or None,
-        max_iterations=int(args.max_iterations) if getattr(args, "max_iterations", None) is not None else 20,
-        max_tokens=int(args.max_tokens) if getattr(args, "max_tokens", None) is not None else 200_000,
-        max_hours=float(args.max_hours) if getattr(args, "max_hours", None) is not None else 8.0,
-        allow_unsandboxed=allow_unsandboxed,
-    )
-    log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=sandbox.in_container())
+            log_event(paths, "overnight_aborted", run_name=run_name, reason=f"failed to capture idea: {exc}")
+            print(f"overnight failed: could not capture objective: {exc}", file=sys.stderr)
+            close_log()
+            return 2
+    run_id = existing_run_id or uuid.uuid4().hex
+    if not existing_run_id:
+        try:
+            run_serialized_start(paths, run_name, run_id, lambda: None)
+        except OvernightAlreadyRunningError as exc:
+            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            print(f"overnight refused: {exc}", file=sys.stderr)
+            close_log()
+            return 2
     try:
-        run = OvernightRun(paths, ov_cfg, runner=runner, evaluator=evaluator)
-        result = run.run()
-    except (OvernightError, sandbox.SandboxRefused) as exc:
-        log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
-        print(f"overnight failed: {exc}", file=sys.stderr)
-        close_log()
-        return 2
+        runner = _make_runner(paths)
+        evaluator = _make_evaluator(paths)
+        ov_cfg = OvernightConfig(
+            run_name=run_name,
+            run_id=run_id,
+            branch=resume or None,
+            max_iterations=int(args.max_iterations) if getattr(args, "max_iterations", None) is not None else 20,
+            max_tokens=int(args.max_tokens) if getattr(args, "max_tokens", None) is not None else 200_000,
+            max_hours=float(args.max_hours) if getattr(args, "max_hours", None) is not None else 8.0,
+            allow_unsandboxed=allow_unsandboxed,
+        )
+        log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=sandbox.in_container())
+        try:
+            run = OvernightRun(paths, ov_cfg, runner=runner, evaluator=evaluator)
+            result = run.run()
+        except (OvernightError, sandbox.SandboxRefused) as exc:
+            log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+            print(f"overnight failed: {exc}", file=sys.stderr)
+            close_log()
+            return 2
+    finally:
+        clear_active_run(paths, run_name, run_id)
     log_event(
         paths,
         "overnight_completed" if result.status == "complete" else "overnight_aborted",

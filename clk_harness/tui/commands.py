@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -305,7 +306,14 @@ class Worker(threading.Thread):
     def _do_overnight(self, payload: Dict[str, Any]) -> None:
         """Handle /overnight <objective>|stop|status inside the TUI worker."""
         from ..orchestration import sandbox, sandbox_launcher
-        from ..orchestration.overnight import RUNS_DIRNAME, OvernightError, load_end_state, validate_run_name
+        from ..orchestration.overnight import (
+            RUNS_DIRNAME,
+            OvernightAlreadyRunningError,
+            OvernightError,
+            load_end_state,
+            run_serialized_start,
+            validate_run_name,
+        )
         from ..utils.activity_log import log_event
 
         action = str(payload.get("action") or "status").lower()
@@ -347,23 +355,30 @@ class Worker(threading.Thread):
 
         self.state.set_phase("overnight", busy=True)
         try:
+            run_id = uuid.uuid4().hex
             argv = ["clk", "overnight", objective]
             if run_name != "nightly":
                 argv += ["--run-name", run_name]
+            argv += ["--run-id", run_id]
             log_path = self.paths.logs / f"overnight-{run_name}.log"
-            log_event(self.paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
-            handle = sandbox_launcher.launch_background(
-                sandbox_launcher.docker_runner_background,
-                self.clk_cfg,
-                str(self.paths.root),
-                argv=argv,
-                log_path=str(log_path),
+            handle = run_serialized_start(
+                self.paths,
+                run_name,
+                run_id,
+                lambda: sandbox_launcher.launch_background(
+                    sandbox_launcher.docker_runner_background,
+                    self.clk_cfg,
+                    str(self.paths.root),
+                    argv=argv,
+                    log_path=str(log_path),
+                ),
             )
+            log_event(self.paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
             self.state.add_log(
                 f"overnight ({run_name}) started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}",
                 level="INFO",
             )
-        except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
+        except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(self.paths, "overnight_refused", run_name=run_name, reason=str(exc))
             self.state.add_log(f"overnight refused: {exc}", level="ERROR")
         finally:
