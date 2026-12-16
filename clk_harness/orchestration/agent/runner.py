@@ -19,7 +19,9 @@ from typing import Any, Dict, List, Optional
 
 from ...config import Paths
 from ...log import get_logger, log_exception
-from ...mcp_client import MCPError, load_servers, write_passthrough
+from ...mcp_client import ConfigError, MCPError, load_servers, write_passthrough
+from ...user_config import load_config as load_user_config
+from ...user_config import project_config_path
 from ...providers import AgentProvider, AgentRequest, AgentResponse, load_provider
 from ...utils.activity_log import log_event
 from .. import casting as _casting
@@ -83,8 +85,11 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
         """
         if self._mcp_servers is None:
             try:
-                self._mcp_servers = load_servers(self.paths.root)
-            except MCPError as exc:
+                cfg: Dict[str, Any] = dict(self.clk_cfg or {})
+                if not cfg.get("mcp") and project_config_path(self.paths.root).is_file():
+                    cfg = load_user_config(self.paths.root)
+                self._mcp_servers = load_servers(self.paths.root, cfg)
+            except (MCPError, ConfigError) as exc:
                 logger.warning(f"mcp: {exc}")
                 self._mcp_servers = {}
             if self._mcp_servers:

@@ -98,7 +98,11 @@ def test_misplaced_mcp_env_block_is_refused(
 
 def test_missions_mcp_doc_has_no_em_dash() -> None:
     missions = Path(__file__).resolve().parents[1] / "docs" / "MISSIONS.md"
-    mcp_lines = [line for line in missions.read_text(encoding="utf-8").splitlines() if "ACTION: mcp" in line]
+    mcp_lines = [
+        line
+        for line in missions.read_text(encoding="utf-8").splitlines()
+        if "ACTION: mcp" in line
+    ]
     assert mcp_lines
     for line in mcp_lines:
         assert "\u2014" not in line

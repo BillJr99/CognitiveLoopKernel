@@ -393,7 +393,7 @@ def apply_actions(
             if action.kind == "mcp":
                 pre_cmds = len(result.commands_run)
                 pre_errors = len(result.errors)
-                _do_mcp(paths, action, result, mcp_servers)
+                _do_mcp(paths, action, result, mcp_servers, clk_cfg)
                 called = len(result.commands_run) > pre_cmds
                 output = result.command_outputs[-1] if called and result.command_outputs else ""
                 errors = result.errors[pre_errors:]
@@ -594,6 +594,7 @@ def _do_mcp(
     action: Action,
     result: ActionResult,
     servers: Optional[Dict[str, Any]],
+    clk_cfg: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Call one MCP tool.
 
@@ -607,8 +608,16 @@ def _do_mcp(
         return
     try:
         from ..mcp_client import MCPClient, check_server_env, load_servers
+        from ..user_config import load_config as load_user_config
+        from ..user_config import project_config_path
 
-        resolved = dict(servers) if servers is not None else load_servers(paths.root)
+        if servers is not None:
+            resolved = dict(servers)
+        else:
+            cfg: Dict[str, Any] = dict(clk_cfg or {})
+            if not cfg.get("mcp") and project_config_path(paths.root).is_file():
+                cfg = load_user_config(paths.root)
+            resolved = load_servers(paths.root, cfg)
         if not resolved:
             result.skipped.append("mcp: no servers configured")
             return

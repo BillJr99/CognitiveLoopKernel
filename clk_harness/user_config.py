@@ -112,7 +112,16 @@ def _mcp_env_path(path: str) -> bool:
     credential-shaped key is still refused.
     """
     parts = [part.lower() for part in path.split(".")] if path else []
-    return len(parts) >= 3 and parts[0] == "mcp" and parts[-1] == "env"
+    return (
+        (len(parts) == 4 and parts[0] == "mcp" and parts[1] == "mcpservers" and parts[3] == "env")
+        or (
+            len(parts) == 5
+            and parts[0] == "mcp"
+            and parts[1] == "config"
+            and parts[2] == "mcpservers"
+            and parts[4] == "env"
+        )
+    )
 
 
 def _check_mcp_env(data: Dict[str, Any], source: Path) -> None:
