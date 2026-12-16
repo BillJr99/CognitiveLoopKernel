@@ -141,6 +141,7 @@ class ExperimentsAPI:
         self._ensure_repo()
 
         branch_name = self._find_branch(n)
+        self._ensure_undecided(n)
 
         main = self._main_branch()
         self._run_git(["checkout", main])
@@ -163,14 +164,17 @@ class ExperimentsAPI:
         self._ensure_repo()
 
         branch_name = self._find_branch(n)
+        self._ensure_undecided(n)
         worktree = self.worktrees_dir / branch_name.replace("exp/", "exp-")
         branch_sha = self._run_git(["rev-parse", f"refs/heads/{branch_name}"])
 
+        # Remove first (forced: discard means discard) so a failure leaves
+        # no tag or JSONL record behind.
+        if worktree.exists():
+            self._run_git(["worktree", "remove", "--force", str(worktree)])
+
         self._run_git(["tag", f"discard/{n}", branch_sha])
         self._record_experiment_outcome(n, branch_name, "discard", score, reason)
-
-        if worktree.exists():
-            self._run_git(["worktree", "remove", str(worktree)])
 
         log(f"Discarded experiment {n} with score {score}: {reason}")
 
@@ -231,7 +235,13 @@ class ExperimentsAPI:
 
         # Detach so this does not collide with the experiment's own
         # worktree, which already has the branch checked out.
-        self._run_git(["worktree", "add", "--detach", str(detached_path), branch_name])
+        if detached_path.exists():
+            # Reuse the existing view and move it to the branch's tip.
+            self._run_git(["checkout", "--detach", branch_name], cwd=detached_path)
+        else:
+            self._run_git(
+                ["worktree", "add", "--detach", str(detached_path), branch_name]
+            )
 
         log(f"Checked out experiment {n} at {detached_path} (detached)")
         return detached_path
@@ -243,6 +253,12 @@ class ExperimentsAPI:
             raise ValueError(f"No experiment found with number {n}")
         return self._branch_name(matching[0])
 
+    def _ensure_undecided(self, n: str) -> None:
+        """Raise ValueError if experiment ``n`` already has a keep/discard tag."""
+        for kind in ("keep", "discard"):
+            if self._run_git(["tag", "-l", f"{kind}/{n}"]).strip():
+                raise ValueError(f"Experiment {n} already decided ({kind})")
+
     def _read_outcome(self, n: str):
         """Return ``(score, reason)`` from the JSONL outcome record, if any."""
         if not self.experiments_jsonl.exists():
@@ -250,11 +266,18 @@ class ExperimentsAPI:
         try:
             with open(self.experiments_jsonl, "r", encoding="utf-8") as f:
                 for line in f:
-                    record = json.loads(line.strip())
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        log_exception("parsing experiments.jsonl line", exc)
+                        continue
                     # Start records carry no score; use the outcome record.
                     if record.get("n") == n and "score" in record:
                         return record.get("score"), record.get("reason")
-        except Exception as exc:
+        except OSError as exc:
             log_exception("reading experiments.jsonl", exc)
         return None, None
 
