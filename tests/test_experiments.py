@@ -193,3 +193,62 @@ def test_checkout_readonly_path(tmp_path: Path) -> None:
     # The detached worktree is on a detached HEAD (no symbolic ref).
     result = api._run_git(["symbolic-ref", "HEAD"], cwd=checkout_path, check=False)
     assert result.strip() == ""
+
+
+def test_checkout_twice_refreshes_worktree(tmp_path: Path) -> None:
+    """H1: a second checkout reuses the detached worktree and sees new commits."""
+    api = ExperimentsAPI(tmp_path)
+    exp = api.start("test-slug")
+    first = api.checkout(exp.n)
+
+    (exp.worktree / "later.txt").write_text("later")
+    api._run_git(["add", "later.txt"], cwd=exp.worktree)
+    api._run_git(["commit", "-m", "Later"], cwd=exp.worktree)
+
+    second = api.checkout(exp.n)
+    assert second == first
+    assert (second / "later.txt").read_text() == "later"
+
+
+def test_discard_dirty_worktree_is_clean(tmp_path: Path) -> None:
+    """M1: discarding a dirty worktree succeeds and leaves no partial state."""
+    api = ExperimentsAPI(tmp_path)
+    exp = api.start("test-slug")
+    (exp.worktree / "dirty.txt").write_text("uncommitted")
+
+    api.discard(exp.n, 0.1, "dirty")
+
+    assert not exp.worktree.exists()
+    assert "discard/001" in api._run_git(["tag", "-l", "discard/001"])
+    assert [h["outcome"] for h in api.history()] == ["discard"]
+
+
+def test_keep_or_discard_rejects_decided_experiment(tmp_path: Path) -> None:
+    """M2: an experiment with a keep or discard tag cannot be decided again."""
+    api = ExperimentsAPI(tmp_path)
+    kept = api.start("a")
+    api.keep(kept.n, 0.9, "good")
+    with pytest.raises(ValueError):
+        api.discard(kept.n, 0.1, "changed mind")
+    with pytest.raises(ValueError):
+        api.keep(kept.n, 0.9, "again")
+
+    dropped = api.start("b")
+    api.discard(dropped.n, 0.1, "bad")
+    with pytest.raises(ValueError):
+        api.keep(dropped.n, 0.9, "changed mind")
+    with pytest.raises(ValueError):
+        api.discard(dropped.n, 0.1, "again")
+
+    assert len(api.history()) == 2
+
+
+def test_read_outcome_skips_blank_and_bad_lines(tmp_path: Path) -> None:
+    """M3: blank or malformed JSONL lines do not hide later outcomes."""
+    api = ExperimentsAPI(tmp_path)
+    exp = api.start("test-slug")
+    api.discard(exp.n, 0.3, "meh")
+    text = api.experiments_jsonl.read_text()
+    api.experiments_jsonl.write_text("\n{not json\n\n" + text)
+
+    assert api._read_outcome(exp.n) == (0.3, "meh")
