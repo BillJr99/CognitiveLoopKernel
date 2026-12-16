@@ -9,16 +9,16 @@ because the container boundary already isolates the run. A config value
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 
-def in_docker(environ: Optional[Dict[str, str]] = None) -> bool:
+def in_docker(environ: Optional[Mapping[str, str]] = None) -> bool:
     """Return True when the run is inside the clk container."""
     env = os.environ if environ is None else environ
     return env.get("CLK_IN_DOCKER") == "1"
 
 
-def _config_hook(environ: Dict[str, str]) -> Optional[bool]:
+def _config_hook(environ: Mapping[str, str]) -> Optional[bool]:
     """Read ``team.hook`` from the merged user/project config, if present."""
     try:
         from .config import find_project_root
@@ -35,7 +35,7 @@ def _config_hook(environ: Dict[str, str]) -> Optional[bool]:
 
 def safety_hook_enabled(
     config: Optional[Dict[str, Any]] = None,
-    environ: Optional[Dict[str, str]] = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> bool:
     """Resolve the safety-hook default, honoring an explicit config override."""
     env = os.environ if environ is None else environ

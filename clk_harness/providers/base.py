@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ..container import safety_hook_enabled
 from ..log import get_logger
@@ -383,7 +383,7 @@ YOLO_FLAGS: Dict[str, List[str]] = {
 def yolo_args(
     provider: str,
     config: Optional[Dict[str, Any]] = None,
-    environ: Optional[Dict[str, str]] = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     """Return the skip-permission flags for ``provider`` when autonomous.
 
