@@ -240,3 +240,35 @@ def test_save_preserves_comments_and_order(tmp_path):
     assert "# keep this" in text
     assert "# text" not in text
     assert list(yaml.safe_load(text).items()) == [("z", 2), ("a", "changed")]
+
+
+def test_save_keeps_notes_with_reordered_sections(tmp_path):
+    target = tmp_path / "config.yaml"
+    target.write_text("# Costs\nbudget:\n  max_usd: 1  # Cap\n# Engines\nproviders: {}\n")
+    save_config(target, {"providers": {}, "budget": {"max_usd": 2}})
+    text = target.read_text()
+    assert "# Engines\nproviders: {}\n# Costs\nbudget:" in text
+    assert text.index("budget:") < text.index("# Cap")
+    assert yaml.safe_load(text)["budget"]["max_usd"] == 2
+
+
+@pytest.mark.parametrize("broken", ['bad: "unfinished', "bad: ["])
+def test_save_replaces_malformed_yaml(tmp_path, broken):
+    target = tmp_path / "config.yaml"
+    target.write_text(broken)
+    save_config(target, {"budget": {}})
+    assert yaml.safe_load(target.read_text()) == {"budget": {}}
+
+
+@pytest.mark.parametrize("method, expected", [("api_key", "codex"), ("claude.ai", "claude")])
+def test_claude_status_requires_independent_login(tmp_path, method, expected):
+    binary = tmp_path / "claude"
+    binary.write_text(
+        "#!/bin/sh\n"
+        f"""echo '{{"loggedIn":true,"authMethod":"{method}"}}'\n"""
+    )
+    binary.chmod(0o755)
+    assert detect_provider(
+        env={"OPENAI_API_KEY": "example"},
+        which=lambda name: str(binary) if name == "claude" else None,
+    ) == expected

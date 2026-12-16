@@ -279,3 +279,15 @@ def test_workspace_venv_is_private(tmp_path):
     project = workspace.__wrapped__(tmp_path / "project", template)
     (project / ".clk" / "venv" / "marker").touch()
     assert not (original / "marker").exists()
+
+
+def test_workspace_venv_scripts_use_project_interpreter(tmp_path):
+    template = tmp_path / "template"
+    scripts = template / ".clk/venv/bin"
+    scripts.mkdir(parents=True)
+    original = f"#!{scripts}/python\n"
+    (scripts / "pip").write_text(original)
+    project = workspace.__wrapped__(tmp_path / "project", template)
+    copied = project / ".clk/venv/bin"
+    assert (copied / "pip").read_text() == f"#!{copied}/python\n"
+    assert (scripts / "pip").read_text() == original
