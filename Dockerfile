@@ -1,9 +1,9 @@
 FROM python:3.11-slim
 
 # System deps: git (harness commits), curl/gnupg/ca-certificates (NodeSource
-# setup), tmux (interactive sessions) and awk (the herdr installer).
+# setup), tmux (interactive sessions) and gawk (the herdr installer).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git curl ca-certificates gnupg tmux awk \
+        git curl ca-certificates gnupg tmux gawk \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js LTS via NodeSource (needed for claude, codex, gemini, pi CLIs).
