@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -128,6 +129,7 @@ def test_kickoff_rejects_unknown_option(kickoff_sandbox: Path) -> None:
     assert "unknown option" in out or "unrecognized arguments" in out
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_kickoff_creates_independent_git_repo(kickoff_sandbox: Path) -> None:
     """Each kickoff dir gets its own .git so its commits don't land in
     whichever repo happens to wrap the workspace."""

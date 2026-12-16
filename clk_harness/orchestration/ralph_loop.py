@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from ..config import Paths
 from ..git_ops import (
@@ -64,11 +64,22 @@ class RalphLoop:
         evaluator: Evaluator,
         *,
         max_iterations: int = 20,
+        on_outcome: Optional[Callable[[IterationOutcome], Optional[str]]] = None,
+        prompt_extra: Optional[
+            Union[Dict[str, Any], Callable[[int, List[IterationOutcome]], Dict[str, Any]]]
+        ] = None,
     ) -> None:
         self.paths = paths
         self.runner = runner
         self.evaluator = evaluator
         self.max_iterations = max_iterations
+        # Optional wrapper hooks (the overnight loop uses both; default runs
+        # behave exactly as before). ``on_outcome`` sees every recorded
+        # outcome and may return ``"stop"`` to end the loop after it.
+        # ``prompt_extra`` adds keys to each iteration's prompt ``extra`` —
+        # either a fixed mapping or a callable of (index, past outcomes).
+        self.on_outcome = on_outcome
+        self.prompt_extra = prompt_extra
 
     def _observer_log(self, line: str) -> None:
         """Mirror a status line to both the log file and the TUI status pane."""
@@ -85,9 +96,18 @@ class RalphLoop:
         plateau_streak = 0
         for i in range(1, self.max_iterations + 1):
             adaptive_extra = self._adaptive_extra(outcomes)
+            if self.prompt_extra is not None:
+                if callable(self.prompt_extra):
+                    hook_extra = self.prompt_extra(i, outcomes)
+                else:
+                    hook_extra = self.prompt_extra
+                if hook_extra:
+                    adaptive_extra = {**adaptive_extra, **hook_extra}
             outcome = self._iterate(i, dry_run=dry_run, adaptive_extra=adaptive_extra)
             outcomes.append(outcome)
             self._record(outcome)
+            if self.on_outcome is not None and self.on_outcome(outcome) == "stop":
+                break
             if self._is_done():
                 log("ralph: completion criteria met; stopping")
                 break

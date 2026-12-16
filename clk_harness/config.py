@@ -79,6 +79,30 @@ class Paths:
         # so paths.workspace == paths.root. Old call sites keep working.
         self.workspace = self.root
 
+    @classmethod
+    def for_worktree(cls, paths: "Paths", wt: Path | str) -> "Paths":
+        """A Paths rooted at a worktree whose ``.clk`` tree stays on the main project.
+
+        The crew worktree holds the checkout; state, logs, runs and config
+        keep pointing at the project the task was created from.
+        """
+        inst = cls(Path(wt))
+        inst.clk = paths.clk
+        inst.config = paths.config
+        inst.workflows = paths.workflows
+        inst.prompts = paths.prompts
+        inst.state = paths.state
+        inst.logs = paths.logs
+        inst.tools = paths.tools
+        inst.venv = paths.venv
+        inst.runs = paths.runs
+        inst.backups = paths.backups
+        inst.cache = paths.cache
+        inst.blackboard = paths.blackboard
+        inst.harness = paths.harness
+        inst.workspace = inst.root
+        return inst
+
     def ensure(self) -> None:
         """Create all directories. Idempotent."""
         for p in [
@@ -127,7 +151,13 @@ def load_json(path: Path, default: Optional[Dict[str, Any]] = None) -> Dict[str,
         return dict(default or {})
 
 
-def save_json(path: Path, data: Dict[str, Any], *, backup: bool = True) -> None:
+def save_json(
+    path: Path,
+    data: Dict[str, Any],
+    *,
+    backup: bool = True,
+    raise_on_error: bool = False,
+) -> None:
     """Atomically write JSON to ``path``.
 
     Writes to a sibling tempfile, fsyncs, rotates the previous file to
@@ -158,6 +188,8 @@ def save_json(path: Path, data: Dict[str, Any], *, backup: bool = True) -> None:
     except Exception as exc:
         print(f"[config.save_json] failed to write {path}: {exc}", file=sys.stderr)
         traceback.print_exc()
+        if raise_on_error:
+            raise
 
 
 # Default config payloads -----------------------------------------------------
@@ -298,6 +330,20 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "self_reflect_preamble": True,
         "min_debate_rounds": 1,
     },
+    # Crew fleet (firstmate s08/s03): per-task dispatch profiles and where
+    # finished work goes. Every profile key is optional; unknown profiles fall
+    # back to "default". ship_mode alone carries the s03 defaults; structured
+    # keys (yolo, branch_prefix, pr_manual) stay absent unless set explicitly.
+    # A task whose mode is the local-only default defers to ship_mode, any
+    # other task mode wins as its own spec, and the read-only scout shape
+    # always stays local.
+    "crew": {
+        "profiles": {"default": {"launcher": "pi", "provider": None}},
+        "routing": {},
+        # local-only | direct-pr, plus +modifiers and "key=value" pairs
+        # ("direct-pr+yolo branch=feat/ pr=manual").
+        "ship_mode": "local-only",
+    },
     # FM2 — machine-checkable completion gate. ACTION:done becomes a *request*;
     # the loop only stops (writes done_granted.md) when every enabled check
     # passes. Adaptive: tests-green is relaxed when no real test command exists.
@@ -350,6 +396,27 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "supersede_auto_refine": True,
         # Extra critique lenses layered on top of the preset's.
         "focus": [],
+    },
+    # Hands-off (overnight) container (s20): when a run is outside CLK's
+    # Docker container, orchestration/sandbox_launcher.py re-executes it in
+    # the CLK image. The launcher mounts only the target worktree at /work.
+    "overnight": {
+        "container": {
+            # The CLK image to re-execute into (built from the Dockerfile).
+            "image": "clk",
+            # Resource caps applied to the container.
+            "memory": "4g",
+            "cpus": 2,
+            "pids": 512,
+            # Provider variables passed by NAME only (--env NAME); the values
+            # stay in the host environment and never reach the command line.
+            "env_names": [],
+            # Optional network allowlist. When set, a user-defined network is
+            # used (see docs/CONFIGURATION.md, "Overnight container"); when
+            # null, the normal bridge is used and the docs carry a warning.
+            "allow_hosts": None,
+            "network": "clk-overnight",
+        }
     },
 }
 

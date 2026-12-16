@@ -17,6 +17,9 @@
 #   --run-install            Set CLK_RUN_INSTALL=true
 #   -h, --help               Show this help
 #
+# DEPRECATED: This script is deprecated and will be removed in the next release.
+# Use 'clk "prompt"' instead to create a new project.
+#
 # The kickoff flow itself — .env handling, the setup wizard, workspace
 # scaffolding, CLK_* env-var overrides, provider activation, and the
 # pipeline/TUI drivers — lives in clk_harness/kickoff.py.  This script
@@ -28,6 +31,11 @@
 # `git clone` with nothing but bash + python3 installed.
 
 set -euo pipefail
+
+# Print deprecation warning
+echo "WARNING: './kickoff.sh' is deprecated and will be removed in the next release." >&2
+echo "Use 'clk \"prompt\"' instead to create a new project." >&2
+echo "" >&2
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 

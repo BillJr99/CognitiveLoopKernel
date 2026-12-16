@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -114,6 +115,8 @@ class Worker(threading.Thread):
             self._do_workflow(job.payload or "engineering")
         elif job.kind == "mission":
             self._do_mission()
+        elif job.kind == "overnight":
+            self._do_overnight(job.payload or {})
         elif job.kind == "loop":
             payload = job.payload or {}
             self._do_loop(
@@ -299,6 +302,87 @@ class Worker(threading.Thread):
                     "next steps: type a follow-up message to keep going, "
                     "/loop ralph 5 to refine, /undo to revert, or /quit to exit."
                 )
+
+    def _do_overnight(self, payload: Dict[str, Any]) -> None:
+        """Handle /overnight <objective>|stop|status inside the TUI worker."""
+        from ..orchestration import sandbox, sandbox_launcher
+        from ..orchestration.overnight import (
+            RUNS_DIRNAME,
+            OvernightAlreadyRunningError,
+            OvernightError,
+            load_end_state,
+            run_serialized_start,
+            validate_run_name,
+        )
+        from ..utils.activity_log import log_event
+
+        action = str(payload.get("action") or "status").lower()
+        try:
+            run_name = validate_run_name(str(payload.get("run_name") or "nightly").strip() or "nightly")
+        except OvernightError as exc:
+            self.state.add_log(f"overnight: {exc}", level="WARN")
+            return
+
+        if action == "status":
+            end_state = load_end_state(self.paths, run_name)
+            stop_file = self.paths.state / RUNS_DIRNAME / run_name / "STOP"
+            if end_state:
+                self.state.add_log(
+                    f"overnight ({run_name}): {end_state.get('status')} "
+                    f"branch={end_state.get('branch') or 'n/a'} "
+                    f"iters={end_state.get('iterations', 0)} "
+                    f"reason={end_state.get('reason') or ''}",
+                    level="INFO",
+                )
+            elif stop_file.is_file():
+                self.state.add_log(f"overnight ({run_name}): stop requested", level="INFO")
+            else:
+                self.state.add_log(f"overnight ({run_name}): idle", level="INFO")
+            return
+
+        if action == "stop":
+            run_dir = self.paths.state / RUNS_DIRNAME / run_name
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "STOP").write_text("stop\n", encoding="utf-8")
+            log_event(self.paths, "overnight_stop_requested", run_name=run_name)
+            self.state.add_log(f"overnight ({run_name}): graceful stop requested", level="INFO")
+            return
+
+        objective = str(payload.get("objective") or "").strip()
+        if not objective:
+            self.state.add_log("usage: /overnight <objective> | stop | status", level="WARN")
+            return
+
+        self.state.set_phase("overnight", busy=True)
+        try:
+            run_id = uuid.uuid4().hex
+            argv = ["clk", "overnight", objective]
+            if run_name != "nightly":
+                argv += ["--run-name", run_name]
+            argv += ["--run-id", run_id]
+            log_path = self.paths.logs / f"overnight-{run_name}.log"
+            handle = run_serialized_start(
+                self.paths,
+                run_name,
+                run_id,
+                lambda: sandbox_launcher.launch_background(
+                    sandbox_launcher.docker_runner_background,
+                    self.clk_cfg,
+                    str(self.paths.root),
+                    argv=argv,
+                    log_path=str(log_path),
+                ),
+            )
+            log_event(self.paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
+            self.state.add_log(
+                f"overnight ({run_name}) started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}",
+                level="INFO",
+            )
+        except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
+            log_event(self.paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            self.state.add_log(f"overnight refused: {exc}", level="ERROR")
+        finally:
+            self.state.set_phase("idle", busy=False)
 
     def _do_mission(self) -> None:
         """Drive the autonomous mission (charter -> plan -> phases -> done)."""

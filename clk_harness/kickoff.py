@@ -261,14 +261,14 @@ def activate_provider(providers_path: Path, env: Optional[Mapping[str, str]] = N
         provs.setdefault(cli_provider, {"type": cli_provider})
         provs[cli_provider]["mode"] = "api" if auth_mode == "apikey" else "cli"
     if provider == "claude" and auth_mode == "apikey":
-        provs["claude"]["api_key"] = environ.get("ANTHROPIC_API_KEY", "")
+        provs["claude"].pop("api_key", None)
+        provs["claude"]["api_key_env"] = "ANTHROPIC_API_KEY"
     if provider == "codex" and auth_mode == "apikey":
-        provs["codex"]["api_key"] = environ.get("OPENAI_API_KEY", "")
+        provs["codex"].pop("api_key", None)
+        provs["codex"]["api_key_env"] = "OPENAI_API_KEY"
     if provider == "gemini" and auth_mode == "apikey":
-        provs["gemini"]["api_key"] = (
-            environ.get("GEMINI_API_KEY", "")
-            or environ.get("GOOGLE_API_KEY", "")
-        )
+        provs["gemini"].pop("api_key", None)
+        provs["gemini"]["api_key_env"] = "GEMINI_API_KEY" if environ.get("GEMINI_API_KEY") else "GOOGLE_API_KEY"
     if provider == "ollama":
         provs.setdefault("ollama", {})
         provs["ollama"]["endpoint"] = _dflt("CLK_OLLAMA_ENDPOINT", "http://localhost:11434")
@@ -277,7 +277,11 @@ def activate_provider(providers_path: Path, env: Optional[Mapping[str, str]] = N
         provs.setdefault("openwebui", {"type": "openwebui"})
         provs["openwebui"]["type"] = "openwebui"
         provs["openwebui"]["endpoint"] = _dflt("CLK_OPENWEBUI_ENDPOINT")
-        provs["openwebui"]["api_key"] = _dflt("CLK_OPENWEBUI_API_KEY")
+        provs["openwebui"]["api_key"] = ""
+        provs["openwebui"].pop("api_key_env", None)
+        if _dflt("CLK_OPENWEBUI_API_KEY"):
+            provs["openwebui"].pop("api_key", None)
+            provs["openwebui"]["api_key_env"] = "CLK_OPENWEBUI_API_KEY"
         provs["openwebui"]["model"] = _dflt("CLK_OPENWEBUI_MODEL")
     elif provider == "pi":
         provs.setdefault("pi", {"type": "pi", "command": "pi", "args": []})
@@ -287,7 +291,8 @@ def activate_provider(providers_path: Path, env: Optional[Mapping[str, str]] = N
         if pi_model:
             provs["pi"]["model"] = pi_model
         if pi_key:
-            provs["pi"]["api_key"] = pi_key
+            provs["pi"].pop("api_key", None)
+            provs["pi"]["api_key_env"] = "CLK_PI_API_KEY"
         if pi_key_type:
             provs["pi"]["key_type"] = pi_key_type
     p.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -765,6 +770,13 @@ class _SetupIO:
         return answer.lower() in ("y", "yes")
 
 
+def _apply_git_identity(env: MutableMapping[str, str]) -> None:
+    """Pass CLK_GIT_NAME/EMAIL to child git commands via GIT_* variables, not the user's global config."""
+    for var, key in (("CLK_GIT_NAME", "NAME"), ("CLK_GIT_EMAIL", "EMAIL")):
+        if env.get(var):
+            env["GIT_AUTHOR_" + key] = env["GIT_COMMITTER_" + key] = env[var]
+
+
 def _load_env_into(target: MutableMapping[str, str], path: Path) -> None:
     """Mimic `set -a; . <file>; set +a`: every assignment is exported."""
     if not path.is_file():
@@ -1138,6 +1150,11 @@ def _setup_github(io: _SetupIO, script_dir: Path, proj_name: str) -> None:
 
 
 def cmd_kickoff(args: argparse.Namespace) -> int:
+    # Print deprecation warning for kickoff alias
+    print("WARNING: 'clk kickoff' is deprecated and will be removed in the next release.", file=sys.stderr)
+    print("Use 'clk \"prompt\"' instead to create a new project.", file=sys.stderr)
+    print("", file=sys.stderr)
+
     script_dir = harness_root()
 
     # Early-exit modes (mirror the shell's flag handlers).
@@ -1182,13 +1199,8 @@ def cmd_kickoff(args: argparse.Namespace) -> int:
         print(f"[kickoff] loading {env_path}")
         _load_env_into(os.environ, env_path)
 
-    # Apply git identity overrides from .env (useful inside Docker).
-    if os.environ.get("CLK_GIT_NAME"):
-        subprocess.run(["git", "config", "--global", "user.name", os.environ["CLK_GIT_NAME"]],
-                       capture_output=True, check=False)
-    if os.environ.get("CLK_GIT_EMAIL"):
-        subprocess.run(["git", "config", "--global", "user.email", os.environ["CLK_GIT_EMAIL"]],
-                       capture_output=True, check=False)
+    # Apply git identity overrides (useful inside Docker). Never --global.
+    _apply_git_identity(os.environ)
 
     def resolve_cfg() -> Dict[str, str]:
         """--arg overrides over env/.env, then built-in defaults."""

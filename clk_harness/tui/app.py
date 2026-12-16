@@ -720,6 +720,7 @@ class TuiApp:
         ("/roles list|add|drop",    "Inspect or edit the agent roster."),
         ("/run [workflow]",         "Run one workflow cycle (default: engineering)."),
         ("/loop ralph|autoresearch [N]", "Refinement loop for N iterations."),
+        ("/overnight <objective>|stop|status", "Run, stop, or inspect an overnight loop."),
         ("/stop",                   "Stop the active loop after the current cycle."),
         ("/gauntlet on|off|PRESET",  "Toggle the gauntlet loop (preset: quick|standard|rigorous)."),
         ("/abort",                  "Hard-kill the running provider subprocess."),
@@ -939,6 +940,15 @@ class TuiApp:
                 return True
             if cmd == "abort":
                 self._do_abort()
+                return True
+            if cmd == "overnight":
+                sub = args[0].lower() if args else "status"
+                if sub in ("stop", "status"):
+                    run_name = args[1] if len(args) > 1 else "nightly"
+                    self.worker.submit(Job("overnight", {"action": sub, "run_name": run_name}))
+                else:
+                    objective = " ".join(args).strip()
+                    self.worker.submit(Job("overnight", {"action": "start", "objective": objective}))
                 return True
             if cmd == "help":
                 self._help_visible = True

@@ -137,16 +137,144 @@ clk run --gauntlet-max-dispatches 100  # tighter session budget (0 = unlimited)
 `/gauntlet quick|standard|rigorous` (TUI) and `/clk-gauntlet <preset>`
 (Pi) change the intensity mid-session; `kickoff.sh --setup` asks about both
 when you run the wizard.
+## Crew dispatch profiles
+
+Each crew task runs through a named profile: which provider and model, which
+launcher, which backend, and how long to wait. `crew.routing` maps a task kind
+(`ship`, `scout`, `review`, `docs`, `overnight`, `default`) to a profile; an
+explicit override wins, then the routed profile, then `default`, then built-ins.
+An `agents.json` per-agent provider pin still wins over the profile. Unknown
+profile names warn and fall back to `default`.
+
+| Knob                 | Meaning                                                                                           | Default                          |
+|----------------------|---------------------------------------------------------------------------------------------------|----------------------------------|
+| `crew.profiles`      | Maps a profile name to `{provider, model, launcher, backend, timeout_s}`.                         | `{default: {launcher: pi}}`      |
+| `crew.routing`       | Maps a task kind to a profile name.                                                               | `{}`                             |
+
+```json
+{ "crew": {
+    "profiles": { "default": {"launcher": "pi"}, "fast": {"launcher": "tmux", "provider": "codex"} },
+    "routing": { "ship": "fast" }
+} }
+```
+
+## Crew ship modes
+
+Finished crew work stays on the machine (`local-only`) or pushes a branch
+and opens a PR (`direct-pr`), per project with a per-task override. The
+read-only `scout` shape always stays local.
+
+| Knob                  | Meaning                                                                                          | Default        |
+|-----------------------|--------------------------------------------------------------------------------------------------|----------------|
+| `crew.ship_mode`      | `local-only` \\| `direct-pr`, plus `+modifiers` and `key=value` pairs (`direct-pr+yolo branch=feat/ pr=manual`). A task whose mode is the `local-only` default defers to this; any other task mode wins. | `local-only`   |
+| `crew.yolo`           | Merge without asking. A present key overrides the `ship_mode` string; a modifier named in the task string overrides both. Absent unless the project sets it. | `false` |
+| `crew.branch_prefix`  | Branch prefix for pushed work (same rule: a present key beats the string, the task string beats both). | `clk/`  |
+| `crew.pr_manual`      | The crewmate writes the PR title and body itself (same rule).                                     | `false` |
+
+Set it per project in `clk.config.json`:
+
+```json
+{ "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
+```
+## Prompt startup
+
+Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks
+Claude, Codex and Gemini on PATH, then configured API variables, then local
+Ollama. When an API fallback exists, CLK checks Claude and Codex login
+status and checks whether Gemini can print its version. Each check has
+three seconds. A failed check skips that candidate. CLK skips Claude
+when its status reports only API key authentication. A version check cannot
+confirm a Gemini login. CLK makes no model request during these checks.
+
+For an API fallback, the project records the variable name in
+`api_key_env` and uses API mode. The generated Git rules ignore local
+environment files and allow `.env.example`. Git continues tracking files
+already committed.
+
+Saving YAML keeps the supplied mapping order and places section and inline
+comments above their keys. Quoted values containing a hash remain data.
+If the YAML scanner cannot read the old file, saving replaces it with the
+validated settings and drops the old comments.
+
 ## Customization
 
 - Edit prompts in `.clk/prompts/` to change agent behavior.
 - Edit `.clk/config/agents.json` to bind specific agents to specific
   providers (e.g. `engineer` -> `claude`, `researcher` -> `ollama`).
 - Edit `.clk/config/workflows/*.yaml` to add new stages or new
-  workflows. Reference any new workflow with `clk run --workflow NAME`.
+  workflows. Use `clk run --workflow NAME` to start a mission whose initial
+  plan has one phase running `NAME.yaml`. The usual mission checks and
+  retries still apply. Use `clk run --once --workflow NAME` for a single pass.
+  Supply the file name without the extension or a directory. An unknown name
+  exits with status 2 and `workflow not found`. Use `clk run --resume` on its
+  own to continue a saved plan. Combining it with `--workflow` exits with status 2.
 - `clk configure --set key=value` updates `.clk/config/clk.config.json`.
 ## Dry-run mode
 
 Every loop and workflow command accepts `--dry-run`. Providers honor it
 and skip side effects. Use it to preview prompt rendering and stage
 ordering without writing files or committing.
+
+## Overnight force-stop
+
+On a second `SIGINT`, or on a `force` marker in the run's `STOP` file (the REST stop endpoint's `force` flag), overnight mode force-stops tracked provider process groups by numeric session/group ID. A monitor thread watches the file during the run, so a blocked provider is killed at once rather than after its iteration. Once a provider leader has exited and been reaped, theoretical PID wraparound reuse of that ID after the group empties is an accepted limitation.
+
+## Overnight container
+
+Overnight (hands-off) mode may only run live inside CLK's Docker container
+(`clk_harness/orchestration/sandbox.py`). When `clk overnight` starts outside
+it, `clk_harness/orchestration/sandbox_launcher.py` re-executes the same
+command inside the CLK image through one injectable docker runner, in the
+background (`launch_background`), so the CLI, REST route and TUI return
+promptly while the container runs. The launcher prints the exact command
+(env names only) and the log path before starting it. `--worktree` and
+`--push` are rejected with exit code 2 until they are implemented.
+
+Defaults in `.clk/config/clk.config.json`:
+
+```jsonc
+"overnight": {
+  "container": {
+    "image": "clk",          // the CLK image to re-execute into
+    "memory": "4g",         // --memory
+    "cpus": 2,               // --cpus
+    "pids": 512,             // --pids-limit
+    "env_names": [],        // provider variables passed by NAME only
+    "allow_hosts": null,     // optional network allowlist (null = bridge)
+    "network": "clk-overnight"
+  }
+}
+```
+
+### Threat model
+
+The container is a sandbox for a runaway loop, not a boundary against a
+hostile agent. The launcher mounts only the target worktree read-write at
+`/work`; it never mounts the host home directory or `/var/run/docker.sock`,
+so the run cannot read the host's files or start nested containers. It runs
+as the non-root `clk` user with `--cap-drop ALL`,
+`--security-opt no-new-privileges`, `--pids-limit`, `--memory` and `--cpus`,
+and always passes `--rm`. Provider variables are passed by name only
+(`--env NAME`); their values stay in the host environment and never appear
+on the command line or in logs. The worktree is a dedicated git worktree, so
+a run cannot dirty the main checkout.
+
+### Network allowlist
+
+By default the container uses the normal bridge network, which can reach
+everything the host can. That is the documented default and it carries a
+warning: an unrestricted overnight run can make network calls. Set
+`overnight.container.allow_hosts` to a list of hosts to run with a
+user-defined network instead:
+
+```bash
+docker network create --internal clk-overnight
+docker network connect bridge clk-overnight   # only with a forwarding proxy
+```
+
+The launcher then passes `--network clk-overnight` (or
+`overnight.container.network`). With `--internal` the network has no route off
+the host; a forwarding proxy or a relay container is the documented way to
+allow specific hosts, and the allowlist is enforced by that proxy, not by
+Docker itself. Until the proxy is in place, treat an allowlisted run as
+network-isolated, not as a host allowlist.

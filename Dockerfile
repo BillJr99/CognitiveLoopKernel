@@ -67,6 +67,14 @@ RUN chmod +x kickoff.sh \
              scripts/run_loop.sh \
              scripts/telegram_setup_wizard.sh 2>/dev/null || true
 
+# Overnight guard: hands-off mode only runs inside this container.
+ENV CLK_IN_CONTAINER=1
+# Non-root user with a home directory; everything below runs as clk.
+RUN useradd -m -s /bin/bash clk \
+ && mkdir -p /workspaces \
+ && chown -R clk:clk /app /workspaces /home/clk
+USER clk
+
 # kickoff.sh loads /app/.env at startup (provider, API keys, git identity, ...).
 # Bind-mount your host file there to provide config from outside the image:
 #   docker run -v ~/clk.env:/app/.env ...

@@ -9,6 +9,7 @@ blocks — and persists the run history.
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional
@@ -76,6 +77,13 @@ class AgentRun:
     # the same work is not critiqued twice. Carried on the run rather than
     # on the caller's ``extra`` dict, which ``AgentRunner.run`` copies.
     gauntlet_ran: bool = False
+    # Unique run identifier shared across activity events, memory records, and `.clk/runs/<run_id>`.
+    run_id: str = ""
+
+
+def make_run_id(started_at: str, agent: str) -> str:
+    """Build a unique per-dispatch run ID so concurrent same-agent runs never collide."""
+    return f"{started_at.replace(':', '-')}-{agent}-{uuid.uuid4().hex[:8]}"
 
 
 class AgentObserver:
@@ -491,6 +499,7 @@ class TranscriptMixin:
             text,
             agent_name=run.agent,
             clk_cfg=self.clk_cfg,
+            read_only=bool(extra.get("shape") == "scout"),
         )
         # Record how many file mutations actually landed (drives the no-op
         # guard even when ACTION blocks were present but all skipped).
@@ -602,9 +611,11 @@ class TranscriptMixin:
         try:
             self.paths.state.mkdir(parents=True, exist_ok=True)
             mem = self.paths.state / "agent_memory.jsonl"
+            run_id = run.run_id or make_run_id(run.started_at, run.agent)
+            run.run_id = run_id
             payload = {
                 "agent": run.agent,
-                "run_id": f"{run.started_at.replace(':','-')}-{run.agent}",
+                "run_id": run_id,
                 "objective": run.objective,
                 "ok": run.response.ok,
                 "error": run.response.error,
@@ -618,7 +629,7 @@ class TranscriptMixin:
             with mem.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(payload) + "\n")
 
-            run_dir = self.paths.runs / f"{run.started_at.replace(':','-')}-{run.agent}"
+            run_dir = self.paths.runs / run_id
             run_dir.mkdir(parents=True, exist_ok=True)
             (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
             (run_dir / "response.txt").write_text(run.response.text or "", encoding="utf-8")

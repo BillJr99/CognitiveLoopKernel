@@ -16,6 +16,7 @@ The provider probe/discovery endpoints stay in the legacy
 
 from . import events as events
 from . import files as files
+from . import overnight as overnight
 from .router import router as router
 
-__all__ = ["router", "events", "files"]
+__all__ = ["router", "events", "files", "overnight"]
