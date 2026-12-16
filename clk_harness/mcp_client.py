@@ -1,0 +1,301 @@
+"""MCP client for CLK (slice 6 of clk-simple-startup).
+
+Loads a standard ``mcpServers`` block from the project's ``.mcp.json``
+and, when that file is absent, from the config's ``mcp:`` key. Servers
+are started on demand for API-provider models, their tools are listed,
+and ``ACTION: mcp`` blocks call them. CLI providers get the same file
+passed through with their own MCP flag.
+
+The ``mcp`` package is an optional extra (``pip install -e ".[mcp]"``);
+it is imported lazily so the rest of CLK works without it. Server
+``env`` entries hold ``${VAR}`` references only: a literal value is
+refused, because a value must never land in config, a file or a log.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Coroutine, Dict, List, Optional
+
+from .user_config import ConfigError, _key_like_value, project_config_path
+
+MCP_CONFIG_NAME = ".mcp.json"
+MCP_MISSING_MESSAGE = (
+    "MCP support needs the optional 'mcp' package. Install it with "
+    "pip install -e '.[mcp]' and try again."
+)
+
+# ``$VAR`` and ``${VAR}`` are both accepted references; a trailing suffix
+# such as ``${VAR}:default`` is not, because the suffix is a literal value.
+_ENV_REF_RE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_MCP_IMPORT_ERROR: Optional[str] = None
+
+
+class MCPError(RuntimeError):
+    """Raised for a missing extra, a refused literal, or a bad server block."""
+
+
+def _ensure_mcp() -> Any:
+    """Import and return the ``mcp`` package, or raise a clear error."""
+    global _MCP_IMPORT_ERROR
+    if _MCP_IMPORT_ERROR is None:
+        try:
+            import mcp  # noqa: F401
+        except Exception as exc:
+            _MCP_IMPORT_ERROR = str(exc)
+    if _MCP_IMPORT_ERROR is not None:
+        raise MCPError(f"{MCP_MISSING_MESSAGE} (import failed: {_MCP_IMPORT_ERROR})")
+    import mcp
+
+    return mcp
+
+
+def _check_env(env: Any, source: Path) -> None:
+    """Refuse literal key values in a server ``env`` map.
+
+    Entries must be ``$VAR`` or ``${VAR}`` references; a literal value is
+    refused through the slice 1 key check so a pasted secret cannot reach
+    the environment of a spawned server.
+    """
+    if env is None:
+        return
+    if not isinstance(env, dict):
+        raise MCPError(f"{source}: server env must be a mapping of variable names")
+    for name, value in env.items():
+        text = "" if value is None else str(value)
+        if text.startswith("$"):
+            ref = text[2:-1] if text.startswith("${") and text.endswith("}") else text[1:]
+            if not _ENV_NAME_RE.match(ref):
+                raise MCPError(
+                    f"{source}: env {name} must be a $VAR or ${{VAR}} reference, got {text!r}"
+                )
+            continue
+        if _key_like_value(text, key=str(name)):
+            raise MCPError(
+                f"{source}: refusing literal key value at env.{name}; "
+                "use a ${VAR} reference instead"
+            )
+
+
+def _server_entries(payload: Any, source: Path) -> Dict[str, Any]:
+    if payload is None:
+        return {}
+    if not isinstance(payload, dict):
+        raise MCPError(f"{source}: MCP payload must be a mapping")
+    block = payload.get("mcpServers")
+    if block is None:
+        raise MCPError(f"{source}: MCP payload has no mcpServers block")
+    if not isinstance(block, dict):
+        raise MCPError(f"{source}: mcpServers must be a mapping")
+    for name, spec in block.items():
+        if not isinstance(spec, dict):
+            raise MCPError(f"{source}: server {name} must be a mapping")
+        _check_env(spec.get("env"), source)
+    return dict(block)
+
+
+def load_servers(root: Path, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Return the effective ``{name: spec}`` server map.
+
+    ``.mcp.json`` at the project root wins; without it the config's
+    ``mcp:`` key is used (either ``{config: {mcpServers: ...}}`` or a
+    bare ``{mcpServers: ...}``).
+    """
+    root = Path(root)
+    cfg = cfg or {}
+    config_path = root / MCP_CONFIG_NAME
+    if config_path.is_file():
+        try:
+            payload = json.loads(config_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise MCPError(f"{config_path}: cannot parse MCP config: {exc}") from exc
+        return _server_entries(payload, config_path)
+
+    mcp_cfg = cfg.get("mcp")
+    if not mcp_cfg:
+        return {}
+    inner = mcp_cfg.get("config") if isinstance(mcp_cfg, dict) else None
+    payload = inner if inner is not None else mcp_cfg
+    return _server_entries(payload, project_config_path(root))
+
+
+def resolve_env(env: Dict[str, str]) -> Dict[str, str]:
+    """Turn ``${VAR}`` references into values from the current environment.
+
+    Only references present in ``os.environ`` are included; an unset name
+    is dropped rather than passed as an empty string.
+    """
+    out: Dict[str, str] = {}
+    for name, ref in (env or {}).items():
+        match = _ENV_REF_RE.match(str(ref))
+        if not match:
+            continue
+        var = match.group(1) or match.group(2)
+        value = os.environ.get(var)
+        if value is not None:
+            out[name] = value
+    return out
+
+
+def _stdio_spec(spec: Dict[str, Any]):
+    from mcp import StdioServerParameters
+
+    args = spec.get("args")
+    return StdioServerParameters(
+        command=str(spec.get("command") or ""),
+        args=[str(a) for a in (args or [])],
+        env=resolve_env(spec.get("env") or {}),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _server_session(spec: Dict[str, Any]):
+    """Start one server and yield an initialized ``ClientSession``."""
+    if spec.get("type") == "http" or spec.get("url"):
+        from mcp.client.streamable_http import streamablehttp_client
+
+        client = streamablehttp_client(str(spec.get("url") or ""), headers=dict(spec.get("headers") or {}))
+    else:
+        from mcp import stdio_client
+
+        client = stdio_client(_stdio_spec(spec))
+    async with client as ctx:
+        read, write = ctx[0], ctx[1]
+        from mcp import ClientSession
+
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            yield session
+
+
+def _run(coro: Coroutine) -> Any:
+    """Drive one async MCP session on a private loop.
+
+    Each call owns its server process, so a fresh event loop per call
+    keeps a call from outliving its own child.
+    """
+    return asyncio.run(coro)
+
+
+def _describe_tool(tool: Any) -> Dict[str, Any]:
+    return {
+        "name": getattr(tool, "name", ""),
+        "description": getattr(tool, "description", "") or "",
+        "inputSchema": getattr(tool, "inputSchema", {}) or {},
+    }
+
+
+def _text(result: Any) -> str:
+    parts: List[str] = []
+    for content in getattr(result, "content", None) or []:
+        text = getattr(content, "text", None)
+        if text is not None:
+            parts.append(str(text))
+    return "\n".join(parts)
+
+
+class MCPClient:
+    """Starts configured MCP servers and lists or calls their tools."""
+
+    def __init__(self, servers: Dict[str, Any]):
+        self.servers = dict(servers or {})
+        self._mcp = _ensure_mcp()
+
+    def list_tools(self, server: str) -> List[Dict[str, Any]]:
+        spec = self._spec(server)
+
+        async def _list() -> List[Dict[str, Any]]:
+            async with _server_session(spec) as session:
+                return [_describe_tool(t) for t in (await session.list_tools()).tools]
+
+        try:
+            return _run(_list())
+        except MCPError:
+            raise
+        except Exception as exc:
+            raise MCPError(f"MCP server {server}: list_tools failed: {exc}") from exc
+
+    def call_tool(self, server: str, tool: str, args: Optional[Dict[str, Any]] = None) -> str:
+        spec = self._spec(server)
+
+        async def _call() -> str:
+            async with _server_session(spec) as session:
+                return _text(await session.call_tool(tool, dict(args or {})))
+
+        try:
+            return _run(_call())
+        except MCPError:
+            raise
+        except Exception as exc:
+            raise MCPError(f"MCP server {server}: call {tool} failed: {exc}") from exc
+
+    def close(self) -> None:
+        """No persistent processes are held; kept for symmetry with the loops."""
+        return None
+
+    def _spec(self, server: str) -> Dict[str, Any]:
+        spec = self.servers.get(server)
+        if spec is None:
+            raise MCPError(f"unknown MCP server: {server}")
+        return spec
+
+
+def write_config_file(root: Path, servers: Dict[str, Any]) -> Path:
+    """Write the effective server map to ``<root>/.mcp.json``.
+
+    Used to hand CLI providers one file. Only variable-name references
+    are written; :func:`_check_env` has already refused literal values.
+    """
+    target = Path(root) / MCP_CONFIG_NAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps({"mcpServers": servers}, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
+def mcp_cli_request(
+    config_path: Path,
+    *,
+    agent: str,
+    prompt: str,
+    system: Optional[str] = None,
+    workdir: Optional[Path] = None,
+    timeout_s: int = 300,
+    capabilities: Optional[List[str]] = None,
+    on_progress: Any = None,
+):
+    """Build an :class:`AgentRequest` for a CLI provider with MCP enabled."""
+    from .providers.base import AgentRequest
+
+    return AgentRequest(
+        agent=agent,
+        prompt=prompt,
+        system=system,
+        workdir=Path(workdir) if workdir else None,
+        metadata={"mcp_config": str(config_path)},
+        timeout_s=timeout_s,
+        on_progress=on_progress,
+        capabilities=list(capabilities or []),
+    )
+
+
+__all__ = [
+    "MCPError",
+    "MCPClient",
+    "MCP_MISSING_MESSAGE",
+    "MCP_CONFIG_NAME",
+    "load_servers",
+    "mcp_cli_request",
+    "resolve_env",
+    "write_config_file",
+    "ConfigError",
+]

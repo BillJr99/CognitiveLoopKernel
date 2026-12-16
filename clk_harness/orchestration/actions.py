@@ -61,6 +61,7 @@ Safety rules (enforced here, not on the agent)
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -80,16 +81,21 @@ from ..utils.logging_utils import log, log_exception
 
 @dataclass
 class Action:
-    kind: str  # write | edit | append | delete | run | done
+    kind: str  # write | edit | append | delete | run | done | mcp
     path: str = ""
     content: str = ""
     old: str = ""
     new: str = ""
     cmd: str = ""
     reason: str = ""
+    server: str = ""
+    tool: str = ""
+    args: str = ""
 
 
-_HEAD_RE = re.compile(r"^\s*ACTION\s*:\s*(write|edit|append|delete|run|done)\s*$", re.IGNORECASE | re.MULTILINE)
+_HEAD_RE = re.compile(
+    r"^\s*ACTION\s*:\s*(write|edit|append|delete|run|done|mcp)\s*$", re.IGNORECASE | re.MULTILINE
+)
 _END_RE = re.compile(r"^\s*END_ACTION\s*$", re.IGNORECASE)
 
 
@@ -115,7 +121,7 @@ def _next_section(lines: List[str], start: int) -> Tuple[Optional[str], List[str
         if _END_RE.match(lines[i]):
             break
         if header_re.match(lines[i]) and lines[i].strip().split(":", 1)[0].upper() in {
-            "PATH", "CONTENT", "OLD", "NEW", "CMD", "REASON"
+            "PATH", "CONTENT", "OLD", "NEW", "CMD", "REASON", "SERVER", "TOOL", "ARGS"
         }:
             break
         body.append(lines[i])
@@ -156,6 +162,12 @@ def parse_actions(text: str) -> List[Action]:
                 action.cmd = joined.strip()
             elif key == "REASON":
                 action.reason = joined.strip()
+            elif key == "SERVER":
+                action.server = joined.strip()
+            elif key == "TOOL":
+                action.tool = joined.strip()
+            elif key == "ARGS":
+                action.args = joined.strip()
             i = j
         # consume the END_ACTION line (if present)
         if i < len(lines) and _END_RE.match(lines[i]):
@@ -324,6 +336,7 @@ def apply_actions(
     clk_cfg: Optional[Dict[str, Any]] = None,
     timeout_s: int = 120,
     read_only: bool = False,
+    mcp_servers: Optional[Dict[str, Any]] = None,
 ) -> ActionResult:
     """Parse and execute every ACTION block in ``response_text``.
 
@@ -376,6 +389,18 @@ def apply_actions(
                 result.skipped.append(f"{action.kind} {action.path or action.cmd}: read-only shape")
                 log_event(paths, "action_skipped", agent=agent_name,
                           kind=action.kind, path=action.path, reason="read_only")
+                continue
+            if action.kind == "mcp":
+                pre_cmds = len(result.commands_run)
+                pre_errors = len(result.errors)
+                _do_mcp(paths, action, result, mcp_servers)
+                called = len(result.commands_run) > pre_cmds
+                output = result.command_outputs[-1] if called and result.command_outputs else ""
+                errors = result.errors[pre_errors:]
+                log_event(paths, "action_applied", agent=agent_name, kind="mcp",
+                          action="mcp", server=action.server, tool=action.tool,
+                          ok=called and not errors, output=output,
+                          output_chars=len(output or ""), errors=list(errors))
                 continue
             if action.kind == "run":
                 pre_cmds = len(result.commands_run)
@@ -564,6 +589,40 @@ def _do_run(paths: Paths, action: Action, result: ActionResult, *, timeout_s: in
         result.errors.append(f"run failed: {exc}")
 
 
+def _do_mcp(
+    paths: Paths,
+    action: Action,
+    result: ActionResult,
+    servers: Optional[Dict[str, Any]],
+) -> None:
+    """Call one MCP tool. ``servers`` comes from ``load_servers``; without
+    it the action is skipped, since nothing can be started."""
+    if not servers:
+        result.skipped.append("mcp: no servers configured")
+        return
+    if not action.server or not action.tool:
+        result.skipped.append("mcp: SERVER and TOOL are required")
+        return
+    try:
+        from ..mcp_client import MCPClient
+        from ..user_config import _check_no_literals
+
+        _check_no_literals(dict(servers), "", paths.root)
+        args = json.loads(action.args) if action.args.strip() else {}
+        if not isinstance(args, dict):
+            raise ValueError("ARGS must be a JSON object")
+        client = MCPClient(servers)
+        try:
+            output = client.call_tool(action.server, action.tool, args)
+        finally:
+            client.close()
+    except Exception as exc:
+        result.errors.append(f"mcp {action.server}.{action.tool}: {exc}")
+        return
+    result.commands_run.append(f"mcp {action.server}.{action.tool}")
+    result.command_outputs.append(f"{action.tool}: {output}")
+
+
 def _do_done(paths: Paths, action: Action, result: ActionResult) -> None:
     paths.state.mkdir(parents=True, exist_ok=True)
     body = (
@@ -617,6 +676,12 @@ files_written. Do NOT just *describe* changes - emit blocks.
   CMD: <shell command - runs in project root, captured and logged>
   END_ACTION
 
+  ACTION: mcp
+  SERVER: <server name from the MCP config>
+  TOOL: <tool name>
+  ARGS: <JSON object of tool arguments>
+  END_ACTION
+
   ACTION: done
   REASON: <why the project's completion criteria are now met>
   END_ACTION
@@ -625,5 +690,7 @@ Rules
 - All paths must be relative and inside the project root.
 - File-mutating actions are capped per response (default 25). Stay focused.
 - ``run`` rejects sudo and obvious-foot-gun patterns; nothing destructive.
+- ``mcp`` calls a tool on a configured MCP server. SERVER and TOOL name the
+  target; ARGS is a JSON object (``{}`` when the tool takes no arguments).
 - ``done`` writes .clk/state/done.md and signals the loops to stop.
 """
