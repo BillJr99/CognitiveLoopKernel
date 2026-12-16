@@ -566,6 +566,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         OvernightError,
         OvernightRun,
         clear_active_run,
+        require_reservation,
         run_serialized_start,
         validate_run_name,
     )
@@ -613,10 +614,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
                     log_path=str(log_path),
                 )
 
-            if existing_run_id:
-                handle = _launch_docker()
-            else:
-                handle = run_serialized_start(paths, run_name, run_id, _launch_docker)
+            handle = run_serialized_start(paths, run_name, run_id, _launch_docker)
             log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
             print(f"overnight started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}", file=sys.stderr)
         except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
@@ -637,25 +635,29 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         return 2
 
     init_log_file(paths.logs, f"overnight-{run_name}")
-    if objective:
-        try:
-            _capture_idea(paths, objective)
-        except Exception as exc:
-            log_exception("cli.cmd_overnight.capture_idea", exc)
-            log_event(paths, "overnight_aborted", run_name=run_name, reason=f"failed to capture idea: {exc}")
-            print(f"overnight failed: could not capture objective: {exc}", file=sys.stderr)
-            close_log()
-            return 2
+    # Reserve the run before touching idea.json, system_brief.md or STOP. A child started by a
+    # parent (--run-id) must match the parent's reservation; a direct start makes its own.
     run_id = existing_run_id or uuid.uuid4().hex
-    if not existing_run_id:
-        try:
-            run_serialized_start(paths, run_name, run_id, lambda: None)
-        except OvernightAlreadyRunningError as exc:
-            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
-            print(f"overnight refused: {exc}", file=sys.stderr)
-            close_log()
-            return 2
     try:
+        if existing_run_id:
+            require_reservation(paths, run_name, run_id)
+        else:
+            run_serialized_start(paths, run_name, run_id, lambda: None)
+    except OvernightError as exc:
+        log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+        print(f"overnight refused: {exc}", file=sys.stderr)
+        close_log()
+        return 2
+    try:
+        if objective:
+            try:
+                _capture_idea(paths, objective)
+            except Exception as exc:
+                log_exception("cli.cmd_overnight.capture_idea", exc)
+                log_event(paths, "overnight_aborted", run_name=run_name, reason=f"failed to capture idea: {exc}")
+                print(f"overnight failed: could not capture objective: {exc}", file=sys.stderr)
+                close_log()
+                return 2
         runner = _make_runner(paths)
         evaluator = _make_evaluator(paths)
         ov_cfg = OvernightConfig(

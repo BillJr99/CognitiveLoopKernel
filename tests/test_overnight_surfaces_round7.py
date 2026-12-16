@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -154,10 +155,16 @@ def test_m3_fast_worker_cleanup_inside_launch_leaves_no_marker(tmp_path: Path) -
     paths = _ws(tmp_path)
     _run_dir(paths)
 
+    workers: List[threading.Thread] = []
+
     def launch() -> None:
-        ov_mod.clear_active_run(paths, "nightly", "rid3")
+        # The worker finishes at once, but its cleanup waits for the start lock.
+        t = threading.Thread(target=ov_mod.clear_active_run, args=(paths, "nightly", "rid3"))
+        t.start()
+        workers.append(t)
 
     run_serialized_start(paths, "nightly", "rid3", launch)
+    workers[0].join(timeout=10)
     assert get_active_run_id(paths, "nightly") is None
 
 

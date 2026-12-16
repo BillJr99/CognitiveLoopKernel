@@ -163,9 +163,9 @@ def run_serialized_start(
     """Serialize same-name starts, reject overlaps, and retire a stale STOP only on success.
 
     If a previous run is still active, raises :class:`OvernightAlreadyRunningError`
-    without touching ``STOP``. Otherwise moves any stale ``STOP`` aside while
-    calling ``launch``; if ``launch`` raises, the previous ``STOP`` is restored
-    (unless a newer ``STOP`` was written), and ``ACTIVE`` is not written.
+    without touching ``STOP``. Otherwise moves any stale ``STOP`` aside, writes
+    ``ACTIVE`` and then calls ``launch``; if either raises, ``ACTIVE`` is rolled
+    back and the previous ``STOP`` is restored (unless a newer ``STOP`` was written).
     """
     run_dir = paths.state / RUNS_DIRNAME / run_name
     stop_path = run_dir / "STOP"
@@ -176,28 +176,55 @@ def run_serialized_start(
             raise OvernightAlreadyRunningError(
                 f"overnight run '{run_name}' is already active (run_id={active_id})"
             )
+        active_path = run_dir / ACTIVE_RUN_FILE
         moved_stop = False
         try:
             os.replace(str(stop_path), str(retiring_path))
             moved_stop = True
         except FileNotFoundError:
             pass
-        try:
-            result = launch()
-        except BaseException:
+
+        def _restore_stop() -> None:
             if moved_stop and retiring_path.exists() and not stop_path.exists():
                 try:
                     os.replace(str(retiring_path), str(stop_path))
                 except OSError:
                     pass
+
+        # Publish the reservation before launching so a fast worker's cleanup finds it.
+        try:
+            active_path.write_text(f"{run_id}\n", encoding="utf-8")
+        except BaseException:
+            active_path.unlink(missing_ok=True)
+            _restore_stop()
             raise
-        (run_dir / ACTIVE_RUN_FILE).write_text(f"{run_id}\n", encoding="utf-8")
+        try:
+            result = launch()
+        except BaseException:
+            try:
+                if active_path.read_text(encoding="utf-8").strip() == run_id:
+                    active_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _restore_stop()
+            raise
         if moved_stop:
             try:
                 retiring_path.unlink(missing_ok=True)
             except OSError:
                 pass
         return result
+
+
+def require_reservation(paths: Paths, run_name: str, run_id: str) -> None:
+    """Admit a child start only when its parent reserved exactly ``run_id``."""
+    run_dir = paths.state / RUNS_DIRNAME / run_name
+    with _overnight_start_lock(run_dir):
+        active_id = get_active_run_id(paths, run_name)
+    if active_id != run_id:
+        raise OvernightError(
+            f"run_id {run_id} has no matching reservation for '{run_name}' (active: {active_id or 'none'})"
+        )
 
 
 @dataclass
