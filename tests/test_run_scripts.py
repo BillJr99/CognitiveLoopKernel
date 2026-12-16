@@ -15,6 +15,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 CLK_RUN = ROOT / "scripts" / "clk-run.sh"
 CLK_DOCKER = ROOT / "scripts" / "clk-docker.sh"
@@ -83,6 +85,25 @@ def _fake_id(tmp_path: Path) -> Path:
     )
     stub.chmod(0o755)
     return bin_dir
+
+
+def _fake_docker(tmp_path: Path, *, image_exists: bool = False) -> tuple[Path, Path]:
+    """A fake ``docker`` that logs every call and answers ``image inspect``."""
+    bin_dir = tmp_path / "docker-bin"
+    bin_dir.mkdir()
+    log = tmp_path / "docker.log"
+    stub = bin_dir / "docker"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' "$*" >> "$DOCKER_LOG"\n'
+        'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then\n'
+        f"  exit {0 if image_exists else 1}\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return bin_dir, log
 
 
 def _docker_tokens(stdout: str) -> list[str]:
@@ -293,3 +314,237 @@ def test_dockerfile_installs_herdr_tmux_and_provider_clis() -> None:
         "USER clk",
     ):
         assert needle in text, needle
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1: build/pull, entrypoint, uv target, hook wiring, preset yolo
+# ---------------------------------------------------------------------------
+
+
+def _fake_uv(tmp_path: Path) -> tuple[Path, Path]:
+    """A fake ``uv`` that logs its calls and creates the venv clk stub."""
+    bin_dir = tmp_path / "uv-bin"
+    bin_dir.mkdir()
+    log = tmp_path / "uv.log"
+    stub = bin_dir / "uv"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' "$*" >> "$UV_LOG"\n'
+        'if [ "$1" = "venv" ]; then\n'
+        "  mkdir -p \"$2/bin\"\n"
+        "  printf '#!/bin/sh\\necho CLK\\n' > \"$2/bin/clk\"\n"
+        "  chmod +x \"$2/bin/clk\"\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return bin_dir, log
+
+
+def _config_with_providers(home: Path, *names: str) -> None:
+    cfg = home / ".config" / "clk" / "config.yaml"
+    cfg.parent.mkdir(parents=True)
+    lines = ["providers:"]
+    for name in names:
+        lines.append(f"  {name}: {{ type: cli, command: {name} }}")
+    cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_dockerfile_entrypoint_is_absolute() -> None:
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    # A relative exec-form entrypoint resolves against the container workdir
+    # (/work), which has no kickoff.sh.
+    assert 'ENTRYPOINT ["/app/kickoff.sh"]' in text
+
+
+def test_docker_builds_missing_image_with_configured_providers(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _config_with_providers(home, "claude", "gemini", "mystery")
+    work = tmp_path / "work"
+    work.mkdir()
+    bin_dir, log = _fake_docker(tmp_path, image_exists=False)
+
+    result = _run_script(
+        CLK_DOCKER,
+        "--dry-run",
+        cwd=work,
+        home=home,
+        env_extra={
+            "PATH": f"{_fake_id(tmp_path)}{os.pathsep}{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "DOCKER_LOG": str(log),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "build" in result.stderr
+    assert "CLK_PROVIDERS=claude,gemini" in result.stderr
+    assert "mystery" not in result.stderr
+
+
+def test_docker_dry_run_skips_build_when_image_exists(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    bin_dir, _ = _fake_docker(tmp_path, image_exists=True)
+
+    result = _run_script(
+        CLK_DOCKER,
+        "--dry-run",
+        cwd=work,
+        home=home,
+        env_extra={
+            "PATH": f"{bin_dir}{os.pathsep}{_fake_id(tmp_path)}{os.pathsep}{os.environ.get('PATH', '')}",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "build" not in result.stderr
+    assert "pull" not in result.stderr
+
+
+def test_docker_custom_image_is_never_built(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    bin_dir, _ = _fake_docker(tmp_path, image_exists=False)
+
+    result = _run_script(
+        CLK_DOCKER,
+        "--dry-run",
+        cwd=work,
+        home=home,
+        env_extra={
+            "CLK_IMAGE": "example/clk:1",
+            "PATH": f"{bin_dir}{os.pathsep}{_fake_id(tmp_path)}{os.pathsep}{os.environ.get('PATH', '')}",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "build" not in result.stderr
+    assert "pull" not in result.stderr
+
+
+def test_run_script_uv_installs_into_the_checkout_venv(tmp_path: Path) -> None:
+    checkout = tmp_path / "checkout"
+    (checkout / "scripts").mkdir(parents=True)
+    shutil.copy2(CLK_RUN, checkout / "scripts" / "clk-run.sh")
+    bin_dir, log = _fake_uv(tmp_path)
+
+    result = _run_script(
+        checkout / "scripts" / "clk-run.sh",
+        cwd=tmp_path,
+        env_extra={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "UV_LOG": str(log),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "CLK" in result.stdout
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == f"venv {checkout}/.venv"
+    pip_line = next(line for line in lines if line.startswith("pip "))
+    assert f"--python {checkout}/.venv/bin/python" in pip_line
+    assert f"-e {checkout}" in pip_line
+
+
+def test_run_script_preset_yolo_silences_warning(tmp_path: Path) -> None:
+    checkout = _stub_checkout(tmp_path)
+    result = _run_script(
+        checkout / "scripts" / "clk-run.sh",
+        cwd=tmp_path,
+        env_extra={"CLK_YOLO": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "NOT skipped" not in result.stderr
+    assert "CLK_YOLO=1" in result.stdout
+
+
+def test_safety_hook_config_changes_yolo_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clk_harness.container import safety_hook_enabled
+    from clk_harness.providers import base
+
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "project"
+    (project / ".clk").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLK_CONFIG", raising=False)
+    monkeypatch.chdir(project)
+
+    # Native default: hook on, provider prompts kept.
+    assert safety_hook_enabled() is True
+    assert base.yolo_args("claude") == []
+
+    # Container default: hook off, prompts skipped.
+    assert safety_hook_enabled(environ={"CLK_IN_DOCKER": "1"}) is False
+    assert base.yolo_args("gemini", environ={"CLK_IN_DOCKER": "1"}) == ["--approval-mode=yolo"]
+
+    # The project config overrides either default.
+    (project / ".clk" / "config.yaml").write_text("team:\n  hook: false\n", encoding="utf-8")
+    assert safety_hook_enabled() is False
+    assert base.yolo_args("codex") == base.YOLO_FLAGS["codex"]
+
+    # An explicit config argument wins over the file.
+    assert safety_hook_enabled({"team": {"hook": True}}) is True
+    # An explicit --yolo still wins over the hook.
+    assert base.yolo_args("claude", environ={"CLK_YOLO": "1"}) == base.YOLO_FLAGS["claude"]
+
+
+def test_pytest_docker_marker_is_registered() -> None:
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "markers" in text
+    assert "docker:" in text
+
+
+def test_docker_run_sees_only_work_and_entrypoint_starts(tmp_path: Path) -> None:
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.skip("docker not available")
+    image = f"clk-test-{os.getpid()}"
+    build = subprocess.run(
+        [docker, "build", "-t", image, str(ROOT)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if build.returncode != 0:
+        pytest.skip("image build failed")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "marker.txt").write_text("x", encoding="utf-8")
+    try:
+        run = subprocess.run(
+            [
+                docker,
+                "run",
+                "--rm",
+                "--entrypoint",
+                "sh",
+                "-v",
+                f"{work}:/work",
+                "-w",
+                "/work",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                image,
+                "-c",
+                "test -f /work/marker.txt && test ! -S /var/run/docker.sock && echo WORK-ONLY",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert "WORK-ONLY" in run.stdout
+        help_run = subprocess.run(
+            [docker, "run", "--rm", image, "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert help_run.returncode == 0, help_run.stderr
+        assert "usage" in (help_run.stdout + help_run.stderr).lower()
+    finally:
+        subprocess.run([docker, "rmi", image], capture_output=True, check=False)
