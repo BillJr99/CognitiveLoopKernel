@@ -26,7 +26,7 @@ section you followed.
 The fastest path is `clk kickoff`, which copies the harness into a
 fresh `workspace/kickoff-<timestamp>/` directory, gives it its own git repo, and
 launches the TUI dashboard. The source tree is never modified.
-(`./kickoff.sh` still works — it is now a thin wrapper that execs
+(`./kickoff.sh` still works - it is now a thin wrapper that execs
 `clk kickoff` with the same flags, so existing scripts keep running.)
 
 > **Want chat control?** After running `--setup` once, see the
@@ -82,12 +82,12 @@ engineering cycle so the agents react to the new context.
 | `/abort`                             | SIGTERM any running CLI subprocess (use when an agent is genuinely hung; the heartbeat tells you when this is likely) |
 | `/provider <name>`                   | switch the active provider; verifies it's reachable and warns if not |
 | `/install [tool]`                    | install a missing provider CLI (claude, pi, ollama, …) via the registry in `scripts/install_tool.sh` |
-| `/configure [tool]`                  | (re-)run a tool's first-use config — auth, upstream route, model picking |
+| `/configure [tool]`                  | (re-)run a tool's first-use config - auth, upstream route, model picking |
 | `/github`                            | inspect the current remote and link instructions for adding one |
 | `/undo`                              | preview the last clk-authored commit; `/undo confirm` reverts it |
 | `/doctor [--fix]`                    | health-check every provider, config, and git state; `--fix` prompts before repairing |
 | `/diag`                              | bundle the logs, last 3 runs, and a redacted `.env` into `clk-diag-<ts>.tar.gz` for bug reports |
-| `/tutorial`                          | run a 30-second sample idea on the `shell` provider — costs nothing |
+| `/tutorial`                          | run a 30-second sample idea on the `shell` provider - costs nothing |
 | `/workspaces list\|rename\|switch\|clean` | manage past kickoff dirs under `workspace/` |
 | `/status`                            | print a narrative session snapshot (idea, agents, tokens, files, per-provider cost) |
 | `/quit`                              | exit the TUI |
@@ -111,7 +111,7 @@ subprocess stdout/stderr live: every line the CLI prints (auth status,
 milliseconds, and each agent card has a "live" rotating view showing
 PID + bytes received + the most recent line. The heartbeat fires every
 ~15s while an agent is working and tells you whether the subprocess is
-actively streaming or silent — and if it's been silent for more than
+actively streaming or silent - and if it's been silent for more than
 two minutes it suggests typing `/abort`. So you can immediately tell
 "this is just a slow model call" from "this is genuinely hung."
 

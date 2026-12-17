@@ -5,7 +5,7 @@ Part of the [CLK documentation](../README.md). The mission lifecycle, chief supe
 ## Autonomous missions
 
 Give CLK one objective and it drives the **whole lifecycle to a code-gated
-"done" on its own** — no babysitting with separate `plan` / `run` / `loop`
+"done" on its own** - no babysitting with separate `plan` / `run` / `loop`
 commands. This is the plan→execute→evaluate→refine→iterate loop made
 *reliable*: the guarantees that used to live only in prompt text are now
 enforced in the harness.
@@ -23,18 +23,18 @@ clk mission "a local-first journaling app that summarizes my week"
 
 ### Charter first, then a living plan
 
-1. **Charter** — before any work, the chief authors `.clk/state/charter.md`
+1. **Charter** - before any work, the chief authors `.clk/state/charter.md`
    (+ `charter.json`): mission statement, scope, explicit non-goals, success
    criteria, constraints. The plan and the done-gate are *derived from it*, so
    "done" is judged against an up-front commitment instead of drifting.
-2. **Living plan** — the chief emits a `PROPOSE_PLAN` block; the harness
+2. **Living plan** - the chief emits a `PROPOSE_PLAN` block; the harness
    persists an ordered phase plan to `.clk/state/mission.json` (human mirror
    `MISSION.md`). After each phase a chief **phase-gate** returns
    `pass | repeat | revise | done`; `revise` re-plans the remaining phases, so
    the chief can reorder, insert, or skip phases as it learns.
 
 Three nested loops: the per-stage **supervise/ralph** loops (unchanged) inside a
-per-phase **repeat** loop inside the **phase-sequencing** loop — bounded by
+per-phase **repeat** loop inside the **phase-sequencing** loop - bounded by
 `mission.max_phases` and `mission.max_total_cycles`.
 
 ### Reliability reinforcements (enforced in code, not prose)
@@ -49,16 +49,16 @@ per-phase **repeat** loop inside the **phase-sequencing** loop — bounded by
   an independent switch; `done_gate.enabled: false` restores legacy behavior.
 - **No-op guard.** A producing stage (engineer/ralph, or any stage with an
   `outputs` contract) whose response changed **no files** is re-dispatched with
-  an escalating "emit ACTION blocks now" preamble — descriptions stop counting
+  an escalating "emit ACTION blocks now" preamble - descriptions stop counting
   as work. Kill: `noop_guard.enabled: false`.
 - **Evaluation never silently skips.** A producing stage with no `validation:`
-  no longer auto-passes — the harness derives a real command from the project
+  no longer auto-passes - the harness derives a real command from the project
   shape (`pytest` / `npm test` / a `compileall` smoke). Kill:
   `validation.auto_derive: false`.
 - **Ungated refinement.** `robustness.auto_refine` defaults to `all`, so every
   producing stage gets a critic pass without the chief having to mark it
   `careful`.
-- **Deliberation — the team thinks.** Producing dispatches get a
+- **Deliberation - the team thinks.** Producing dispatches get a
   self-reflect preamble and an invitation to ask peers
   `POST: question TO: <peer> URGENCY: blocking`; a phase gate cannot `pass`
   while a blocking question is unanswered. Kill: `deliberation.enabled: false`.
@@ -100,14 +100,14 @@ The default `engineering` workflow ends with a `supervise` stage where
 the chief evaluates whether the user's prompt has been fully addressed.
 The chief either:
 
-- emits `ACTION: done` with a one-line reason — writes
+- emits `ACTION: done` with a one-line reason - writes
   `.clk/state/done.md` and terminates the loop, or
-- emits `PROPOSE_WORKFLOW` with the next iteration's stages — the
+- emits `PROPOSE_WORKFLOW` with the next iteration's stages - the
   workflow runner picks them up and runs another cycle.
 
 The prompts enforce an explicit asymmetry: a **low bar to continue**
-(any single trigger — missing tests, no ralph pass on the latest
-output, open TODOs, stale docs, any nameable improvement — starts the
+(any single trigger - missing tests, no ralph pass on the latest
+output, open TODOs, stale docs, any nameable improvement - starts the
 next cycle immediately) and a **high bar to stop** (`ACTION: done`
 requires every done-checklist item: deliverables on disk, tests
 passing, a QA PASS, a ralph refinement pass, docs updated). So no agent
@@ -118,16 +118,16 @@ Stall handling: a cycle with no commits, no file writes, and/or an
 explicit `PROGRESS: no` self-report counts against
 `supervise.max_consecutive_no_progress` (default 8). Hitting the cap
 dispatches the chief once in **stall-rescue** mode (restructure the
-plan, unblock, or justify done) before the loop gives up — disable via
+plan, unblock, or justify done) before the loop gives up - disable via
 `supervise.stall_rescue: false`.
 
 ## Dynamic agents (casting)
 
 The harness ships with three baseline agents that cannot be removed:
 
-- `chief` — decomposes objectives, casts the team, authors workflow YAML.
-- `qa` — default validator.
-- `ralph` — drives both the Ralph refinement loop and Karpathy-style
+- `chief` - decomposes objectives, casts the team, authors workflow YAML.
+- `qa` - default validator.
+- `ralph` - drives both the Ralph refinement loop and Karpathy-style
   autoresearch cycles; the mode is inferred from the current project state.
 
 Everything else is dynamic. On the first user message, the chief is
@@ -146,37 +146,37 @@ Type `/cast` in the TUI to force a re-cast at any time, or run
 `clk cast` from the CLI. To inspect or edit by hand:
 `clk roles list|add --name X --role "..."|remove --name X`.
 
-Agents communicate via a **blackboard** at `.clk/blackboard/` — short
+Agents communicate via a **blackboard** at `.clk/blackboard/` - short
 markdown POST blocks each agent emits at the end of its run, filtered
 into peers' prompts based on each stage's `inputs:` selectors.
 Directed clarifying questions are a special POST type
 (`POST: question TO: <peer> URGENCY: blocking`) routed inline by the
-harness — see **Robustness loops** for the protocol details and depth
+harness - see **Robustness loops** for the protocol details and depth
 caps.
 
 ## Action protocol
 
 Agents drive real changes by emitting `ACTION:` blocks the harness
-parses and applies — descriptions alone do nothing. Supported kinds:
+parses and applies - descriptions alone do nothing. Supported kinds:
 
-- `ACTION: write` / `edit` / `append` / `delete` — file mutations
+- `ACTION: write` / `edit` / `append` / `delete` - file mutations
   (paths must resolve inside the project root; originals are backed up
   to `.clk/backups/<run_id>/`). Paths are resolved **chroot-style**: a
   leading `/` maps to the project root and a fully-qualified workspace
   path has the root prefix stripped, so agents that emit absolute paths
   don't silently lose their work. Escapes (`../`) and `.clk/` stay
   rejected.
-- `ACTION: run` — shell command, runs in project root, output captured
+- `ACTION: run` - shell command, runs in project root, output captured
   to the log; rejects `sudo` and obvious-foot-gun patterns.
 - `ACTION: mcp`: calls a tool on a configured MCP server. `SERVER` and
-  `TOOL` name the target and `ARGS` is a JSON object, so `{}` for a tool
-  that takes no arguments. Servers come from the project's `.mcp.json`
+  `TOOL` name the target and `ARGS` is a JSON object (`{}` for a tool
+  that takes no arguments). Servers come from the project's `.mcp.json`
   or the config's `mcp:` key; the prompt lists the tools each server
-  offers. The optional `mcp` extra (`pip install -e ".[mcp]"`) enables
-  this kind, and CLI providers with their own MCP support get the same
+  offers. This action needs the optional `mcp` extra (`pip install -e ".[mcp]"`),
+  and CLI providers with their own MCP support get the same
   config file passed through. `codex` has no MCP flag today and ignores
   the pass-through.
-- `ACTION: done` — writes `.clk/state/done.md`, signaling the loops to
+- `ACTION: done` - writes `.clk/state/done.md`, signaling the loops to
   stop.
 
 Every agent run that mutates files produces an immediate structured
@@ -201,17 +201,17 @@ Two more recovery paths run automatically:
   substitute, or accept it) instead of letting downstream stages consume
   missing inputs. Toggle via `recovery.dispatch_on_unmet_outputs`.
 - **Failed validations keep the work.** A failed stage validation no
-  longer hard-resets the workspace by default — the failure is recorded
+  longer hard-resets the workspace by default - the failure is recorded
   and later cycles repair forward, so batch-committed files stay on disk
   and visible in the Files tab. Policy via
-  `validation.rollback_on_failure`: `never` | `careful` (default — only
+  `validation.rollback_on_failure`: `never` | `careful` (default - only
   `careful: true` stages roll back) | `always` (legacy). When a rollback
   does run, the discarded work is first preserved behind a
   `refs/clk/rollbacks/<stage>-<ts>` ref so it stays recoverable in git.
 
 This section is about *dependency and stage* failures. *Content*
-failures — empty, malformed, or low-confidence agent output that
-nonetheless returned `ok=True` — are handled by the response-quality
+failures - empty, malformed, or low-confidence agent output that
+nonetheless returned `ok=True` - are handled by the response-quality
 re-dispatch loop documented in **Robustness loops** above.
 
 ## Workflows
@@ -257,18 +257,18 @@ or forced via `/loop`):
 
 Both modes respect `max_iterations` and stop early when
 `.clk/state/done.md` is created. Both also auto-detect plateau and
-regression and adapt — see **Robustness loops** below.
+regression and adapt - see **Robustness loops** below.
 
 ## Robustness loops
 
 CLK leans into the loop: every dispatch is wrapped in self-correcting
 behavior so the harness does not just accept the first thing a
 sub-agent returns. This section is a single index of every loop the
-harness runs — old and new — with the config knob that tunes each
+harness runs - old and new - with the config knob that tunes each
 one and the activity-log event you can grep for in `.clk/logs/`.
 
 All knobs live under `clk.config.json::robustness.*` (and the
-parallel `CLK_ROBUSTNESS_*` env-var family — see `.env.example`).
+parallel `CLK_ROBUSTNESS_*` env-var family - see `.env.example`).
 Every layer has an off-switch so you can throttle cost.
 
 ### 1. Provider retry (existing)
@@ -347,7 +347,7 @@ After every dispatch, the response is scored against
 - missing declared `outputs` (the stage's contract keys)
 - self-reported low confidence (`CONFIDENCE: <0..1>` parsed from the
   response)
-- refusal patterns (treated as not-recoverable — surfaces to the
+- refusal patterns (treated as not-recoverable - surfaces to the
   chief instead of retrying blindly)
 
 Recoverable failures are re-dispatched with a repair preamble that
@@ -372,7 +372,7 @@ and dispatches the chief to coalesce. New in this release:
 |--------------------------|--------------------------------------------------------------------------|
 | `off`                    | Only `PROPOSE_CONSENSUS` triggers fan-out (legacy behavior).             |
 | `on_careful` *(default)* | Stages marked `careful: true` fan out automatically.                     |
-| `always`                 | Every non-chief dispatch fans out (×N samples — most expensive setting). |
+| `always`                 | Every non-chief dispatch fans out (×N samples - most expensive setting). |
 
 Cost: a fan-out costs roughly N + 1 dispatches (N samples + 1 chief
 coalescing). Caps at `consensus.max_samples` (default 6) and
@@ -435,7 +435,7 @@ decides whether one round runs anyway:
 |----------------------------|---------------------------------------------------------|
 | `off`                      | Only stages with `refine:` use the inner loop.          |
 | `careful_only`             | Stages marked `careful: true` get one critic pass.      |
-| `all` *(default)*          | Every non-chief, non-qa, non-critic stage gets a critic pass — so refinement fires without relying on the chief marking stages careful. |
+| `all` *(default)*          | Every non-chief, non-qa, non-critic stage gets a critic pass - so refinement fires without relying on the chief marking stages careful. |
 
 The critic's last two lines must be:
 
@@ -457,14 +457,14 @@ Both loops record every iteration's outcome to
 `.clk/state/experiments.jsonl`. After `robustness.plateau_window`
 consecutive iterations without measurable improvement, the loop:
 
-1. **Escalates** — the next iteration's dispatches carry
+1. **Escalates** - the next iteration's dispatches carry
    `careful=true` in their extra, which (via Layer 7) fans them into
    stochastic consensus.
-2. **Reframes** — the chief is dispatched with a "plateau dispatch"
+2. **Reframes** - the chief is dispatched with a "plateau dispatch"
    prompt asking it to re-cast roles or re-author the workflow with a
    qualitatively different approach (new metric, new experiment
    family) rather than another marginal tweak.
-3. **Terminates gracefully** — if escalation + reframe fail to break
+3. **Terminates gracefully** - if escalation + reframe fail to break
    the plateau across two more iterations, `done.md` is written with
    reason "plateau" rather than burning the full iteration budget.
 
@@ -536,15 +536,15 @@ inverts that order: **the acceptance criteria are written down before the
 work is judged**, and the result is verified against those same criteria
 rather than against a fresh opinion.
 
-It wraps *every* non-meta dispatch — workflow stages, Ralph and
+It wraps *every* non-meta dispatch - workflow stages, Ralph and
 autoresearch iterations, mission phases, `DELEGATE` children, consensus
-winners, and TUI/Telegram/WebUI dispatches alike — because they all pass
+winners, and TUI/Telegram/WebUI dispatches alike - because they all pass
 through `AgentRunner.run`.
 
 One turn through the gauntlet:
 
 1. **Answer key.** The worker's own `ANSWER_KEY:` block is used when it
-   emitted one (free — every bundled prompt now teaches the grammar).
+   emitted one (free - every bundled prompt now teaches the grammar).
    Otherwise one `phase: gauntlet_key` dispatch derives it.
 2. **Candidate 0.** The existing dispatch path, unchanged. Auto-consensus
    (layer 7) and the quality-retry loop (layer 6) still run underneath.
@@ -563,7 +563,7 @@ VERDICT: accept   # or: revise
 SCORE: <0..1>
 ```
 
-`MATERIAL_DEFECTS: 0` converges even without an `accept` verdict — a clean
+`MATERIAL_DEFECTS: 0` converges even without an `accept` verdict - a clean
 critique is a valid outcome, and cosmetic nits alone must not buy another
 expensive round. Conversely an `accept` scored below
 `accept_threshold` is *not* treated as an accept, and an unparseable
@@ -586,7 +586,7 @@ next, so on its own it does not bound a long mission with hundreds of
 stages. `gauntlet.max_dispatches` (default **500**, `0` = unlimited) caps the
 gauntlet's dispatches across the whole session. Once spent, dispatches
 return their candidate unwrapped and the loop logs
-`gauntlet_budget_exhausted` — work already done is kept, nothing is lost.
+`gauntlet_budget_exhausted` - work already done is kept, nothing is lost.
 
 **Interaction with layer 9.** The gauntlet already threads a critic, so
 `gauntlet.supersede_auto_refine` (default true) retires the
@@ -639,7 +639,7 @@ A typical "careful" engineering stage now runs:
    `auto_refine=all` scores the coalesced output instead and the worker is
    revised until the critic accepts or `max_rounds` is hit.)
 5. Stage validation runs.
-6. Checkpoint (if enabled) — chief CONTINUE / REDIRECT / ABORT
+6. Checkpoint (if enabled) - chief CONTINUE / REDIRECT / ABORT
    verdict.
 7. Outputs contract check; warn if any declared key was not posted.
 

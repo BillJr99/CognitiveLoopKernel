@@ -34,11 +34,11 @@ The interactive menu asks four questions:
 
 1. **LLM provider** (shell / claude / codex / gemini / pi / ollama / openwebui)
 2. **Auth mode** (cli vs apikey) for the CLI-driven providers
-3. **API key**, base URL, model name — only for the chosen provider
+3. **API key**, base URL, model name - only for the chosen provider
 4. **Confirm + go**
 
 All deterministic tests (CLI plumbing, REST API contract, etc.) run
-against the `shell` provider regardless — they need no credentials and
+against the `shell` provider regardless - they need no credentials and
 always succeed.  The opt-in *real-provider smoke* test
 (`test_kickoff_with_user_selected_provider` in `user_tests/`) runs
 kickoff.sh end-to-end with whatever provider you selected, and the
@@ -63,7 +63,7 @@ Useful flags:
 |---------------------|--------|
 | `--local`           | Run on the host directly; no Docker daemon required. |
 | `--non-interactive` | Skip all prompts; force `CLK_PROVIDER=shell`. |
-| `--suite=all`       | Default — run all three test directories. |
+| `--suite=all`       | Default - run all three test directories. |
 | `--suite=ci`        | Only `tests/` (regression). |
 | `--suite=user`      | Only `user_tests/`. |
 | `--suite=pi`        | Only `pi-extension/tests/`. |

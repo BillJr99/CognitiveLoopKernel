@@ -11,7 +11,7 @@ Part of the [CLK documentation](../README.md). Why CLK exists and how the packag
   Ollama, or a built-in dummy "shell" provider for testing.
 - **Dynamic team.** A baseline of three agents (`chief`, `qa`, `ralph`)
   ships with the harness; the chief invents project-specific specialists
-  on the fly — including `engineer` when an implementer is needed — writes
+  on the fly - including `engineer` when an implementer is needed - writes
   their prompts, and authors the workflow YAML that wires them together.
 - **Real actions, not just descriptions.** Agents emit `ACTION:` blocks
   (write/edit/append/delete/run/done) that the harness applies with
