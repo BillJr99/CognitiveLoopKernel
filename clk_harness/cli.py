@@ -958,12 +958,14 @@ def cmd_loop(args: argparse.Namespace) -> int:
     margin = MARGIN if margin_value is None else margin_value
     # A dry run never touches the gate or the metric command, so it cannot
     # score a baseline either.
-    if args.main_score is not None:
+    if getattr(args, "main_score", None) is not None:
         main_score = float(args.main_score)
     elif args.dry_run:
         main_score = 0.0
     else:
-        main_score = _score_main_branch(runner, evaluator, args.metric_command, paths.root)
+        main_score = _score_main_branch(
+            runner, evaluator, getattr(args, "metric_command", None), paths.root
+        )
 
     if args.mode == "ralph":
         loop = RalphLoop(

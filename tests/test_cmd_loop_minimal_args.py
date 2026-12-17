@@ -19,6 +19,8 @@ def test_cmd_loop_minimal_namespace_has_no_missing_attrs(tmp_path: Path, monkeyp
             return []
 
     monkeypatch.setattr(cli, "RalphLoop", _Loop)
+    monkeypatch.setattr(cli, "_ensure_initialized", lambda p: True)
+    monkeypatch.setattr(cli, "init_log_file", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_make_runner", lambda p: object())
     monkeypatch.setattr(cli, "_make_evaluator", lambda p: object())
     monkeypatch.setattr(cli, "_score_main_branch", lambda *a, **k: 0.0)
