@@ -22,7 +22,6 @@ from ...log import get_logger, log_exception
 from ...mcp_client import ConfigError, MCPError, load_servers, write_passthrough
 from ...providers import AgentProvider, AgentRequest, AgentResponse, load_provider
 from ...user_config import load_config as load_user_config
-from ...user_config import project_config_path
 from ...utils.activity_log import log_event
 from .. import casting as _casting
 from .. import gauntlet as _gauntlet
@@ -86,9 +85,10 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
         if self._mcp_servers is None:
             try:
                 cfg: Dict[str, Any] = dict(self.clk_cfg or {})
-                if not cfg.get("mcp") and project_config_path(self.paths.root).is_file():
-                    cfg = load_user_config(self.paths.root)
-                self._mcp_servers = load_servers(self.paths.root, cfg)
+                resolved = load_servers(self.paths.root, cfg)
+                if not resolved:
+                    resolved = load_servers(self.paths.root, load_user_config(self.paths.root))
+                self._mcp_servers = resolved
             except (MCPError, ConfigError) as exc:
                 logger.warning(f"mcp: {exc}")
                 self._mcp_servers = {}

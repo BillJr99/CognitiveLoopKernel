@@ -609,15 +609,14 @@ def _do_mcp(
     try:
         from ..mcp_client import MCPClient, check_server_env, load_servers
         from ..user_config import load_config as load_user_config
-        from ..user_config import project_config_path
 
         if servers is not None:
             resolved = dict(servers)
         else:
             cfg: Dict[str, Any] = dict(clk_cfg or {})
-            if not cfg.get("mcp") and project_config_path(paths.root).is_file():
-                cfg = load_user_config(paths.root)
             resolved = load_servers(paths.root, cfg)
+            if not resolved:
+                resolved = load_servers(paths.root, load_user_config(paths.root))
         if not resolved:
             result.skipped.append("mcp: no servers configured")
             return

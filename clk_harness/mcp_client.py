@@ -119,6 +119,8 @@ def load_servers(root: Path, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, 
         return {}
     inner = mcp_cfg.get("config") if isinstance(mcp_cfg, dict) else None
     payload = inner if inner is not None else mcp_cfg
+    if payload == {}:
+        return {}
     return _server_entries(payload, project_config_path(root))
 
 
