@@ -30,7 +30,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, TypeVar, cast
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, cast
 
 try:
     import fcntl
@@ -41,6 +41,8 @@ from ..config import Paths
 from ..log import get_logger
 from ..providers.base import track_spawned_processes
 from .agent import AgentRun, AgentRunner
+from .crew.markers import write_marker
+from .crew.state import task_dir
 from .overnight_wait import (
     DEFAULT_USAGE_WAIT_S,
     PERMANENT,
@@ -378,6 +380,31 @@ def load_end_state(paths: Paths, run_name: str) -> Optional[Dict[str, Any]]:
     return raw if isinstance(raw, dict) else None
 
 
+def assigned_crew_task(paths: Paths) -> Optional[Tuple[str, Path]]:
+    """Return ``(task_id, dir)`` when ``CLK_CREW_DIR`` names the task's own folder.
+
+    The launcher contract sets ``CLK_TASK_ID`` and ``CLK_CREW_DIR`` together;
+    the directory must match the registry's folder for that id, so a stray
+    value can never make the run write a marker somewhere arbitrary.
+    """
+    task_id = os.environ.get("CLK_TASK_ID", "").strip()
+    raw_dir = os.environ.get("CLK_CREW_DIR", "").strip()
+    if not task_id or not raw_dir:
+        return None
+    try:
+        expected = task_dir(paths, task_id).resolve()
+        target = Path(raw_dir).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if target != expected or not target.is_dir():
+        logger.warning(
+            "overnight: CLK_CREW_DIR does not match task %s; skipping crew marker",
+            task_id,
+        )
+        return None
+    return task_id, target
+
+
 class OvernightRun:
     """One hands-off run: dedicated branch, notes memory, caps, end state."""
 
@@ -598,6 +625,25 @@ class OvernightRun:
             "run_id": self._run_id,
         }
         (self._dir / END_STATE_FILE).write_text(json.dumps(end, indent=2) + "\n", encoding="utf-8")
+        self._publish_crew_marker(status, reason)
+
+    def _publish_crew_marker(self, status: str, reason: str) -> None:
+        """Report the finished run to its crew task, when one is assigned."""
+        assigned = assigned_crew_task(self.paths)
+        if assigned is None:
+            return
+        task_id, _ = assigned
+        if status == "complete":
+            marker, text = "DONE", str(self._dir / END_STATE_FILE)
+        else:
+            marker = "BLOCKED"
+            text = "overnight aborted"
+            if not reason.lower().startswith(("provider error", "permanent provider error")):
+                text = f"{text}: {self._short(reason)}"
+        try:
+            write_marker(self.paths, task_id, marker, text)
+        except (OSError, ValueError) as exc:
+            logger.warning("overnight: cannot write crew %s marker: %s", marker, exc)
 
     def run(self, *, dry_run: bool = False) -> OvernightResult:
         """Run the loop; always writes ``end-state.json`` first on the way out."""
