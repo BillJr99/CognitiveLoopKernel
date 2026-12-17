@@ -249,7 +249,7 @@ class CrewRunner:
             if (task_dir(self.paths, task.id) / "DONE").is_file():
                 return "done"
             remaining = max(0.0, deadline - self.clock())
-            wakes = drain_wakes(self.paths, task_id=task.id, timeout=min(0.05, remaining))
+            wakes = drain_wakes(self.paths, task_id=task.id, kind="done", timeout=min(0.05, remaining))
             if any(str(item.get("kind")) == "done" for item in wakes):
                 return "done"
         logger.warning("crew: task %s did not report DONE in %.0fs", task.id, self.timeout)

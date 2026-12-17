@@ -10,10 +10,13 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import threading
 import time
+import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -44,6 +47,20 @@ TRIAGE_LOG = TRIAGE_LOG_FILE
 
 _QUEUE_LOCK = threading.Lock()
 Clock = Callable[[], float]
+
+
+@contextlib.contextmanager
+def _queue_file_lock(paths: Paths):
+    """Serialise queue read-modify-write and append across threads and processes."""
+    with _QUEUE_LOCK:
+        lock_path = crew_dir(paths) / ".wake_queue.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def wake_queue_path(paths: Paths) -> Path:
@@ -145,21 +162,21 @@ def drain_wakes(
     paths: Paths,
     *,
     task_id: Optional[str] = None,
+    kind: Optional[str] = None,
     timeout: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Drain actionable wakes from the queue, optionally waiting up to ``timeout``.
 
-    With no ``task_id`` every queued event is acknowledged and returned. With
-    ``task_id`` only that task's events are removed and returned; other tasks'
-    lines stay in the queue. A drained event is acknowledged (removed from the
-    queue), so the watcher's heartbeat backstop will not re-surface it. When
-    ``timeout`` is positive, this waits for a matching event using short
-    filesystem polls.
+    With no ``task_id``/``kind`` every queued event is acknowledged and
+    returned. Filters remove only matching events; other events stay in the
+    queue for their consumer. A drained event is acknowledged (removed), so the
+    watcher's heartbeat backstop will not re-surface it. When ``timeout`` is
+    positive, this waits for a matching event using short filesystem polls.
     """
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
         selected: List[Dict[str, Any]] = []
-        with _QUEUE_LOCK:
+        with _queue_file_lock(paths):
             path = wake_queue_path(paths)
             raw_lines: List[str] = []
             try:
@@ -180,7 +197,9 @@ def drain_wakes(
                     continue
                 if not isinstance(item, dict):
                     continue
-                if task_id is None or str(item.get("task_id")) == task_id:
+                matches_task = task_id is None or str(item.get("task_id")) == task_id
+                matches_kind = kind is None or str(item.get("kind")) == kind
+                if matches_task and matches_kind:
                     selected.append(item)
                 else:
                     kept.append(line if line.endswith("\n") else line + "\n")
@@ -220,6 +239,7 @@ class Watcher:
         self.stale_s = _positive(stale_value, self.heartbeat_s)
         self._started = False
         self._event_seq = 0
+        self._run_id = uuid.uuid4().hex[:8]
         self._last_signature: Dict[str, Tuple[str, str, str, str]] = {}
         self._pending: Dict[str, Dict[str, Any]] = {}
         self._classified_counts: Counter[str] = Counter()
@@ -254,6 +274,17 @@ class Watcher:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("watcher: backend probe failed for %s: %s", task.id, exc)
                 return False
+        handle = self._handle(task)
+        if handle.pid is not None and handle.pid > 0:
+            try:
+                os.kill(handle.pid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+            return True
         return task.status != STATUS_DEAD
 
     def _heartbeat_age(self, task: CrewTask) -> Optional[float]:
@@ -285,10 +316,11 @@ class Watcher:
         path = wake_queue_path(self.paths)
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(event, ensure_ascii=False) + "\n"
-        with _QUEUE_LOCK:
+        with _queue_file_lock(self.paths):
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
                 handle.flush()
+                os.fsync(handle.fileno())
 
     def _log_triage(self, task: CrewTask, classification: str, marker: Optional[MarkerRead]) -> None:
         path = triage_log_path(self.paths)
@@ -319,7 +351,7 @@ class Watcher:
         signature: Tuple[str, str, str, str],
     ) -> Dict[str, Any]:
         self._event_seq += 1
-        event_id = f"{task.id}:{self._event_seq}"
+        event_id = f"{task.id}:{self._run_id}:{self._event_seq}"
         event: Dict[str, Any] = {
             "id": event_id,
             "event_id": event_id,

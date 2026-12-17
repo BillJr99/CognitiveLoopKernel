@@ -82,12 +82,17 @@ def test_benign_tick_logs_triage_not_wake(tmp_path: Path) -> None:
 
 
 def test_watcher_makes_no_provider_call(tmp_path: Path, monkeypatch) -> None:
+    import socket
+    import subprocess
+
     import clk_harness.providers as providers
 
     calls = []
     monkeypatch.setattr(
         providers, "available_providers", lambda *a, **k: calls.append("called") or []
     )
+    monkeypatch.setattr(socket, "socket", lambda *a, **k: calls.append("socket"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append("subprocess"))
     paths = Paths(tmp_path)
     create_task(paths, "t1", title="benign")
     markers.heartbeat(paths, "t1")
@@ -107,3 +112,35 @@ def test_start_reconciles(tmp_path: Path) -> None:
     assert load_task(paths, "dead").status == "dead"
     log = (paths.state / "crew" / "dead" / "status.log").read_text(encoding="utf-8")
     assert "DEAD" in log
+
+
+def test_the_runner_wait_does_not_swallow_actionable_wakes(tmp_path: Path) -> None:
+    """A blocked wake must survive the runner's done-only drain."""
+    import json as _json
+
+    from clk_harness.orchestration.crew.watcher import drain_wakes, wake_queue_path
+
+    paths = Paths(tmp_path)
+    queue = wake_queue_path(paths)
+    queue.parent.mkdir(parents=True, exist_ok=True)
+    line = _json.dumps({"task_id": "t1", "kind": "blocked", "reason": "r"}) + "\n"
+    queue.write_text(line, encoding="utf-8")
+
+    wakes = drain_wakes(paths, task_id="t1", kind="done", timeout=0)
+    assert wakes == []
+    remaining = _read_wakes(paths)
+    assert [item["kind"] for item in remaining] == ["blocked"]
+
+def test_drain_done_filter_keeps_actionable_events(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.watcher import drain_wakes
+
+    paths = Paths(tmp_path)
+    create_task(paths, "t1", title="blocked task")
+    markers.write_marker(paths, "t1", "BLOCKED", "needs help")
+    watcher = Watcher(paths, alive_fn=lambda task: True, now=lambda: 100.0)
+    watcher.tick()
+    assert drain_wakes(paths, task_id="t1", kind="done") == []
+    assert len(_read_wakes(paths)) == 1
+    drained = drain_wakes(paths)
+    assert [item["kind"] for item in drained] == ["blocked"]
+    assert _read_wakes(paths) == []
