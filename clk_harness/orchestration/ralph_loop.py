@@ -123,7 +123,11 @@ class RalphLoop:
             outcomes.append(outcome)
             self._record(outcome)
             if active is not None:
-                decided = decide(outcome.score, self.main_score, self.margin)
+                decided = (
+                    "keep"
+                    if outcome.committed and decide(outcome.score, self.main_score, self.margin) == "keep"
+                    else "discard"
+                )
                 try:
                     if decided == "keep":
                         api.keep(active.n, outcome.score, outcome.reason)
@@ -365,7 +369,7 @@ class RalphLoop:
                 sha_after=before,
             )
 
-        # 2. Engineer one slice, 3. QA pass, 4. Validate — all inside the experiment worktree.
+        # 2. Engineer one slice, 3. QA pass, 4. Validate in the experiment worktree.
         work_root = experiment.worktree if experiment is not None else self.paths.root
         wt_override = experiment.worktree if experiment is not None else None
         engineer_extra = dict(base_extra)
@@ -427,6 +431,10 @@ class RalphLoop:
             elif not eval_result.ok:
                 # No hard reset: run() records a discard and the branch is kept.
                 log(f"ralph #{idx}: discarded ({reason}); branch kept", level="WARN")
+
+        if not dry_run and outcome == "keep" and not committed:
+            outcome = "discard"
+            reason = "commit failed"
 
         self.experiments.log_run(
             n,

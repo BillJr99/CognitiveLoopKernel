@@ -87,7 +87,11 @@ class AutoresearchLoop:
             if active is not None:
                 # Every real experiment is decided, committed or not: a failed gate
                 # still records a discard with its branch kept for reference.
-                outcome = decide(exp.score, self.main_score, self.margin)
+                outcome = (
+                    "keep"
+                    if exp.committed and decide(exp.score, self.main_score, self.margin) == "keep"
+                    else "discard"
+                )
                 if outcome == "keep":
                     try:
                         api.keep(active.n, exp.score, exp.reason)
@@ -221,6 +225,10 @@ class AutoresearchLoop:
                     next_step="select next question",
                     body_extra=finding_preview,
                 )
+
+        if not dry_run and outcome == "keep" and not committed:
+            outcome = "discard"
+            reason = "commit failed"
 
         if outcome == "discard":
             log_event(
