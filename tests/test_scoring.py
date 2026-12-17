@@ -402,3 +402,152 @@ def test_loop_cli_has_the_scoring_flags(tmp_path: Path) -> None:
     out = _run_clk("loop", "--help", cwd=tmp_path)
     assert "--margin" in out.stdout
     assert "--metric-command" in out.stdout
+
+
+def test_cli_watch_subcommand_present() -> None:
+    from clk_harness import cli
+
+    assert "watch" in cli.KNOWN_SUBCMDS
+    assert hasattr(cli, "cmd_watch")
+    ns = cli.build_parser().parse_args(["watch", "--once"])
+    assert ns.once is True
+    assert ns.func is cli.cmd_watch
+
+
+def test_parse_score_accepts_indented_and_after_prose() -> None:
+    from clk_harness.orchestration.scoring import parse_score
+
+    assert parse_score("  SCORE: 0.5") == pytest.approx(0.5)
+    assert parse_score("\tSCORE: 0.75\n") == pytest.approx(0.75)
+    assert parse_score("Looks solid overall.\n  SCORE: 0.85\n") == pytest.approx(0.85)
+
+
+def _make_git_project(project: Path) -> Path:
+    project.mkdir(parents=True, exist_ok=True)
+    init_repo(project)
+    subprocess.run(["git", "config", "user.email", "t@e"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=project, check=True)
+    (project / "app.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.txt"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "add app.txt"], cwd=project, check=True)
+    return project
+
+
+def test_ralph_loop_binds_engineer_evaluator_and_metric_to_worktree(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.evaluator import Evaluator
+    from clk_harness.orchestration.ralph_loop import RalphLoop
+
+    project = _make_git_project(tmp_path / "ralph_wt")
+    paths = Paths(project)
+    paths.ensure()
+
+    class WorktreeWritingRunner:
+        def __init__(self, p: Paths, content: str, score_line: str) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+            self.content = content
+            self.score_line = score_line
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Objective: update app.txt with improved output for this iteration."
+            elif agent == "engineer":
+                (self.paths.root / "app.txt").write_text(self.content, encoding="utf-8")
+                txt = "Updated app.txt in experiment worktree with the requested change."
+            else:
+                txt = f"Reviewed worktree changes.\n{self.score_line}"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "engineer" else [],
+            )
+
+    metric_cmd = "python3 -c \"print(1.0 if open('app.txt').read().strip() == 'improved' else 0.0)\""
+    gate_cmd = "python3 -c \"assert open('app.txt').read().strip() in ('improved', 'discarded')\""
+
+    # Discard: main stays untouched and clean.
+    discard_runner = WorktreeWritingRunner(paths, "discarded\n", "SCORE: 0.1")
+    discard_eval = Evaluator(project, default_checks=[gate_cmd])
+    discard_loop = RalphLoop(
+        paths, discard_runner, discard_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.9,
+    )
+    discard_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert status == "", f"main left dirty on discard: {status!r}"
+
+    # Keep: edit lands on main via merge and advances main_score.
+    keep_runner = WorktreeWritingRunner(paths, "improved\n", "SCORE: 0.9")
+    keep_eval = Evaluator(project, default_checks=[gate_cmd])
+    keep_loop = RalphLoop(
+        paths, keep_runner, keep_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.6,
+    )
+    keep_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "improved\n"
+    assert keep_loop.main_score > 0.9
+
+
+def test_autoresearch_loop_binds_analyst_evaluator_and_refreshes_main_score(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.autoresearch_loop import AutoresearchLoop
+    from clk_harness.orchestration.evaluator import Evaluator
+
+    project = _make_git_project(tmp_path / "auto_wt")
+    paths = Paths(project)
+    paths.ensure()
+
+    class WorktreeAnalystRunner:
+        def __init__(self, p: Paths, content: str, score_line: str) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+            self.content = content
+            self.score_line = score_line
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Question: Does updating app.txt improve the measured metric?"
+            elif agent == "analyst":
+                (self.paths.root / "app.txt").write_text(self.content, encoding="utf-8")
+                txt = "Applied hypothesis edit to app.txt inside the experiment worktree."
+            else:
+                txt = f"Critique complete.\n{self.score_line}"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "analyst" else [],
+            )
+
+    metric_cmd = "python3 -c \"print(1.0 if open('app.txt').read().strip() == 'improved' else 0.0)\""
+    gate_cmd = "python3 -c \"assert open('app.txt').read().strip() in ('improved', 'discarded')\""
+
+    # Discard: main stays clean and untouched.
+    discard_runner = WorktreeAnalystRunner(paths, "discarded\n", "SCORE: 0.1")
+    discard_eval = Evaluator(project, default_checks=[gate_cmd])
+    discard_loop = AutoresearchLoop(
+        paths, discard_runner, discard_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.9,
+    )
+    discard_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert status == "", f"main left dirty on discard: {status!r}"
+
+    # Keep: edit merges into main and main_score refreshes for the next iteration.
+    keep_runner = WorktreeAnalystRunner(paths, "improved\n", "SCORE: 0.9")
+    keep_eval = Evaluator(project, default_checks=[gate_cmd])
+    keep_loop = AutoresearchLoop(
+        paths, keep_runner, keep_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.6,
+    )
+    keep_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "improved\n"
+    assert keep_loop.main_score > 0.9
