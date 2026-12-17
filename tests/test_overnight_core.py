@@ -65,12 +65,15 @@ class _FakeEval:
     def __init__(self, ok: bool = True, touch: Path | None = None) -> None:
         self.ok = ok
         self.touch = touch
+        # Like a real evaluator: work happens under ``root``, which the loop
+        # rebinds to the experiment worktree for each step.
+        self.root = touch.parent if touch is not None else None
         self.calls = 0
 
     def run(self):  # noqa: ANN001
         self.calls += 1
         if self.touch is not None:
-            self.touch.write_text("generated\n", encoding="utf-8")
+            (Path(self.root) / self.touch.name).write_text(f"generated {self.calls}\n", encoding="utf-8")
         summary = "fake gate ok" if self.ok else "fake gate FAIL"
         return SimpleNamespace(ok=self.ok, summary=lambda: summary)
 
@@ -344,7 +347,9 @@ def test_success_commits_and_appends_notes(
         ["git", "log", "--format=%s"], cwd=root,
         capture_output=True, text=True, check=True,
     ).stdout.splitlines()
-    assert len(log) == 3  # init plus one commit per iteration
+    # init plus one kept experiment; the second scores no better than main
+    # (no margin), so it is discarded and stays on its own branch.
+    assert len(log) == 2
     notes = (root / ".clk" / "state" / "overnight" / "e2e" / "notes.md").read_text(encoding="utf-8")
     assert notes.count("## iter") == 2
     assert load_end_state(paths, "e2e")["status"] == "complete"
