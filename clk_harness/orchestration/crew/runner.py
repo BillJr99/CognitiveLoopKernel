@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ...config import Paths
 from ...log import get_logger
 from .state import META_FILE, append_status, create_task, save_json, task_dir
+from .watcher import drain_wakes
 from .worktrees import DEFAULT_BRANCH_PREFIX, WorktreeError, wt_dir
 
 logger = get_logger(__name__)
@@ -247,7 +248,10 @@ class CrewRunner:
         while self.clock() < deadline:
             if (task_dir(self.paths, task.id) / "DONE").is_file():
                 return "done"
-            time.sleep(0.02)
+            remaining = max(0.0, deadline - self.clock())
+            wakes = drain_wakes(self.paths, task_id=task.id, kind="done", timeout=min(0.05, remaining))
+            if any(str(item.get("kind")) == "done" for item in wakes):
+                return "done"
         logger.warning("crew: task %s did not report DONE in %.0fs", task.id, self.timeout)
         return "timeout"
 
