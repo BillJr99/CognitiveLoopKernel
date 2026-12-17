@@ -471,9 +471,11 @@ def test_ralph_loop_binds_engineer_evaluator_and_metric_to_worktree(tmp_path: Pa
     discard_loop.run(dry_run=False)
     assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
     status = subprocess.run(
-        ["git", "status", "--porcelain", "--", "app.txt"], cwd=project, capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    assert status == "", f"main left dirty on discard: {status!r}"
+        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    # RalphLoop._record writes PROGRESS.md as a documented runtime log; nothing else may be dirty.
+    dirty = [ln for ln in status if ln != "?? PROGRESS.md"]
+    assert dirty == [], f"main left dirty on discard: {dirty!r}"
 
     # Keep: edit lands on main via merge and advances main_score.
     keep_runner = WorktreeWritingRunner(paths, "improved\n", "SCORE: 0.9")
@@ -531,7 +533,7 @@ def test_autoresearch_loop_binds_analyst_evaluator_and_refreshes_main_score(tmp_
     discard_loop.run(dry_run=False)
     assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
     status = subprocess.run(
-        ["git", "status", "--porcelain", "--", "app.txt"], cwd=project, capture_output=True, text=True, check=True,
+        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert status == "", f"main left dirty on discard: {status!r}"
 
@@ -545,3 +547,86 @@ def test_autoresearch_loop_binds_analyst_evaluator_and_refreshes_main_score(tmp_
     keep_loop.run(dry_run=False)
     assert (project / "app.txt").read_text(encoding="utf-8") == "improved\n"
     assert keep_loop.main_score > 0.9
+
+
+@pytest.mark.parametrize("fail_step", ["add_all", "git_commit"])
+def test_failed_commit_or_staging_never_keeps_or_raises_baseline_in_both_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_step: str
+) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration import autoresearch_loop, ralph_loop
+    from clk_harness.orchestration.evaluator import Evaluator
+
+    metric_cmd = "python3 -c \"print(1.0)\""
+    gate_cmd = "python3 -c \"assert True\""
+
+    # 1. AutoresearchLoop
+    auto_proj = _make_git_project(tmp_path / f"auto_{fail_step}")
+    auto_paths = Paths(auto_proj)
+    auto_paths.ensure()
+
+    class AutoRunner:
+        def __init__(self, p: Paths) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Question: Does updating app.txt improve the measured metric?"
+            elif agent == "analyst":
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                txt = "Updated app.txt in experiment worktree for commit failure test."
+            else:
+                txt = "Looks great.\nSCORE: 1.0"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "analyst" else [],
+            )
+
+    monkeypatch.setattr(autoresearch_loop, fail_step, lambda *a, **kw: False)
+    aloop = autoresearch_loop.AutoresearchLoop(
+        auto_paths, AutoRunner(auto_paths), Evaluator(auto_proj, default_checks=[gate_cmd]),
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.5,
+    )
+    exps = aloop.run(dry_run=False)
+    assert exps[0].committed is False
+    assert aloop.main_score == pytest.approx(0.5)
+    assert [r["outcome"] for r in ExperimentsAPI(auto_proj).history()] == ["discard"]
+    assert (auto_proj / "app.txt").read_text(encoding="utf-8") == "base\n"
+
+    # 2. RalphLoop
+    ralph_proj = _make_git_project(tmp_path / f"ralph_{fail_step}")
+    ralph_paths = Paths(ralph_proj)
+    ralph_paths.ensure()
+
+    class RalphRunner:
+        def __init__(self, p: Paths) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Objective: update app.txt for commit failure regression test."
+            elif agent == "engineer":
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                txt = "Updated app.txt in experiment worktree for commit failure test."
+            else:
+                txt = "Looks great.\nSCORE: 1.0"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "engineer" else [],
+            )
+
+    monkeypatch.setattr(ralph_loop, fail_step, lambda *a, **kw: False)
+    rloop = ralph_loop.RalphLoop(
+        ralph_paths, RalphRunner(ralph_paths), Evaluator(ralph_proj, default_checks=[gate_cmd]),
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.5,
+    )
+    outcomes = rloop.run(dry_run=False)
+    assert outcomes[0].committed is False
+    assert rloop.main_score == pytest.approx(0.5)
+    assert [r["outcome"] for r in ExperimentsAPI(ralph_proj).history()] == ["discard"]
+    assert (ralph_proj / "app.txt").read_text(encoding="utf-8") == "base\n"
