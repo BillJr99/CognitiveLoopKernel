@@ -9,7 +9,10 @@ because the container boundary already isolates the run. A config value
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
+
+from .log import get_logger
 
 
 def in_docker(environ: Optional[Mapping[str, str]] = None) -> bool:
@@ -24,8 +27,19 @@ def _config_hook(environ: Mapping[str, str]) -> Optional[bool]:
         from .config import find_project_root
         from .user_config import load_config
 
-        config = load_config(find_project_root())
-    except Exception:
+        # A caller-supplied environment also supplies the project location; the
+        # process environment keeps using the real cwd (PWD can go stale after
+        # os.chdir).
+        if environ is os.environ:
+            root = find_project_root()
+        else:
+            start = environ.get("PWD")
+            root = find_project_root(Path(start)) if start else find_project_root()
+        config = load_config(root, environ=environ)
+    except Exception as exc:
+        get_logger(__name__).warning(
+            "could not read team.hook from the config: %s", exc
+        )
         return None
     team = config.get("team") if isinstance(config, dict) else None
     if isinstance(team, dict) and isinstance(team.get("hook"), bool):

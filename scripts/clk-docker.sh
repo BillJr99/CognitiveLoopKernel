@@ -105,6 +105,9 @@ if [ -f "$WORK/.mcp.json" ]; then
   docker_args+=(-v "$WORK/.mcp.json":/work/.mcp.json:ro)
 fi
 
+# The image entry point is the deprecated kickoff wrapper; invoke the launcher
+# so a bare prompt reaches cmd_prompt instead of kickoff.
+docker_args+=(--entrypoint /app/scripts/clk)
 docker_args+=("$IMAGE")
 docker_args+=("${pass_args[@]}")
 

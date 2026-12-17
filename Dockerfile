@@ -94,6 +94,8 @@ ENV CLK_IN_CONTAINER=1
 # prompts, so the safety hook defaults off here (see clk_harness.container).
 ENV CLK_IN_DOCKER=1
 ENV HOME=/home/clk
+# The container mounts the project folder at /work; the launcher cds here.
+ENV CLK_PROJECT_ROOT=/work
 # Non-root user; everything below runs as clk.
 RUN mkdir -p /workspaces \
  && chown -R clk:clk /app /workspaces /home/clk
