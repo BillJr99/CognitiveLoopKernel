@@ -55,5 +55,3 @@ scratch/
 # packaging; locally use `clk web --build`). Source lives in webui/.
 webui/node_modules/
 clk_harness/webui_dist/
-
-.dockrun-out/

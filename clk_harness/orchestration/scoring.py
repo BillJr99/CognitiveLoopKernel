@@ -8,17 +8,20 @@ One score in ``0..1`` combines three signals:
   and returned as ``SCORE: <0..1>``.
 
 An experiment is kept only when it beats ``main_score`` by at least
-``MARGIN`` (Bill's decision, 2026-12-10: 0.02). Every run is appended to
+``MARGIN`` (default 0.02). Every run is appended to
 ``.clk/runs/log.jsonl``; the improvement prompt reads the last N entries.
 """
 
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
-#: Bill's decision (2026-12-10): keep only on >= 0.02 over main.
+from ..config import Paths
+
+#: Default keep threshold over main: keep only on >= 0.02 improvement.
 MARGIN = 0.02
 
 #: Weights for the three signals. The gate is binary, so it contributes
@@ -28,8 +31,33 @@ WEIGHT_METRIC = 0.2
 WEIGHT_RUBRIC = 0.2
 
 _SCORE_RE = re.compile(
-    r"^SCORE\s*:\s*([0-9]*\.?[0-9]+)", re.IGNORECASE | re.MULTILINE
+    r"^[ \t]*SCORE\s*:\s*([0-9]*\.?[0-9]+)", re.IGNORECASE | re.MULTILINE
 )
+
+
+@contextmanager
+def bind_worktree(
+    runner: Any,
+    evaluator: Any,
+    work_root: Optional[Path],
+) -> Iterator[None]:
+    """Bind ``runner.paths`` and ``evaluator.root`` to ``work_root`` for one step."""
+    if work_root is None:
+        yield
+        return
+    orig_paths = getattr(runner, "paths", None)
+    orig_eval_root = getattr(evaluator, "root", None)
+    if orig_paths is not None:
+        runner.paths = Paths.for_worktree(orig_paths, work_root)
+    if orig_eval_root is not None:
+        evaluator.root = work_root
+    try:
+        yield
+    finally:
+        if orig_paths is not None:
+            runner.paths = orig_paths
+        if orig_eval_root is not None:
+            evaluator.root = orig_eval_root
 
 
 def _clamp(value: float) -> float:

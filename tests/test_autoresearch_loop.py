@@ -199,7 +199,6 @@ def test_observer_log_tolerates_an_observer_that_raises(tmp_path: Path) -> None:
 def test_evaluator_pass_commits_the_step(tmp_path: Path, monkeypatch) -> None:
     committed: Dict[str, Any] = {}
     monkeypatch.setattr(autoresearch_loop, "add_all", lambda root: True)
-    monkeypatch.setattr(autoresearch_loop, "add_all", lambda root: True)
 
     def fake_commit(root: Path, **kwargs: Any) -> bool:
         committed.update(kwargs)

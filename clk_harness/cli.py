@@ -79,7 +79,7 @@ from .templates import PROMPTS, WORKFLOWS
 
 KNOWN_SUBCMDS = frozenset({
     "init", "kickoff", "idea", "cast", "roles", "plan",
-    "run", "mission", "auto", "loop", "tui", "web",
+    "run", "mission", "auto", "loop", "tui", "web", "watch",
     "status", "providers", "configure", "doctor", "diag",
 })
 
@@ -1139,6 +1139,34 @@ def cmd_web(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Run the zero-token crew watcher until interrupted (or one tick)."""
+    paths = project_paths()
+    if not _ensure_initialized(paths):
+        return 2
+    try:
+        from .orchestration.crew.watcher import Watcher
+    except Exception as exc:
+        log_exception("cli.cmd_watch.import", exc)
+        print(f"failed to import watcher: {exc}", file=sys.stderr)
+        return 1
+    kwargs = {}
+    if getattr(args, "poll_s", None) is not None:
+        kwargs["poll_s"] = args.poll_s
+    if getattr(args, "heartbeat_s", None) is not None:
+        kwargs["heartbeat_s"] = args.heartbeat_s
+    watcher = Watcher(paths, **kwargs)
+    if getattr(args, "once", False):
+        watcher.tick()
+        return 0
+    stop = threading.Event()
+    try:
+        watcher.run(stop)
+    except KeyboardInterrupt:
+        stop.set()
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     paths = project_paths()
     if not _ensure_initialized(paths):
@@ -1590,6 +1618,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tui.add_argument("prompt", nargs="?", help="Optional initial idea / prompt.")
     p_tui.set_defaults(func=cmd_tui)
 
+    p_watch = sub.add_parser("watch", help="Run the zero-token crew watcher.")
+    p_watch.add_argument("--once", action="store_true", help="Run one poll tick and exit.")
+    p_watch.add_argument("--poll-s", type=float, help="Seconds between polls (default crew.poll_s, 5).")
+    p_watch.add_argument("--heartbeat-s", type=float, help="Heartbeat backstop/stale gap in seconds.")
+    p_watch.set_defaults(func=cmd_watch)
+
     p_web = sub.add_parser(
         "web",
         help="Launch the web dashboard (browser UI mirroring the TUI).",
@@ -1653,7 +1687,7 @@ def _apply_gauntlet_flags(args: argparse.Namespace) -> None:
 
 KNOWN_SUBCMDS = frozenset({
     "init", "kickoff", "idea", "cast", "roles", "plan",
-    "run", "mission", "auto", "loop", "tui", "web",
+    "run", "mission", "auto", "loop", "tui", "web", "watch",
     "status", "providers", "configure", "doctor", "diag",
 })
 

@@ -33,7 +33,7 @@ from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import Evaluator
-from .scoring import MARGIN, decide, metric_command, parse_score, run_metric, score
+from .scoring import MARGIN, bind_worktree, decide, metric_command, parse_score, run_metric, score
 
 logger = get_logger(__name__)
 
@@ -365,32 +365,35 @@ class RalphLoop:
                 sha_after=before,
             )
 
-        # 2. Engineer one slice
+        # 2. Engineer one slice, 3. QA pass, 4. Validate — all inside the experiment worktree.
+        work_root = experiment.worktree if experiment is not None else self.paths.root
+        wt_override = experiment.worktree if experiment is not None else None
         engineer_extra = dict(base_extra)
         engineer_extra["from"] = "ralph"
-        self._observer_log(f"ralph #{idx} :: engineer :: {eng_obj_text[:60]}")
-        engineer = self.runner.run(
-            "engineer",
-            eng_obj_text,
-            extra=engineer_extra,
-            dry_run=dry_run,
-        )
+        with bind_worktree(self.runner, self.evaluator, wt_override):
+            self._observer_log(f"ralph #{idx} :: engineer :: {eng_obj_text[:60]}")
+            engineer = self.runner.run(
+                "engineer",
+                eng_obj_text,
+                extra=engineer_extra,
+                dry_run=dry_run,
+            )
 
-        # 3. QA pass
-        self._observer_log(f"ralph #{idx} :: qa :: dispatching audit pass")
-        qa = self.runner.run(
-            "qa",
-            f"Audit changes from iteration #{idx} and validate.",
-            extra=base_extra,
-            dry_run=dry_run,
-        )
+            # 3. QA pass
+            self._observer_log(f"ralph #{idx} :: qa :: dispatching audit pass")
+            qa = self.runner.run(
+                "qa",
+                f"Audit changes from iteration #{idx} and validate.",
+                extra=base_extra,
+                dry_run=dry_run,
+            )
 
-        # 4. Validate via configured checks
-        eval_result = self.evaluator.run()
+            # 4. Validate via configured checks
+            eval_result = self.evaluator.run()
 
         # Slice 4: score, keep only a real margin, and log every run.
         metric_value = (
-            run_metric(self.paths.root, self.metric_cmd)
+            run_metric(work_root, self.metric_cmd)
             if self.metric_cmd and eval_result.ok
             else None
         )

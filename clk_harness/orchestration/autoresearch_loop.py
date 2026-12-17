@@ -29,7 +29,7 @@ from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import EvalResult, Evaluator
-from .scoring import MARGIN, decide, metric_command, parse_score, run_metric, score
+from .scoring import MARGIN, bind_worktree, decide, metric_command, parse_score, run_metric, score
 
 logger = get_logger(__name__)
 
@@ -91,6 +91,7 @@ class AutoresearchLoop:
                 if outcome == "keep":
                     try:
                         api.keep(active.n, exp.score, exp.reason)
+                        self.main_score = max(self.main_score, exp.score)
                     except Exception as exc:
                         log_exception("autoresearch.keep", exc)
                 else:
@@ -156,32 +157,34 @@ class AutoresearchLoop:
             f"Open question #{idx}",
         )
 
-        self._observer_log(f"autoresearch #{idx} :: analyst :: investigating: {question[:60]}")
-        analyst = self.runner.run(
-            "analyst",
-            f"Investigate: {question}",
-            extra={"iteration": idx, "loop": "autoresearch"},
-            dry_run=dry_run,
-        )
-        self._observer_log(f"autoresearch #{idx} :: critic :: reviewing findings")
-        critic = self.runner.run(
-            "critic",
-            f"Critique findings on: {question}",
-            extra={"iteration": idx, "loop": "autoresearch"},
-            dry_run=dry_run,
-        )
-
-        finding_preview = (analyst.response.text or "")[:400]
-
-        # Slice 4: score the result. A failed gate is 0.0 by definition, so a
-        # broken build is discarded and its branch is left for reference.
-        eval_result: Optional[Any] = None
-        rubric_score = parse_score(critic.response.text or "")
-        # Everything the score depends on must be measured where the work is:
-        # the experiment's own branch, not main.
+        # Everything the score depends on must run and be measured in the
+        # experiment's own worktree, not main.
         measure_root = experiment.worktree if experiment is not None else self.paths.root
-        if not dry_run and analyst.response.ok:
-            eval_result = self.evaluator.run()
+        wt_override = experiment.worktree if experiment is not None else None
+        eval_result: Optional[Any] = None
+        with bind_worktree(self.runner, self.evaluator, wt_override):
+            self._observer_log(f"autoresearch #{idx} :: analyst :: investigating: {question[:60]}")
+            analyst = self.runner.run(
+                "analyst",
+                f"Investigate: {question}",
+                extra={"iteration": idx, "loop": "autoresearch"},
+                dry_run=dry_run,
+            )
+            self._observer_log(f"autoresearch #{idx} :: critic :: reviewing findings")
+            critic = self.runner.run(
+                "critic",
+                f"Critique findings on: {question}",
+                extra={"iteration": idx, "loop": "autoresearch"},
+                dry_run=dry_run,
+            )
+
+            finding_preview = (analyst.response.text or "")[:400]
+
+            # Slice 4: score the result. A failed gate is 0.0 by definition, so a
+            # broken build is discarded and its branch is left for reference.
+            rubric_score = parse_score(critic.response.text or "")
+            if not dry_run and analyst.response.ok:
+                eval_result = self.evaluator.run()
 
         metric_value = (
             run_metric(measure_root, self.metric_cmd)

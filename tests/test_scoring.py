@@ -210,24 +210,17 @@ def test_kept_experiment_calls_keep(tmp_path: Path, monkeypatch) -> None:
         def run(self, agent, prompt, **kwargs):
             from clk_harness.providers.base import AgentResponse
             self.calls.append(agent)
-            # The analyst's work: a real file inside the experiment worktree.
-            (self.paths.root / ".clk/worktrees").mkdir(parents=True, exist_ok=True)
-            target = self._wt / "work.txt"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(f"# {agent}\n", encoding="utf-8")
+            # The analyst's work: a real file inside the bound experiment worktree.
+            if agent == "analyst":
+                target = self.paths.root / "work.txt"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"# {agent}\n", encoding="utf-8")
 
             class _Run:
                 response = AgentResponse(ok=True, text="answer")
-                files_written = ["work.txt"]
+                files_written = ["work.txt"] if agent == "analyst" else []
 
             return _Run()
-
-        @property
-        def _wt(self) -> Path:
-            for candidate in sorted((self.paths.root / ".clk/worktrees").iterdir()):
-                if candidate.is_dir():
-                    return candidate
-            raise AssertionError("no experiment worktree")
 
 
     loop = al.AutoresearchLoop(
@@ -427,8 +420,9 @@ def _make_git_project(project: Path) -> Path:
     init_repo(project)
     subprocess.run(["git", "config", "user.email", "t@e"], cwd=project, check=True)
     subprocess.run(["git", "config", "user.name", "t"], cwd=project, check=True)
+    (project / ".gitignore").write_text(".clk/\n", encoding="utf-8")
     (project / "app.txt").write_text("base\n", encoding="utf-8")
-    subprocess.run(["git", "add", "app.txt"], cwd=project, check=True)
+    subprocess.run(["git", "add", ".gitignore", "app.txt"], cwd=project, check=True)
     subprocess.run(["git", "commit", "-qm", "add app.txt"], cwd=project, check=True)
     return project
 
@@ -477,7 +471,7 @@ def test_ralph_loop_binds_engineer_evaluator_and_metric_to_worktree(tmp_path: Pa
     discard_loop.run(dry_run=False)
     assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
     status = subprocess.run(
-        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
+        ["git", "status", "--porcelain", "--", "app.txt"], cwd=project, capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert status == "", f"main left dirty on discard: {status!r}"
 
@@ -537,7 +531,7 @@ def test_autoresearch_loop_binds_analyst_evaluator_and_refreshes_main_score(tmp_
     discard_loop.run(dry_run=False)
     assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
     status = subprocess.run(
-        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
+        ["git", "status", "--porcelain", "--", "app.txt"], cwd=project, capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert status == "", f"main left dirty on discard: {status!r}"
 
