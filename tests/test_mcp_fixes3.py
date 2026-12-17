@@ -89,6 +89,46 @@ def test_runner_and_actions_load_mcp_from_project_config_yaml(
     assert any("yaml" in out for out in result.command_outputs)
 
 
+def test_runner_and_actions_load_mcp_from_user_config_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_cfg = tmp_path / "user-config.yaml"
+    user_cfg.write_text(yaml.safe_dump(_tiny_mcp_cfg()), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.setenv("CLK_CONFIG", str(user_cfg))
+    paths = Paths(root=tmp_path / "proj")
+    paths.ensure()
+    assert not (paths.root / ".clk" / "config.yaml").exists()
+
+    runner = _make_runner(paths, dict(DEFAULT_CLK_CONFIG))
+    assert "tiny" in runner.mcp_setup()
+
+    text = 'ACTION: mcp\nSERVER: tiny\nTOOL: echo\nARGS: {"text": "user-only"}\nEND_ACTION\n'
+    result = actions.apply_actions(paths, text, agent_name="tester")
+    assert result.errors == []
+    assert any("user-only" in out for out in result.command_outputs)
+
+
+def test_runner_and_actions_fallback_when_clk_cfg_has_empty_mcp_subblock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_cfg = tmp_path / "user-config.yaml"
+    user_cfg.write_text(yaml.safe_dump(_tiny_mcp_cfg()), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.setenv("CLK_CONFIG", str(user_cfg))
+    paths = Paths(root=tmp_path / "proj")
+    paths.ensure()
+    cfg = {**DEFAULT_CLK_CONFIG, "mcp": {"config": {}}}
+
+    runner = _make_runner(paths, cfg)
+    assert "tiny" in runner.mcp_setup()
+
+    text = 'ACTION: mcp\nSERVER: tiny\nTOOL: echo\nARGS: {"text": "empty-subblock"}\nEND_ACTION\n'
+    result = actions.apply_actions(paths, text, agent_name="tester", clk_cfg=cfg)
+    assert result.errors == []
+    assert any("empty-subblock" in out for out in result.command_outputs)
+
+
 def test_misplaced_mcp_env_block_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
