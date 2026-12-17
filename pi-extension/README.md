@@ -1,8 +1,8 @@
 # CLK as a Pi extension
 
 A [pi.dev](https://pi.dev) extension that brings the full Cognitive Loop
-Kernel orchestration model — dynamic agent casting, stochastic
-consensus, Karpathy-style autoresearch, and Ralph refinement — into Pi
+Kernel orchestration model - dynamic agent casting, stochastic
+consensus, Karpathy-style autoresearch, and Ralph refinement - into Pi
 behind a single `/clk` command.
 
 > **Experimental.** Companion to the Python [CLK harness](../README.md)
@@ -42,7 +42,7 @@ them; `clk_subagent_quality` actually re-rolls failures with a repair
 preamble; `clk_autoresearch` actually alternates a researcher and
 critic; `clk_ralph` actually creates the branch and runs the fan-out.
 The chief can't accidentally skip these steps by misreading the
-prompt — the tools enforce the shape.
+prompt - the tools enforce the shape.
 
 ## Commands
 
@@ -57,7 +57,7 @@ prompt — the tools enforce the shape.
 
 ## Tool reference
 
-The chief invokes these as `clk_*` tools — you do not call them from
+The chief invokes these as `clk_*` tools - you do not call them from
 slash commands. They are listed here so you know what your run is doing
 when you read the progress log or notifications.
 
@@ -84,9 +84,9 @@ when you read the progress log or notifications.
 | `clk_branch({ name })` | Manually open a feature branch for an iteration. Records the home branch automatically. |
 | `clk_ralph({ iterationName, agent, task, samples?, expectedOutputs?, acknowledgePlateau?, preferredModel? })` | One-call Ralph iteration: creates `ralph/<iterationName>`, fans out a consensus dispatch, returns the winner. Chief then runs validation and calls `clk_merge` (accept) or `clk_revert` (reject). After 3+ consecutive reverted iterations the tool refuses another attempt (**plateau guard**) until the chief acknowledges with a qualitatively different approach. |
 | `clk_checkpoint({ message })` | Stage all working-tree changes and create a `[clk] <message>` commit. Returns the new HEAD SHA. When `CLK_GITHUB_PUSH_ON_COMMIT=true` and an `origin` remote exists, also runs `git push origin HEAD` best-effort. |
-| `clk_merge({ message, validate? })` | Commit any pending changes on the feature branch, merge it into the home branch with `--no-ff`, return to home. When `validate` (a shell command) is passed, it runs first and a non-zero exit **refuses the merge** — a red suite can never reach the home branch. Same auto-push behavior as `clk_checkpoint`. |
+| `clk_merge({ message, validate? })` | Commit any pending changes on the feature branch, merge it into the home branch with `--no-ff`, return to home. When `validate` (a shell command) is passed, it runs first and a non-zero exit **refuses the merge** - a red suite can never reach the home branch. Same auto-push behavior as `clk_checkpoint`. |
 | `clk_revert({ reason })` | Commit any pending work on the rejected branch (preserving it), switch back to home without merging. The rejected branch is **never** deleted. |
-| `clk_done({ reason, validate? })` | Mark the run complete. Writes `.clk/state/done.md`, ends the run lifecycle. When `validate` (shell commands) is passed, completion is **refused** while any of them fails — "done" is demonstrated, not asserted. |
+| `clk_done({ reason, validate? })` | Mark the run complete. Writes `.clk/state/done.md`, ends the run lifecycle. When `validate` (shell commands) is passed, completion is **refused** while any of them fails - "done" is demonstrated, not asserted. |
 
 ### Response-quality scoring
 
@@ -94,14 +94,14 @@ Every `clk_subagent_quality`, `clk_consensus`, and `clk_autoresearch`
 output is scored by [`src/quality.ts`](src/quality.ts) (TypeScript port
 of `clk_harness/orchestration/response_quality.py`). The scorer flags:
 
-- **empty** — body shorter than `minChars` (default 40)
-- **refusal** — refusal phrases ("I cannot", "as an AI language model", ...) — marked non-recoverable so the harness escalates instead of re-rolling
-- **malformed_action** — `ACTION:` headers without matching `END_ACTION`
-- **malformed_post** — `POST:` headers without matching `END_POST`
-- **outputs_missing** — declared output keys not present in any `POST` block's `PRODUCES:` list
-- **low_confidence** — a parsed `CONFIDENCE: <0..1>` line below 0.5
-- **needs_review_self** — a `NEEDS_REVIEW: true` line
-- **confidence_missing** — no `CONFIDENCE:` line at all (only when the caller passes `requireConfidence: true`)
+- **empty** - body shorter than `minChars` (default 40)
+- **refusal** - refusal phrases ("I cannot", "as an AI language model", ...) - marked non-recoverable so the harness escalates instead of re-rolling
+- **malformed_action** - `ACTION:` headers without matching `END_ACTION`
+- **malformed_post** - `POST:` headers without matching `END_POST`
+- **outputs_missing** - declared output keys not present in any `POST` block's `PRODUCES:` list
+- **low_confidence** - a parsed `CONFIDENCE: <0..1>` line below 0.5
+- **needs_review_self** - a `NEEDS_REVIEW: true` line
+- **confidence_missing** - no `CONFIDENCE:` line at all (only when the caller passes `requireConfidence: true`)
 
 Each flag carries a short repair reason; on a recoverable failure the
 caller re-dispatches with a preamble that quotes every reason back to
@@ -122,7 +122,7 @@ folded into a continue → rescue → stop ladder:
 - **Stall rescue.** After `CLK_STALL_CAP` (default 3) consecutive turns
   with no commits and no progress entries, a one-shot rescue prompt
   fires: restructure the objective, unblock via autoresearch, or prove
-  done — no more marginal tweaks.
+  done - no more marginal tweaks.
 - **Stop.** Stalling again after the rescue ends the run with status
   `stalled` (state preserved; `/clk-resume` continues it). A hard cap of
   `CLK_MAX_AUTO_CONTINUES` (default 100) auto-continuations bounds token
@@ -148,7 +148,7 @@ so running CLK from Pi is just as recoverable:
 - **Atomic state writes.** Every state file under `.clk/state/`
   (`clk.json`, `idea.json`, `roster.json`, `done.md`) is written via
   `tmp+rename` with a `.bak` rotation, so a crash mid-write leaves
-  either the old or the new file intact — never half.
+  either the old or the new file intact - never half.
 - **`restoreBackup` primitive.** Exposed from `src/state.ts` for
   programmatic recovery of `.bak` snapshots.
 - **AbortController cancellation.** `/clk-abort` and session shutdown
@@ -159,7 +159,7 @@ so running CLK from Pi is just as recoverable:
 
 Set `CLK_GITHUB_PUSH_ON_COMMIT=true` in the Pi environment to have the
 extension auto-push after every `clk_checkpoint` and `clk_merge`. The
-push is best-effort — on failure (no network, no upstream, rejected by
+push is best-effort - on failure (no network, no upstream, rejected by
 the pre-push hook), the run continues and the `clk-git` status bar
 flips to `↑N` showing the count of unpushed commits.
 
@@ -176,7 +176,7 @@ blocked.
 
 - Pi installed and on `PATH` (`pi --version` works).
 - tmux installed and on `PATH` (`tmux -V` works). The extension spawns
-  each subagent as a detached tmux pi session — this is how it
+  each subagent as a detached tmux pi session - this is how it
   achieves true process isolation without depending on any external
   Pi extension. Install: `brew install tmux` (macOS) or
   `apt install tmux` (Debian/Ubuntu). On `session_start` the
@@ -233,7 +233,7 @@ Or list it explicitly in `~/.pi/agent/settings.json`:
 
 ## Usage
 
-Cancel mid-turn with **Esc** (Pi's built-in) — that cancels the current
+Cancel mid-turn with **Esc** (Pi's built-in) - that cancels the current
 model call but leaves the CLK run lifecycle intact, so the chief can be
 steered and continue. Use `/clk-abort` when you want to end the whole
 run.
@@ -282,7 +282,7 @@ Everything CLK persists lives under `.clk/`:
 ```
 
 The roster, progress log, and full snapshot are also written to Pi's
-session JSONL via `pi.appendEntry` — so they're replayed automatically
+session JSONL via `pi.appendEntry` - so they're replayed automatically
 when you resume a session, and they survive a `pi --resume`.
 
 Git commits made by `clk_checkpoint` and `clk_merge` carry a `[clk]`
@@ -308,7 +308,7 @@ as Ralph-style baselines and reverts to them on regression.
 - **Ralph refinement loop (code-enforced).** `clk_ralph` creates the
   feature branch and runs the fan-out in one tool call; the chief
   decides accept/reject afterwards via `clk_merge` / `clk_revert`.
-  Failed iterations leave no trace on the home branch — the rejected
+  Failed iterations leave no trace on the home branch - the rejected
   branch is preserved for review and never deleted.
 - **Karpathy-style autoresearch.** `clk_autoresearch` alternates a
   `researcher` and `critic` subagent for N bounded iterations,
@@ -328,12 +328,12 @@ as Ralph-style baselines and reverts to them on regression.
 | Per-agent prompt files in `.clk/prompts/` | One operator's manual in `src/prompts.ts`; per-role personas live in `roster.json`. |
 | Subprocess-piped provider adapters | tmux pi sessions (`clk_subagent` and the consensus fan-out spawn the same way). |
 | Supervise loop: no-progress cap + stall-rescue chief dispatch | The run watchdog: agent_end re-prompts, `CLK_STALL_CAP` stall rescue, `CLK_MAX_AUTO_CONTINUES` cycle cap. |
-| Per-stage `validation:` commands with rollback policy | `validate` parameters on `clk_merge` / `clk_done` — a failing command refuses the merge / completion (rejected work stays on its preserved branch). |
+| Per-stage `validation:` commands with rollback policy | `validate` parameters on `clk_merge` / `clk_done` - a failing command refuses the merge / completion (rejected work stays on its preserved branch). |
 | Ralph plateau detection (`robustness.plateau_window`) | `clk_ralph` plateau guard: 3+ consecutive reverts refuse another attempt until `acknowledgePlateau: true` accompanies a qualitatively different approach. |
 | Robustness loops gated by `clk.config.json::robustness.*` | The four orchestration tools (`clk_consensus`, `clk_subagent_quality`, `clk_autoresearch`, `clk_ralph`) implement the equivalent loops directly; their parameters (`samples`, `maxRetries`, `iterations`) act as per-call knobs. |
 | `clk_harness/orchestration/response_quality.py` | Same rules, ported to `src/quality.ts`. |
-| Telegram bot integration | Out of scope — use the Python harness for that. |
-| REST API | Out of scope — use the Python harness for that. |
+| Telegram bot integration | Out of scope - use the Python harness for that. |
+| REST API | Out of scope - use the Python harness for that. |
 
 ## Customising orchestration
 
@@ -343,14 +343,14 @@ fan out, when to autoresearch, when to start Ralph, when to call
 
 Per-call parameters tune the in-code loops directly:
 
-- `clk_consensus({ samples: 5 })` — 5 parallel samples (1..6).
-- `clk_consensus({ minChars: 80 })` — stricter empty-flag threshold.
-- `clk_subagent_quality({ maxRetries: 2 })` — up to 3 total dispatches.
-- `clk_autoresearch({ iterations: 4 })` — 4 researcher+critic cycles.
-- `clk_ralph({ samples: 5 })` — 5-way consensus per Ralph iteration.
+- `clk_consensus({ samples: 5 })` - 5 parallel samples (1..6).
+- `clk_consensus({ minChars: 80 })` - stricter empty-flag threshold.
+- `clk_subagent_quality({ maxRetries: 2 })` - up to 3 total dispatches.
+- `clk_autoresearch({ iterations: 4 })` - 4 researcher+critic cycles.
+- `clk_ralph({ samples: 5 })` - 5-way consensus per Ralph iteration.
 
 The quality detector itself is configurable through
-`scoreResponse(text, opts)` from [`src/quality.ts`](src/quality.ts) —
+`scoreResponse(text, opts)` from [`src/quality.ts`](src/quality.ts)  - 
 the same `ScoreOpts` shape is forwarded by every quality-gated tool.
 
 ## Error handling and resilience
@@ -362,29 +362,29 @@ defined recovery path:
 | Category | Symptoms | Recovery |
 |----------|----------|----------|
 | **Rate limit** | HTTP 429, "too many requests", "quota exceeded" | Exponential backoff in `withRetry`, retried indefinitely (delay capped at 5 minutes) until the user aborts. The chief is also instructed to try a smaller / different model if the limit persists. |
-| **Model unavailable** | HTTP 404, "model not found", "not available on free tier" | No retry — the chief falls back to a built-in Pi agent (`worker`, `researcher`, `scout`, `oracle`) or omits `preferredModel` and lets Pi choose. |
+| **Model unavailable** | HTTP 404, "model not found", "not available on free tier" | No retry - the chief falls back to a built-in Pi agent (`worker`, `researcher`, `scout`, `oracle`) or omits `preferredModel` and lets Pi choose. |
 | **Privacy redaction** | `[REDACTED]` values, "privacy filter", "sensitive content blocked" | Tool params are checked for redaction markers before use; the tool returns a recovery hint asking the chief to retry without the sensitive field (or to write it to a file and pass the path). |
 | **Max turns exhausted** | "max turns reached", "turn limit", "turn cap", "no more turns" | The chief re-dispatches the identical `clk_subagent` / `clk_subagent_quality` / `clk_consensus` call immediately. If the task exhausts turns twice in a row the chief splits it into two narrower sequential subtasks. |
 | **Network / transient** | ECONNRESET, ETIMEDOUT, "socket hang up" | Same backoff-and-retry as rate limits. |
-| **Quality-flagged output** | empty / malformed / contract-missing / low-confidence / NEEDS_REVIEW=true | `clk_subagent_quality` re-dispatches with a repair preamble up to `maxRetries`; `clk_consensus` picks the highest-scoring sample even if all are sub-threshold so the chief can see the spread and decide. Refusals are non-recoverable — surfaced to the chief instead of retried. |
+| **Quality-flagged output** | empty / malformed / contract-missing / low-confidence / NEEDS_REVIEW=true | `clk_subagent_quality` re-dispatches with a repair preamble up to `maxRetries`; `clk_consensus` picks the highest-scoring sample even if all are sub-threshold so the chief can see the spread and decide. Refusals are non-recoverable - surfaced to the chief instead of retried. |
 
 ### Where this is enforced
 
-- **`src/errors.ts`** — `classifyError`, `isRetryable`, `looksRedacted`,
+- **`src/errors.ts`** - `classifyError`, `isRetryable`, `looksRedacted`,
   `isMaxTurnsResult`, `withRetry` (exponential backoff), `recoveryHint`.
-- **`src/quality.ts`** — `scoreResponse`, `repairHint`, `isRecoverable`,
+- **`src/quality.ts`** - `scoreResponse`, `repairHint`, `isRecoverable`,
   `summarise`.
-- **`src/consensus.ts`** — `dispatchWithQuality` (single + retry),
+- **`src/consensus.ts`** - `dispatchWithQuality` (single + retry),
   `runConsensus` (parallel fan-out + winner picking).
-- **`src/index.ts`** — `pi.sendUserMessage` (the call that hands off to
+- **`src/index.ts`** - `pi.sendUserMessage` (the call that hands off to
   the chief) is wrapped with `withRetry`; abort-caused errors are
   distinguished from real errors so the run lifecycle is handled
   correctly.
-- **`src/tools.ts`** — every `clk_*` tool `execute` function checks
+- **`src/tools.ts`** - every `clk_*` tool `execute` function checks
   input parameters for redaction before acting and returns a
   descriptive error result (rather than throwing) when git operations
   fail, so the chief can decide how to proceed.
-- **`src/prompts.ts`** — the chief's operator's manual still instructs
+- **`src/prompts.ts`** - the chief's operator's manual still instructs
   how to react to error results from `clk_subagent` calls (Pi runtime
   errors that cannot be intercepted in TypeScript).
 
@@ -400,7 +400,7 @@ when you intentionally want to stop.
 - **Subagent depth is capped at one level.** Each spawned tmux pi
   session receives a preamble instructing it not to spawn further
   subagents and not to call `clk_*` tools. The chief (parent) may
-  create grandchildren on a child's behalf — that is the maximum
+  create grandchildren on a child's behalf - that is the maximum
   nesting depth. This is prompt-level enforcement, not a technical
   lock.
 - **Concurrency lock.** Only one `/clk` run can be active per Pi
@@ -432,7 +432,7 @@ pi-extension/
     index.ts           # entry: factory, /clk + /clk-abort + /clk-help +
                        #   /clk-doctor + /clk-undo, session_start replay
     prompts.ts         # the chief's operator's manual (the policy)
-    tools.ts           # every clk_* tool — clk_cast, clk_progress,
+    tools.ts           # every clk_* tool - clk_cast, clk_progress,
                        #   clk_checkpoint, clk_branch, clk_revert,
                        #   clk_merge, clk_consensus, clk_subagent_quality,
                        #   clk_autoresearch, clk_ralph, clk_done
