@@ -1,0 +1,411 @@
+"""Zero-token crew watcher.
+
+A plain file-polling loop classifies crew tasks from their markers, HEARTBEAT
+files and backend liveness, writes actionable wakes to
+``.clk/state/crew/wake_queue.jsonl`` and absorbs benign ticks into
+``.clk/state/crew/watch_triage.log``. It never calls a model or provider.
+
+Idea from firstmate/gnhf (MIT, Kun Chen).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ...config import Paths, load_clk_config
+from ...log import get_logger
+from .backends import BackendHandle
+from .markers import HEARTBEAT, MarkerRead, read_marker
+from .state import (
+    STATUS_DEAD,
+    CrewTask,
+    crew_dir,
+    list_tasks,
+    task_dir,
+)
+from .state import reconcile as reconcile_tasks
+
+logger = get_logger(__name__)
+
+DEFAULT_POLL_S = 5.0
+DEFAULT_HEARTBEAT_S = 60.0
+WAKE_QUEUE_FILE = "wake_queue.jsonl"
+TRIAGE_LOG_FILE = "watch_triage.log"
+
+# Public aliases used by tests and callers.
+WAKE_QUEUE = WAKE_QUEUE_FILE
+TRIAGE_LOG = TRIAGE_LOG_FILE
+
+_QUEUE_LOCK = threading.Lock()
+Clock = Callable[[], float]
+
+
+def wake_queue_path(paths: Paths) -> Path:
+    """Path to the durable wake queue."""
+    return crew_dir(paths) / WAKE_QUEUE_FILE
+
+
+def triage_log_path(paths: Paths) -> Path:
+    """Path to the benign-tick triage log."""
+    return crew_dir(paths) / TRIAGE_LOG_FILE
+
+
+def _positive(value: Any, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def _crew_config(paths: Paths, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    try:
+        raw = config if config is not None else load_clk_config(paths)
+    except Exception as exc:  # noqa: BLE001 - watcher must not fail on a bad config
+        logger.warning("watcher: could not load config: %s", exc)
+        raw = {}
+    block = raw.get("crew") if isinstance(raw, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
+def classify(
+    task: CrewTask,
+    *,
+    marker: Optional[MarkerRead] = None,
+    alive: Optional[bool] = None,
+    heartbeat_age: Optional[float] = None,
+    stale_s: float = DEFAULT_HEARTBEAT_S,
+) -> str:
+    """Classify one task as done, blocked, needs-decision, dead, stale or running.
+
+    An explicit marker is the crewmate's report and takes priority over
+    liveness/heartbeat inference. With no marker, a dead backend or a task
+    already marked dead is ``dead``; an alive task whose heartbeat is at or
+    beyond ``stale_s`` is ``stale``; otherwise it is ``running``.
+    """
+    if marker is not None:
+        if marker.name == "DONE":
+            return "done"
+        if marker.name == "BLOCKED":
+            return "blocked"
+        if marker.name == "NEEDS_DECISION":
+            return "needs-decision"
+    if alive is False or task.status == STATUS_DEAD:
+        return "dead"
+    if heartbeat_age is not None and heartbeat_age >= stale_s:
+        return "stale"
+    return "running"
+
+
+def _read_queue_lines(paths: Paths) -> List[Dict[str, Any]]:
+    path = wake_queue_path(paths)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("watcher: cannot read %s: %s", path, exc)
+        return []
+    events: List[Dict[str, Any]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            logger.warning("watcher: skipping malformed wake line")
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+    return events
+
+
+def _write_queue_lines(paths: Paths, lines: List[str]) -> None:
+    path = wake_queue_path(paths)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text("".join(lines), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning("watcher: cannot rewrite wake queue: %s", exc)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def drain_wakes(
+    paths: Paths,
+    *,
+    task_id: Optional[str] = None,
+    timeout: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Drain actionable wakes from the queue, optionally waiting up to ``timeout``.
+
+    With no ``task_id`` every queued event is acknowledged and returned. With
+    ``task_id`` only that task's events are removed and returned; other tasks'
+    lines stay in the queue. A drained event is acknowledged (removed from the
+    queue), so the watcher's heartbeat backstop will not re-surface it. When
+    ``timeout`` is positive, this waits for a matching event using short
+    filesystem polls.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        selected: List[Dict[str, Any]] = []
+        with _QUEUE_LOCK:
+            path = wake_queue_path(paths)
+            raw_lines: List[str] = []
+            try:
+                raw_lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            except FileNotFoundError:
+                raw_lines = []
+            except OSError as exc:
+                logger.warning("watcher: cannot read %s: %s", path, exc)
+                raw_lines = []
+            kept: List[str] = []
+            for line in raw_lines:
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    logger.warning("watcher: dropping malformed wake line")
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                if task_id is None or str(item.get("task_id")) == task_id:
+                    selected.append(item)
+                else:
+                    kept.append(line if line.endswith("\n") else line + "\n")
+            if selected:
+                _write_queue_lines(paths, kept)
+        if selected or timeout <= 0 or time.monotonic() >= deadline:
+            return selected
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
+class Watcher:
+    """Poll crew state and turn actionable changes into durable wakes."""
+
+    def __init__(
+        self,
+        paths: Paths,
+        *,
+        backend: Any = None,
+        alive_fn: Optional[Callable[[CrewTask], bool]] = None,
+        now: Clock = time.time,
+        poll_s: Optional[float] = None,
+        heartbeat_s: Optional[float] = None,
+        stale_s: Optional[float] = None,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.paths = paths
+        self.backend = backend
+        self.alive_fn = alive_fn
+        self.now = now
+        crew = _crew_config(paths, config)
+        self.poll_s = _positive(poll_s if poll_s is not None else crew.get("poll_s", DEFAULT_POLL_S), DEFAULT_POLL_S)
+        self.heartbeat_s = _positive(
+            heartbeat_s if heartbeat_s is not None else crew.get("heartbeat_s", DEFAULT_HEARTBEAT_S),
+            DEFAULT_HEARTBEAT_S,
+        )
+        stale_value = stale_s if stale_s is not None else crew.get("stale_s", self.heartbeat_s)
+        self.stale_s = _positive(stale_value, self.heartbeat_s)
+        self._started = False
+        self._event_seq = 0
+        self._last_signature: Dict[str, Tuple[str, str, str, str]] = {}
+        self._pending: Dict[str, Dict[str, Any]] = {}
+        self._classified_counts: Counter[str] = Counter()
+
+    def _handle(self, task: CrewTask) -> BackendHandle:
+        raw: Dict[str, Any] = {}
+        try:
+            meta = json.loads((task_dir(self.paths, task.id) / "meta.json").read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                raw = meta
+        except (OSError, ValueError):
+            pass
+        log = raw.get("log")
+        return BackendHandle(
+            kind=task.backend or getattr(self.backend, "kind", "") or "headless",
+            task_id=task.id,
+            pid=raw.get("pid") if isinstance(raw.get("pid"), int) else None,
+            log=Path(log) if isinstance(log, str) and log else None,
+            target=raw.get("target") if isinstance(raw.get("target"), str) else None,
+        )
+
+    def _alive(self, task: CrewTask) -> bool:
+        if self.alive_fn is not None:
+            try:
+                return bool(self.alive_fn(task))
+            except Exception as exc:  # noqa: BLE001 - liveness probe failure means dead
+                logger.warning("watcher: alive probe failed for %s: %s", task.id, exc)
+                return False
+        if self.backend is not None:
+            try:
+                return bool(self.backend.alive(self._handle(task)))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("watcher: backend probe failed for %s: %s", task.id, exc)
+                return False
+        return task.status != STATUS_DEAD
+
+    def _heartbeat_age(self, task: CrewTask) -> Optional[float]:
+        path = task_dir(self.paths, task.id) / HEARTBEAT
+        try:
+            mtime = path.stat().st_mtime
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            logger.warning("watcher: cannot stat heartbeat for %s: %s", task.id, exc)
+            return None
+        return max(0.0, self.now() - mtime)
+
+    def start(self) -> None:
+        """Run restart reconciliation once before the first tick."""
+        if self._started:
+            return
+        self._started = True
+        try:
+            reconcile_tasks(self.paths, self._alive)
+        except Exception as exc:  # noqa: BLE001 - keep the watcher alive
+            logger.warning("watcher: start reconcile failed: %s", exc)
+
+    def reconcile(self) -> List[CrewTask]:
+        """Public restart reconciliation using the watcher's liveness probe."""
+        return reconcile_tasks(self.paths, self._alive)
+
+    def _append_wake(self, event: Dict[str, Any]) -> None:
+        path = wake_queue_path(self.paths)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(event, ensure_ascii=False) + "\n"
+        with _QUEUE_LOCK:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+
+    def _log_triage(self, task: CrewTask, classification: str, marker: Optional[MarkerRead]) -> None:
+        path = triage_log_path(self.paths)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        reason = marker.reason if marker is not None else ""
+        line = f"{self.now():.3f} {task.id} {classification}"
+        if reason:
+            line += f" {reason}"
+        with _QUEUE_LOCK:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+
+    def _message(self, task: CrewTask, classification: str, marker: Optional[MarkerRead]) -> str:
+        if marker is not None and marker.reason:
+            return f"{classification}: {marker.reason}"
+        if classification == "dead":
+            return "dead: backend is not alive"
+        if classification == "stale":
+            return f"stale: no heartbeat within {self.stale_s:g}s"
+        return classification
+
+    def _emit(
+        self,
+        task: CrewTask,
+        classification: str,
+        marker: Optional[MarkerRead],
+        signature: Tuple[str, str, str, str],
+    ) -> Dict[str, Any]:
+        self._event_seq += 1
+        event_id = f"{task.id}:{self._event_seq}"
+        event: Dict[str, Any] = {
+            "id": event_id,
+            "event_id": event_id,
+            "ts": self.now(),
+            "task_id": task.id,
+            "task": task.id,
+            "title": task.title,
+            "kind": classification,
+            "classification": classification,
+            "state": classification,
+            "actionable": True,
+            "message": self._message(task, classification, marker),
+            "marker": marker.name if marker is not None else None,
+            "reason": marker.reason if marker is not None else "",
+        }
+        self._append_wake(event)
+        self._last_signature[task.id] = signature
+        self._pending[task.id] = {
+            "event_id": event_id,
+            "signature": signature,
+            "last_emit": self.now(),
+            "event": event,
+        }
+        logger.info("watcher: wake %s %s", task.id, classification)
+        return event
+
+    def tick(self) -> List[Dict[str, Any]]:
+        """One poll: classify every task, log benign ticks and queue wakes."""
+        self.start()
+        emitted: List[Dict[str, Any]] = []
+        queue_ids = {str(item.get("event_id") or item.get("id")) for item in _read_queue_lines(self.paths)}
+        for task_id in list(self._pending):
+            if self._pending[task_id]["event_id"] not in queue_ids:
+                self._pending.pop(task_id, None)
+        for task in list_tasks(self.paths):
+            try:
+                marker = read_marker(self.paths, task.id)
+                alive = self._alive(task)
+                age = self._heartbeat_age(task)
+            except Exception as exc:  # noqa: BLE001 - one bad task must not stop the sweep
+                logger.warning("watcher: task %s skipped: %s", task.id, exc)
+                continue
+            classification = classify(
+                task,
+                marker=marker,
+                alive=alive,
+                heartbeat_age=age,
+                stale_s=self.stale_s,
+            )
+            self._classified_counts[classification] += 1
+            signature: Tuple[str, str, str, str] = (
+                classification,
+                marker.name if marker is not None else "",
+                marker.reason if marker is not None else "",
+                marker.detail if marker is not None else "",
+            )
+            if classification == "running":
+                self._log_triage(task, classification, marker)
+                self._last_signature.pop(task.id, None)
+                self._pending.pop(task.id, None)
+                continue
+            pending = self._pending.get(task.id)
+            if pending is not None:
+                if pending["signature"] != signature:
+                    emitted.append(self._emit(task, classification, marker, signature))
+                elif self.now() - float(pending["last_emit"]) >= self.heartbeat_s:
+                    event = dict(pending["event"])
+                    event["ts"] = self.now()
+                    event["resurfaced"] = True
+                    self._append_wake(event)
+                    pending["last_emit"] = self.now()
+                    emitted.append(event)
+                continue
+            if self._last_signature.get(task.id) == signature:
+                # Already emitted and drained/acknowledged; do not re-emit it.
+                continue
+            emitted.append(self._emit(task, classification, marker, signature))
+        return emitted
+
+    def run(self, stop_event: threading.Event) -> None:
+        """Run reconciliation and poll ticks until ``stop_event`` is set."""
+        self.start()
+        while not stop_event.is_set():
+            try:
+                self.tick()
+            except Exception as exc:  # noqa: BLE001 - watcher loop must survive a tick failure
+                logger.warning("watcher: tick failed: %s", exc)
+            if stop_event.wait(self.poll_s):
+                break
