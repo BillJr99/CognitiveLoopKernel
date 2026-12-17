@@ -549,5 +549,107 @@ def test_docker_run_sees_only_work_and_entrypoint_starts(tmp_path: Path) -> None
         )
         assert help_run.returncode == 0, help_run.stderr
         assert "usage" in (help_run.stdout + help_run.stderr).lower()
+
+        # A bare prompt must reach cmd_prompt through the launcher, creating
+        # the slug folder in the mounted project folder (not the deprecated
+        # kickoff workspace).
+        prompt_run = subprocess.run(
+            [
+                docker,
+                "run",
+                "--rm",
+                "--entrypoint",
+                "/app/scripts/clk",
+                "-v",
+                f"{work}:/work",
+                "-w",
+                "/work",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "-e",
+                "CLK_PROVIDER=shell",
+                image,
+                "build a budget app",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert prompt_run.returncode == 0, prompt_run.stderr
+        assert (work / "build-a-budget-app" / "PROMPT.md").is_file()
     finally:
         subprocess.run([docker, "rmi", image], capture_output=True, check=False)
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2: launcher entrypoint, trailing newline, hook environ
+# ---------------------------------------------------------------------------
+
+
+def test_docker_run_uses_the_clk_launcher_entrypoint(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    result = _run_script(
+        CLK_DOCKER,
+        "--dry-run",
+        "budget",
+        cwd=work,
+        home=tmp_path / "home",
+        env_extra={"PATH": f"{_fake_id(tmp_path)}{os.pathsep}{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    tokens = _docker_tokens(result.stdout)
+    assert _values(tokens, "--entrypoint") == ["/app/scripts/clk"]
+    # The prompt is passed through to the launcher, not to kickoff.
+    assert tokens[-1] == "budget"
+
+
+def test_dockerfile_sets_the_container_project_root() -> None:
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "ENV CLK_PROJECT_ROOT=/work" in text
+
+
+def test_docker_script_ends_with_a_newline() -> None:
+    assert CLK_DOCKER.read_text(encoding="utf-8").endswith("\n")
+
+
+def test_safety_hook_reads_the_supplied_environ(tmp_path: Path) -> None:
+    from clk_harness.container import safety_hook_enabled
+
+    home = tmp_path / "home"
+    (home / ".config" / "clk").mkdir(parents=True)
+    (home / ".config" / "clk" / "config.yaml").write_text(
+        "team:\n  hook: false\n", encoding="utf-8"
+    )
+    project = tmp_path / "project"
+    (project / ".clk").mkdir(parents=True)
+    (project / ".clk" / "config.yaml").write_text(
+        "team:\n  hook: true\n", encoding="utf-8"
+    )
+    env = {"HOME": str(home), "PWD": str(project), "CLK_IN_DOCKER": "1"}
+    assert safety_hook_enabled(environ=env) is True
+
+
+def test_safety_hook_logs_config_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clk_harness import container
+
+    home = tmp_path / "home"
+    (home / ".config" / "clk").mkdir(parents=True)
+    (home / ".config" / "clk" / "config.yaml").write_text(
+        "providers:\n  claude: { api_key: nope }\n", encoding="utf-8"
+    )
+    project = tmp_path / "project"
+    (project / ".clk").mkdir(parents=True)
+    env = {"HOME": str(home), "PWD": str(project), "CLK_IN_DOCKER": "1"}
+
+    warnings = []
+
+    class _Recorder:
+        def warning(self, msg, *args):
+            warnings.append(msg % args if args else msg)
+
+    monkeypatch.setattr(container, "get_logger", lambda name: _Recorder())
+    assert container.safety_hook_enabled(environ=env) is False
+    assert warnings
