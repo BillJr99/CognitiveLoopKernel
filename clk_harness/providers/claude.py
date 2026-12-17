@@ -117,7 +117,17 @@ class ClaudeProvider(AgentProvider):
         # were configured, so opt-in works automatically.
         default_args = ["--print"]
         cap_args = self.capabilities_to_args(req.capabilities or [])
-        cmd = [self._cmd(), *(self.config.get("args") or default_args), *cap_args, *yolo_args(self.type_name)]
+        cmd = [
+            self._cmd(),
+            *(self.config.get("args") or default_args),
+            *cap_args,
+            *yolo_args(self.type_name),
+        ]
+        mcp_config = (req.metadata or {}).get("mcp_config")
+        if mcp_config and self._mode() == "cli":
+            # The CLI owns MCP itself, so the configured servers are passed
+            # through as one file instead of being started here.
+            cmd.extend(["--mcp-config", str(mcp_config)])
         try:
             rc, stdout, stderr = run_streaming(
                 cmd,

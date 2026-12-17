@@ -168,6 +168,14 @@ parses and applies — descriptions alone do nothing. Supported kinds:
   rejected.
 - `ACTION: run` — shell command, runs in project root, output captured
   to the log; rejects `sudo` and obvious-foot-gun patterns.
+- `ACTION: mcp`: calls a tool on a configured MCP server. `SERVER` and
+  `TOOL` name the target and `ARGS` is a JSON object, so `{}` for a tool
+  that takes no arguments. Servers come from the project's `.mcp.json`
+  or the config's `mcp:` key; the prompt lists the tools each server
+  offers. The optional `mcp` extra (`pip install -e ".[mcp]"`) enables
+  this kind, and CLI providers with their own MCP support get the same
+  config file passed through. `codex` has no MCP flag today and ignores
+  the pass-through.
 - `ACTION: done` — writes `.clk/state/done.md`, signaling the loops to
   stop.
 

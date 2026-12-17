@@ -252,6 +252,12 @@ only a final block cut off at the end of the response is tolerated.
   CMD: <shell command>
   END_ACTION
 
+  ACTION: mcp
+  SERVER: <server name from the MCP config>
+  TOOL: <tool name>
+  ARGS: <JSON object of tool arguments>
+  END_ACTION
+
   ACTION: done
   REASON: <one-line summary of what was built and why the FULL original goal is satisfied>
   END_ACTION
