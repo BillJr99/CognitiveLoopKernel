@@ -12,7 +12,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming
+from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming, yolo_args
 
 # Explicit overrides for providers whose env var doesn't follow the
 # {NAME.upper()}_API_KEY convention.  Empty today — add entries here
@@ -86,7 +86,7 @@ class PiProvider(AgentProvider):
         if model:
             args = ["--model", model] + args
         cap_args = self.capabilities_to_args(req.capabilities or [])
-        cmd = [cmd_path, *args, *cap_args]
+        cmd = [cmd_path, *args, *cap_args, *yolo_args(self.type_name)]
 
         extra_env: dict = {}
         api_key = (self.config.get("api_key") or os.environ.get(self.config.get("api_key_env") or "") or "").strip()
