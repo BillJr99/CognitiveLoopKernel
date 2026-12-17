@@ -1,8 +1,9 @@
 FROM python:3.11-slim
 
-# System deps: git (harness commits), curl/gnupg/ca-certificates (NodeSource setup).
+# System deps: git (harness commits), curl/gnupg/ca-certificates (NodeSource
+# setup), tmux (interactive sessions) and gawk (the herdr installer).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git curl ca-certificates gnupg \
+        git curl ca-certificates gnupg tmux gawk \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js LTS via NodeSource (needed for claude, codex, gemini, pi CLIs).
@@ -15,12 +16,30 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# Non-root user, created before the herdr install so that lands in /home/clk.
+RUN useradd -m -s /bin/bash clk
+
 # Provider CLIs — installed globally so they're on PATH for all agents.
-RUN npm install -g \
-        @anthropic-ai/claude-code \
-        @openai/codex \
-        @google/gemini-cli \
-        @mariozechner/pi-coding-agent
+# CLK_PROVIDERS selects which ones the config uses (comma separated); each
+# comes from its official npm package. Keys are never baked into the image.
+ARG CLK_PROVIDERS=claude,codex,gemini,opencode,pi
+RUN set -eu; \
+    pkgs=""; \
+    for p in $(echo "$CLK_PROVIDERS" | tr ',' ' '); do \
+      case "$p" in \
+        claude)   pkgs="$pkgs @anthropic-ai/claude-code" ;; \
+        codex)    pkgs="$pkgs @openai/codex" ;; \
+        gemini)   pkgs="$pkgs @google/gemini-cli" ;; \
+        opencode) pkgs="$pkgs opencode-ai" ;; \
+        pi)       pkgs="$pkgs @mariozechner/pi-coding-agent" ;; \
+        *) echo "[docker] unknown CLK_PROVIDERS entry: $p" >&2; continue ;; \
+      esac; \
+    done; \
+    npm install -g $pkgs
+
+# herdr from its official installer, then symlinked onto the shared PATH.
+RUN su - clk -c 'curl -fsSL https://herdr.dev/install.sh | sh' \
+ && ln -sf /home/clk/.local/bin/herdr /usr/local/bin/herdr
 
 WORKDIR /app
 
@@ -63,15 +82,22 @@ COPY .env.example ./
 
 RUN chmod +x kickoff.sh \
              scripts/clk \
+             scripts/clk-run.sh \
+             scripts/clk-docker.sh \
              scripts/install_local.sh \
              scripts/run_loop.sh \
              scripts/telegram_setup_wizard.sh 2>/dev/null || true
 
 # Overnight guard: hands-off mode only runs inside this container.
 ENV CLK_IN_CONTAINER=1
-# Non-root user with a home directory; everything below runs as clk.
-RUN useradd -m -s /bin/bash clk \
- && mkdir -p /workspaces \
+# The container is the safety boundary: workers skip their own permission
+# prompts, so the safety hook defaults off here (see clk_harness.container).
+ENV CLK_IN_DOCKER=1
+ENV HOME=/home/clk
+# The container mounts the project folder at /work; the launcher cds here.
+ENV CLK_PROJECT_ROOT=/work
+# Non-root user; everything below runs as clk.
+RUN mkdir -p /workspaces \
  && chown -R clk:clk /app /workspaces /home/clk
 USER clk
 
@@ -121,4 +147,4 @@ VOLUME /workspaces
 
 # Run with -it for the interactive TUI (the default). For non-interactive
 # use (CI, scripting) pass -e CLK_NO_TUI=true and omit -it.
-ENTRYPOINT ["./kickoff.sh"]
+ENTRYPOINT ["/app/kickoff.sh"]

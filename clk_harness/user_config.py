@@ -133,11 +133,13 @@ def _load_file(path: Path) -> Dict[str, Any]:
     return data
 
 
-def user_config_path() -> Path:
-    override = os.environ.get("CLK_CONFIG")
+def user_config_path(environ: Optional[Mapping[str, str]] = None) -> Path:
+    env = os.environ if environ is None else environ
+    override = env.get("CLK_CONFIG")
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".config" / "clk" / "config.yaml"
+    home = env.get("HOME") or str(Path.home())
+    return Path(home) / ".config" / "clk" / "config.yaml"
 
 
 def project_config_path(project_root: Path) -> Path:
@@ -147,10 +149,12 @@ def project_config_path(project_root: Path) -> Path:
 _DEFAULTS: Dict[str, Any] = {"providers": {}, "models": {}, "roles": {}, "budget": {}, "mcp": {}}
 
 
-def load_config(project_root: Path) -> Dict[str, Any]:
+def load_config(
+    project_root: Path, environ: Optional[Mapping[str, str]] = None
+) -> Dict[str, Any]:
     """Merge defaults < user file < project file (project wins)."""
     merged: Dict[str, Any] = copy.deepcopy(_DEFAULTS)
-    merged = _deep_merge(merged, _load_file(user_config_path()))
+    merged = _deep_merge(merged, _load_file(user_config_path(environ)))
     merged = _deep_merge(merged, _load_file(project_config_path(project_root)))
     return merged
 

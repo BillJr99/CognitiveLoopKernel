@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict
 
-from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming
+from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming, yolo_args
 
 _DEFAULT_API_ENDPOINT = "https://api.anthropic.com/v1/messages"
 _DEFAULT_API_VERSION = "2023-06-01"
@@ -117,7 +117,7 @@ class ClaudeProvider(AgentProvider):
         # were configured, so opt-in works automatically.
         default_args = ["--print"]
         cap_args = self.capabilities_to_args(req.capabilities or [])
-        cmd = [self._cmd(), *(self.config.get("args") or default_args), *cap_args]
+        cmd = [self._cmd(), *(self.config.get("args") or default_args), *cap_args, *yolo_args(self.type_name)]
         try:
             rc, stdout, stderr = run_streaming(
                 cmd,

@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict
 
-from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming
+from .base import AgentProvider, AgentRequest, AgentResponse, estimate_tokens, run_streaming, yolo_args
 
 _DEFAULT_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _DEFAULT_API_MODEL = "gemini-2.0-flash"
@@ -96,7 +96,7 @@ class GeminiProvider(AgentProvider):
         # Google `gemini` CLI as it ships. Users with a different binary
         # (or who want a specific model / output format) override args
         # in providers.json.
-        cmd = [self._cmd(), *(self.config.get("args") or [])]
+        cmd = [self._cmd(), *(self.config.get("args") or []), *yolo_args(self.type_name)]
         try:
             rc, stdout, stderr = run_streaming(
                 cmd,
