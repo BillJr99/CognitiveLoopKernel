@@ -9,6 +9,7 @@ where a test drives the evaluator gate.
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
@@ -97,6 +98,17 @@ class RaisingObserver:
 def _loop(
     tmp_path: Path, runner: FakeRunner, evaluator: FakeEvaluator | None = None, max_iterations: int = 1
 ) -> AutoresearchLoop:
+    # Slice 4 gives each step its own experiment branch, which needs a repository.
+    from clk_harness.git_ops import init_repo
+
+    if not (tmp_path / ".git").exists():
+        init_repo(tmp_path)
+        # A worktree branch needs something to branch from.
+        subprocess.run(
+            ["git", "-c", "user.email=t@e", "-c", "user.name=t",
+             "commit", "--allow-empty", "-qm", "base"],
+            cwd=tmp_path, check=True,
+        )
     return AutoresearchLoop(Paths(tmp_path), runner, evaluator or FakeEvaluator(), max_iterations=max_iterations)
 
 
@@ -104,7 +116,8 @@ def test_experiment_fields_and_record_shape() -> None:
     exp = Experiment(index=1, started_at="t0", finished_at="t1", question="Q", finding="F", committed=False)
     assert exp.index == 1
     assert exp.committed is False
-    # _record jsonl-serialises __dict__, so the key set is the wire shape.
+    # _record jsonl-serialises __dict__, so the key set is the wire shape. Slice 4
+    # added the scoring fields; they default to a zeroed, reasonless run.
     assert exp.__dict__ == {
         "index": 1,
         "started_at": "t0",
@@ -112,6 +125,10 @@ def test_experiment_fields_and_record_shape() -> None:
         "question": "Q",
         "finding": "F",
         "committed": False,
+        "score": 0.0,
+        "main_score": 0.0,
+        "reason": "",
+        "branch": None,
     }
 
 
@@ -138,9 +155,9 @@ def test_run_stops_early_when_done_md_exists(tmp_path: Path) -> None:
 
 
 def test_dry_run_flags_every_dispatch_and_skips_the_evaluator(tmp_path: Path, monkeypatch) -> None:
-    # A dry run never touches git: a has_changes call would be a bug.
+    # A dry run never touches git: an add_all call would be a bug.
     monkeypatch.setattr(
-        autoresearch_loop, "has_changes", lambda root: (_ for _ in ()).throw(AssertionError("git in dry_run"))
+        autoresearch_loop, "add_all", lambda root: (_ for _ in ()).throw(AssertionError("git in dry_run"))
     )
     runner = FakeRunner({"ralph": SURVEY, "analyst": ANALYST, "critic": CRITIC})
     evaluator = FakeEvaluator()
@@ -181,8 +198,7 @@ def test_observer_log_tolerates_an_observer_that_raises(tmp_path: Path) -> None:
 
 def test_evaluator_pass_commits_the_step(tmp_path: Path, monkeypatch) -> None:
     committed: Dict[str, Any] = {}
-    monkeypatch.setattr(autoresearch_loop, "head_sha", lambda root: "sha-before")
-    monkeypatch.setattr(autoresearch_loop, "has_changes", lambda root: True)
+    monkeypatch.setattr(autoresearch_loop, "add_all", lambda root: True)
     monkeypatch.setattr(autoresearch_loop, "add_all", lambda root: True)
 
     def fake_commit(root: Path, **kwargs: Any) -> bool:
@@ -198,12 +214,19 @@ def test_evaluator_pass_commits_the_step(tmp_path: Path, monkeypatch) -> None:
     assert "eval=PASS" in committed["validation"]
 
 
-def test_evaluator_fail_reverts_to_the_pre_step_head(tmp_path: Path, monkeypatch) -> None:
-    reverted: List[str] = []
-    monkeypatch.setattr(autoresearch_loop, "head_sha", lambda root: "sha-before")
-    monkeypatch.setattr(autoresearch_loop, "has_changes", lambda root: True)
-    monkeypatch.setattr(autoresearch_loop, "revert_to", lambda root, sha: reverted.append(sha) or True)
+def test_a_failed_step_is_discarded_and_its_branch_kept(tmp_path: Path, monkeypatch) -> None:
+    """Slice 4: a failed experiment is discarded with its branch, never hard-reset."""
+    monkeypatch.setattr(autoresearch_loop, "add_all", lambda root: True)
     runner = FakeRunner({"ralph": SURVEY, "analyst": ANALYST, "critic": CRITIC})
     exps = _loop(tmp_path, runner, FakeEvaluator(ok=False, summary_text="FAIL tests")).run()
     assert exps[0].committed is False
-    assert reverted == ["sha-before"]
+    from clk_harness.experiments import ExperimentsAPI
+
+    api = ExperimentsAPI(tmp_path)
+    assert [r["outcome"] for r in api.history()] == ["discard"]
+    # The branch survives for reference rather than being reset away.
+    branches = subprocess.run(
+        ["git", "branch", "--list", "exp/*"], cwd=str(tmp_path),
+        capture_output=True, text=True,
+    ).stdout.strip()
+    assert branches, "the experiment branch was removed"

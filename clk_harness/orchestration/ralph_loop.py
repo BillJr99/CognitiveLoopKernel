@@ -25,20 +25,15 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from ..config import Paths
-from ..git_ops import (
-    add_all,
-    has_changes,
-    head_sha,
-    revert_to,
-)
-from ..git_ops import (
-    commit as git_commit,
-)
+from ..experiments import ExperimentsAPI
+from ..git_ops import add_all, has_changes, head_sha
+from ..git_ops import commit as git_commit
 from ..log import get_logger, log, log_exception
 from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import Evaluator
+from .scoring import MARGIN, decide, metric_command, parse_score, run_metric, score
 
 logger = get_logger(__name__)
 
@@ -54,6 +49,10 @@ class IterationOutcome:
     eval_summary: str
     sha_before: Optional[str]
     sha_after: Optional[str]
+    score: float = 0.0
+    main_score: float = 0.0
+    reason: str = ""
+    branch: Optional[str] = None
 
 
 class RalphLoop:
@@ -68,11 +67,22 @@ class RalphLoop:
         prompt_extra: Optional[
             Union[Dict[str, Any], Callable[[int, List[IterationOutcome]], Dict[str, Any]]]
         ] = None,
+        margin: float = MARGIN,
+        metric_cmd: Optional[str] = None,
+        objective: str = "",
+        main_score: float = 0.0,
     ) -> None:
         self.paths = paths
         self.runner = runner
         self.evaluator = evaluator
         self.max_iterations = max_iterations
+        # Slice 4: score each iteration and keep only a real improvement.
+        self.margin = margin
+        self.metric_cmd = metric_cmd if metric_cmd is not None else metric_command(paths.root)
+        self.objective = objective
+        self.main_score = main_score
+        self.experiments = ExperimentsAPI(paths.root)
+        self.experiments._objective = objective
         # Optional wrapper hooks (the overnight loop uses both; default runs
         # behave exactly as before). ``on_outcome`` sees every recorded
         # outcome and may return ``"stop"`` to end the loop after it.
@@ -94,7 +104,11 @@ class RalphLoop:
     def run(self, *, dry_run: bool = False) -> List[IterationOutcome]:
         outcomes: List[IterationOutcome] = []
         plateau_streak = 0
+        api = ExperimentsAPI(self.paths.root)
+        api._objective = self.objective
         for i in range(1, self.max_iterations + 1):
+            # One scored experiment on its own branch, as autoresearch does.
+            active = None if dry_run else api.start(f"iter-{i}")
             adaptive_extra = self._adaptive_extra(outcomes)
             if self.prompt_extra is not None:
                 if callable(self.prompt_extra):
@@ -103,9 +117,22 @@ class RalphLoop:
                     hook_extra = self.prompt_extra
                 if hook_extra:
                     adaptive_extra = {**adaptive_extra, **hook_extra}
-            outcome = self._iterate(i, dry_run=dry_run, adaptive_extra=adaptive_extra)
+            outcome = self._iterate(
+                i, dry_run=dry_run, adaptive_extra=adaptive_extra, experiment=active,
+            )
             outcomes.append(outcome)
             self._record(outcome)
+            if active is not None:
+                decided = decide(outcome.score, self.main_score, self.margin)
+                try:
+                    if decided == "keep":
+                        api.keep(active.n, outcome.score, outcome.reason)
+                        # main now holds this line, so later comparisons use it.
+                        self.main_score = max(self.main_score, outcome.score)
+                    else:
+                        api.discard(active.n, outcome.score, outcome.reason)
+                except Exception as exc:
+                    log_exception("ralph.decide", exc)
             if self.on_outcome is not None and self.on_outcome(outcome) == "stop":
                 break
             if self._is_done():
@@ -282,6 +309,7 @@ class RalphLoop:
         *,
         dry_run: bool,
         adaptive_extra: Optional[Dict[str, Any]] = None,
+        experiment: Optional[Any] = None,
     ) -> IterationOutcome:
         started = datetime.now().isoformat(timespec="seconds")
         before = head_sha(self.paths.root)
@@ -360,24 +388,51 @@ class RalphLoop:
         # 4. Validate via configured checks
         eval_result = self.evaluator.run()
 
-        # 5. Commit or revert
+        # Slice 4: score, keep only a real margin, and log every run.
+        metric_value = (
+            run_metric(self.paths.root, self.metric_cmd)
+            if self.metric_cmd and eval_result.ok
+            else None
+        )
+        rubric_score = parse_score(qa.response.text or "")
+        value = score(eval_result, metric_value, rubric_score)
+        outcome = decide(value, self.main_score, self.margin)
+        reason = (
+            "gate failed" if not eval_result.ok
+            else f"score {value:.3f} vs main {self.main_score:.3f} "
+                 f"(margin {self.margin:.3f})"
+        )
+
+        # Work lands on the experiment's own branch, so a discard leaves it for
+        # reference and a keep merges exactly that line into main.
+        commit_root = experiment.worktree if experiment is not None else self.paths.root
+        n = experiment.n if experiment is not None else str(idx)
+
         committed = False
         if not dry_run:
-            if eval_result.ok and engineer.response.ok and has_changes(self.paths.root):
-                if add_all(self.paths.root):
+            if eval_result.ok and engineer.response.ok and has_changes(commit_root):
+                if add_all(commit_root):
                     committed = git_commit(
-                        self.paths.root,
+                        commit_root,
                         agent="ralph",
                         objective=eng_obj_text,
                         files_changed=engineer.files_written,
                         validation=eval_result.summary(),
                         next_step="select next improvement",
-                        body_extra=f"iteration {idx}; qa ok={qa.response.ok}",
+                        body_extra=f"iteration {idx}; qa ok={qa.response.ok}; score={value:.3f}",
                     )
-            elif not eval_result.ok and before:
-                log(f"ralph #{idx}: validation failed; reverting to {before[:8]}", level="WARN")
-                revert_to(self.paths.root, before)
+            elif not eval_result.ok:
+                # No hard reset: run() records a discard and the branch is kept.
+                log(f"ralph #{idx}: discarded ({reason}); branch kept", level="WARN")
 
+        self.experiments.log_run(
+            n,
+            idea=eng_obj_text,
+            score=value,
+            main_score=self.main_score,
+            outcome=outcome,
+            reason=reason,
+        )
         finished = datetime.now().isoformat(timespec="seconds")
         return IterationOutcome(
             index=idx,
@@ -388,7 +443,11 @@ class RalphLoop:
             committed=committed,
             eval_summary=eval_result.summary(),
             sha_before=before,
-            sha_after=head_sha(self.paths.root),
+            sha_after=head_sha(commit_root),
+            score=value,
+            main_score=self.main_score,
+            reason=reason,
+            branch=(experiment.branch if experiment is not None else None),
         )
 
     def _is_done(self) -> bool:
