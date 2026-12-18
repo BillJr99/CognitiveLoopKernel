@@ -335,6 +335,15 @@ class _CountingRunner:
         self._on_tokens = on_tokens
         self._last_error = ""
 
+    @property
+    def paths(self) -> Any:
+        return self._inner.paths
+
+    @paths.setter
+    def paths(self, value: Any) -> None:
+        # bind_worktree assigns paths; the wrapped runner must see it.
+        self._inner.paths = value
+
     def take_last_error(self) -> str:
         """The latest failed response's error text, cleared on read."""
         err, self._last_error = self._last_error, ""

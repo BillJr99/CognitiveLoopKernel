@@ -17,16 +17,19 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from ..config import Paths
-from ..git_ops import add_all, has_changes, head_sha, revert_to
+from ..experiments import ExperimentsAPI
+from ..git_ops import add_all
 from ..git_ops import commit as git_commit
 from ..log import get_logger, log, log_exception
 from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
-from .evaluator import Evaluator
+from .evaluator import EvalResult, Evaluator
+from .scoring import MARGIN, bind_worktree, decide, metric_command, parse_score, run_metric, score
 
 logger = get_logger(__name__)
 
@@ -39,6 +42,10 @@ class Experiment:
     question: str
     finding: str
     committed: bool
+    score: float = 0.0
+    main_score: float = 0.0
+    reason: str = ""
+    branch: Optional[str] = None
 
 
 class AutoresearchLoop:
@@ -49,18 +56,53 @@ class AutoresearchLoop:
         evaluator: Evaluator,
         *,
         max_iterations: int = 10,
+        margin: float = MARGIN,
+        metric_cmd: Optional[str] = None,
+        objective: str = "",
+        main_score: float = 0.0,
     ) -> None:
         self.paths = paths
         self.runner = runner
         self.evaluator = evaluator
         self.max_iterations = max_iterations
+        # Slice 4: one scored experiment per step, kept only on a real margin.
+        self.margin = margin
+        self.metric_cmd = metric_cmd if metric_cmd is not None else metric_command(paths.root)
+        self.objective = objective
+        self.main_score = main_score
+        self.experiments = ExperimentsAPI(paths.root)
+        self.experiments._objective = objective
 
     def run(self, *, dry_run: bool = False) -> List[Experiment]:
         out: List[Experiment] = []
+        api = ExperimentsAPI(self.paths.root)
+        api._objective = self.objective
         for i in range(1, self.max_iterations + 1):
-            exp = self._step(i, dry_run=dry_run)
+            # One scored experiment on its own branch, so keep() has a real
+            # line to merge and discard() leaves the branch for reference.
+            active = None if dry_run else api.start(f"iter-{i}")
+            exp = self._step(i, dry_run=dry_run, experiment=active)
             out.append(exp)
             self._record(exp)
+            if active is not None:
+                # Every real experiment is decided, committed or not: a failed gate
+                # still records a discard with its branch kept for reference.
+                outcome = (
+                    "keep"
+                    if exp.committed and decide(exp.score, self.main_score, self.margin) == "keep"
+                    else "discard"
+                )
+                if outcome == "keep":
+                    try:
+                        api.keep(active.n, exp.score, exp.reason)
+                        self.main_score = max(self.main_score, exp.score)
+                    except Exception as exc:
+                        log_exception("autoresearch.keep", exc)
+                else:
+                    try:
+                        api.discard(active.n, exp.score, exp.reason)
+                    except Exception as exc:
+                        log_exception("autoresearch.discard", exc)
             if (self.paths.state / "done.md").exists():
                 break
         return out
@@ -78,9 +120,10 @@ class AutoresearchLoop:
             except Exception as _exc:
                 logger.debug("observer log failed: %s", _exc)
 
-    def _step(self, idx: int, *, dry_run: bool) -> Experiment:
+    def _step(
+        self, idx: int, *, dry_run: bool, experiment: Optional[Any] = None
+    ) -> Experiment:
         started = datetime.now().isoformat(timespec="seconds")
-        before = head_sha(self.paths.root)
         min_chars = int(self._robustness_cfg().get("min_response_chars") or 40)
         self._observer_log(f"autoresearch #{idx} :: survey :: dispatching ralph")
         survey = self.runner.run(
@@ -118,64 +161,116 @@ class AutoresearchLoop:
             f"Open question #{idx}",
         )
 
-        self._observer_log(f"autoresearch #{idx} :: analyst :: investigating: {question[:60]}")
-        analyst = self.runner.run(
-            "analyst",
-            f"Investigate: {question}",
-            extra={"iteration": idx, "loop": "autoresearch"},
-            dry_run=dry_run,
+        # Everything the score depends on must run and be measured in the
+        # experiment's own worktree, not main.
+        measure_root = experiment.worktree if experiment is not None else self.paths.root
+        wt_override = experiment.worktree if experiment is not None else None
+        eval_result: Optional[Any] = None
+        with bind_worktree(self.runner, self.evaluator, wt_override):
+            self._observer_log(f"autoresearch #{idx} :: analyst :: investigating: {question[:60]}")
+            analyst = self.runner.run(
+                "analyst",
+                f"Investigate: {question}",
+                extra={"iteration": idx, "loop": "autoresearch"},
+                dry_run=dry_run,
+            )
+            self._observer_log(f"autoresearch #{idx} :: critic :: reviewing findings")
+            critic = self.runner.run(
+                "critic",
+                f"Critique findings on: {question}",
+                extra={"iteration": idx, "loop": "autoresearch"},
+                dry_run=dry_run,
+            )
+
+            finding_preview = (analyst.response.text or "")[:400]
+
+            # Slice 4: score the result. A failed gate is 0.0 by definition, so a
+            # broken build is discarded and its branch is left for reference.
+            rubric_score = parse_score(critic.response.text or "")
+            if not dry_run and analyst.response.ok:
+                eval_result = self.evaluator.run()
+
+        metric_value = (
+            run_metric(measure_root, self.metric_cmd)
+            if self.metric_cmd and eval_result is not None and eval_result.ok
+            else None
         )
-        self._observer_log(f"autoresearch #{idx} :: critic :: reviewing findings")
-        critic = self.runner.run(
-            "critic",
-            f"Critique findings on: {question}",
-            extra={"iteration": idx, "loop": "autoresearch"},
-            dry_run=dry_run,
+        value = score(
+            eval_result if eval_result is not None else EvalResult(ok=False),
+            metric_value,
+            rubric_score,
+        )
+        outcome = decide(value, self.main_score, self.margin)
+        reason = (
+            "gate failed" if eval_result is not None and not eval_result.ok
+            else f"score {value:.3f} vs main {self.main_score:.3f} "
+                 f"(margin {self.margin:.3f})"
         )
 
-        finding_preview = (analyst.response.text or "")[:400]
+        # Work lands on the experiment's own branch, so a discard leaves it for
+        # reference and a keep has exactly that line to merge into main.
+        commit_root = experiment.worktree if experiment is not None else self.paths.root
+        n = experiment.n if experiment is not None else str(idx)
+
         committed = False
-        # Evaluator gate: if the analyst's writes broke the build,
-        # revert to the pre-step HEAD rather than committing a broken
-        # state. Same protocol Ralph already uses.
-        if not dry_run and has_changes(self.paths.root) and analyst.response.ok:
-            eval_result = self.evaluator.run()
-            if eval_result.ok:
-                if add_all(self.paths.root):
-                    committed = git_commit(
-                        self.paths.root,
-                        agent="autoresearch",
-                        objective=question,
-                        files_changed=analyst.files_written,
-                        validation=f"critic ok={critic.response.ok}; "
-                                   f"eval={eval_result.summary()[:200]}",
-                        next_step="select next question",
-                        body_extra=finding_preview,
-                    )
-            elif before:
-                log_event(
-                    self.paths,
-                    "autoresearch_revert",
+        if not dry_run and eval_result is not None and eval_result.ok:
+            if add_all(commit_root):
+                committed = git_commit(
+                    commit_root,
                     agent="autoresearch",
-                    iteration=idx,
-                    eval_summary=eval_result.summary()[:400],
-                    sha_before=before,
+                    objective=question,
+                    files_changed=analyst.files_written,
+                    validation=f"critic ok={critic.response.ok}; score={value:.3f}; "
+                               f"eval={eval_result.summary()[:200]}",
+                    next_step="select next question",
+                    body_extra=finding_preview,
                 )
-                log(
-                    f"autoresearch #{idx}: evaluator failed; reverting to "
-                    f"{before[:8]}",
-                    level="WARN",
-                )
-                revert_to(self.paths.root, before)
-        finished = datetime.now().isoformat(timespec="seconds")
-        return Experiment(
+
+        if not dry_run and outcome == "keep" and not committed:
+            outcome = "discard"
+            reason = "commit failed"
+
+        if outcome == "discard":
+            log_event(
+                self.paths,
+                "autoresearch_discard",
+                agent="autoresearch",
+                iteration=idx,
+                score=value,
+                main_score=self.main_score,
+                reason=reason,
+            )
+            log(f"autoresearch #{idx}: discarded ({reason}); branch kept", level="WARN")
+
+        exp_record = Experiment(
             index=idx,
             started_at=started,
-            finished_at=finished,
+            finished_at=datetime.now().isoformat(timespec="seconds"),
             question=question,
             finding=finding_preview,
             committed=committed,
+            score=value,
+            main_score=self.main_score,
+            reason=reason,
+            branch=(experiment.branch if experiment is not None else None),
         )
+        self.experiments.log_run(
+            n,
+            idea=question,
+            score=value,
+            main_score=self.main_score,
+            outcome=outcome,
+            reason=reason,
+        )
+        return exp_record
+
+    @staticmethod
+    def _score_main_branch(runner: Any, evaluator: Any, metric_cmd: Optional[str],
+                           root: Path) -> float:
+        """Score main with the same gate, metric and critic as an experiment."""
+        result = evaluator.run()
+        metric_value = run_metric(root, metric_cmd) if metric_cmd and result.ok else None
+        return score(result, metric_value, None)
 
     def _record(self, exp: Experiment) -> None:
         try:

@@ -73,6 +73,7 @@ from .orchestration import (
     remove_role,
     render_roster_summary,
 )
+from .orchestration.scoring import MARGIN, metric_command, run_metric, score
 from .providers import available_providers
 from .templates import PROMPTS, WORKFLOWS
 
@@ -205,6 +206,21 @@ def _setup_local_venv(paths: Paths) -> bool:
         log_exception("cli._setup_local_venv", exc)
         return False
 
+
+def _score_main_branch(
+    runner, evaluator, metric_cmd, root: Path,
+) -> float:
+    """Score main with the gate and the project's metric, when one is configured."""
+    resolved = metric_cmd if metric_cmd is not None else metric_command(root)
+    """Score main through the same gate and metric as an experiment.
+
+    The rubric is scored by the critic on a branch, so main gets no rubric
+    term; the comparison stays apples to apples because a run's rubric weight
+    only ever adds to its own score.
+    """
+    result = evaluator.run()
+    metric_value = run_metric(root, resolved) if resolved and result.ok else None
+    return score(result, metric_value, None)
 
 def _make_runner(paths: Paths) -> AgentRunner:
     return AgentRunner(
@@ -936,14 +952,41 @@ def cmd_loop(args: argparse.Namespace) -> int:
     evaluator = _make_evaluator(paths)
     max_iter = args.max_iterations or load_clk_config(paths).get("max_iterations") or 20
 
+    objective = getattr(args, "objective", None) or load_clk_config(paths).get("objective") or ""
+    # Read once so an explicit --margin 0 keeps its zero.
+    margin_value = getattr(args, "margin", None)
+    margin = MARGIN if margin_value is None else margin_value
+    # A dry run never touches the gate or the metric command, so it cannot
+    # score a baseline either.
+    if getattr(args, "main_score", None) is not None:
+        main_score = float(args.main_score)
+    elif args.dry_run:
+        main_score = 0.0
+    else:
+        main_score = _score_main_branch(
+            runner, evaluator, getattr(args, "metric_command", None), paths.root
+        )
+
     if args.mode == "ralph":
-        loop = RalphLoop(paths, runner, evaluator, max_iterations=max_iter)
+        loop = RalphLoop(
+            paths, runner, evaluator, max_iterations=max_iter,
+            margin=margin,
+            metric_cmd=getattr(args, "metric_command", None),
+            objective=objective,
+            main_score=main_score,
+        )
         outcomes = loop.run(dry_run=args.dry_run)
         improved = sum(1 for o in outcomes if o.improved)
         committed = sum(1 for o in outcomes if o.committed)
         print(f"ralph loop: {improved}/{len(outcomes)} improved, {committed} committed")
     else:
-        aloop = AutoresearchLoop(paths, runner, evaluator, max_iterations=max_iter)
+        aloop = AutoresearchLoop(
+            paths, runner, evaluator, max_iterations=max_iter,
+            margin=margin,
+            metric_cmd=getattr(args, "metric_command", None),
+            objective=objective,
+            main_score=main_score,
+        )
         experiments = aloop.run(dry_run=args.dry_run)
         committed = sum(1 for e in experiments if e.committed)
         print(f"autoresearch loop: {len(experiments)} experiments, {committed} committed")
@@ -1548,6 +1591,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_loop.add_argument("--mode", choices=["ralph", "autoresearch"], default="ralph")
     p_loop.add_argument("--max-iterations", type=int)
     p_loop.add_argument("--dry-run", action="store_true")
+    # Slice 4: keep an experiment only on a real margin over main.
+    p_loop.add_argument(
+        "--margin",
+        type=float,
+        default=None,
+        help="keep threshold over the main score (default 0.02)",
+    )
+    p_loop.add_argument(
+        "--metric-command",
+        default=None,
+        help="shell command whose last number is the metric (default: .clk/eval.yaml metric)",
+    )
+    p_loop.add_argument(
+        "--objective",
+        default=None,
+        help="objective text for the scored run log and improvement prompt",
+    )
+    p_loop.add_argument(
+        "--main-score",
+        type=float,
+        default=None,
+        help="baseline score to beat (default: score main through the same gate)",
+    )
     p_loop.set_defaults(func=cmd_loop)
 
     p_tui = sub.add_parser("tui", help="Launch the TUI dashboard.", parents=[_g])
