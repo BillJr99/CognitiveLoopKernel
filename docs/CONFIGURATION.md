@@ -49,11 +49,11 @@ quality. Use this table to pick a regime:
 | Knob                                   | Worst-case multiplier per affected dispatch                              | Recommended starting point |
 |----------------------------------------|--------------------------------------------------------------------------|----------------------------|
 | `robustness.auto_consensus`            | `off` → ×1; `on_careful` → ×(N+1) on careful stages only; `always` → ×(N+1) on every dispatch (where N = `consensus.max_samples`, default 6) | `on_careful` (default)     |
-| `robustness.auto_refine`               | `off` → ×1; `careful_only` → ×(1 + 1 worker revision + 1 critic) on careful stages; `all` → that on every producing stage | `all` (default — every producing stage refines) |
+| `robustness.auto_refine`               | `off` → ×1; `careful_only` → ×(1 + 1 worker revision + 1 critic) on careful stages; `all` → that on every producing stage | `all` (default - every producing stage refines) |
 | `robustness.max_quality_retries`       | At most this many extra dispatches when a response fails the quality check; 0 disables | 4 (default)                |
 | `robustness.refine_max_rounds`         | Cap on critic↔worker round-trips inside a refine loop                    | 10 (default)               |
 | `robustness.debate`                    | `off` → ×1; `careful_only` → an adversarial panel (one critic per lens) on careful stages; `all` → on every producing stage | `careful_only` (default)   |
-| `robustness.debate_lenses`             | Adversarial lenses (one parallel critic each) — more lenses = more critic dispatches per round | `[correctness, security, simplicity]` |
+| `robustness.debate_lenses`             | Adversarial lenses (one parallel critic each) - more lenses = more critic dispatches per round | `[correctness, security, simplicity]` |
 | `robustness.debate_max_rounds`         | Cap on debate rounds (panel critique + worker revision) per stage        | 2 (default)                |
 | `robustness.max_qa_depth`              | Cap on inter-agent Q&A chain depth (each peer answer can ask one peer)   | 3 (default)                |
 | `robustness.max_delegate_depth`        | Cap on DELEGATE sub-agent nesting; 1 = a worker may spawn one isolated child, but that child cannot itself delegate (each level can add a bounded child dispatch) | 1 (default)                |
@@ -93,7 +93,7 @@ fully open):
 
 ## Gauntlet loop
 
-The gauntlet (layer 12 — see **Robustness loops**) wraps every agent and
+The gauntlet (layer 12 - see **Robustness loops**) wraps every agent and
 sub-agent dispatch: acceptance criteria are written down before the work is
 judged, a critic attacks the result against them, the agent revises, and a
 final pass verifies. It is **on by default**.
@@ -105,7 +105,7 @@ final pass verifies. It is **on by default**.
 | `gauntlet.max_rounds`            | Critique/revision rounds per dispatch, overriding the preset. `0` = derive from the preset, so this resolves to 3. | `0` (→ 3)    |
 | `gauntlet.max_dispatches`        | Total gauntlet dispatches for the whole session. The round cap bounds one dispatch and resets on the next, so only this bounds a long run. `0` = unlimited. | `500`        |
 | `gauntlet.scope`                 | Which dispatches are wrapped: `all` \| `careful_only` \| `producing_only`.                         | `all`        |
-| `gauntlet.exclude_agents`        | Agents the gauntlet skips — the critic must not be put through its own gauntlet.                  | `["critic"]` |
+| `gauntlet.exclude_agents`        | Agents the gauntlet skips - the critic must not be put through its own gauntlet.                  | `["critic"]` |
 | `gauntlet.critic`                | Role used to critique and verify. Falls back to `critic`, then `qa`, then a self-audit.           | `critic`     |
 | `gauntlet.answer_key`            | Spend one dispatch deriving criteria when the worker emitted no `ANSWER_KEY` block.               | `true`       |
 | `gauntlet.final_verification`    | Run the closing verification pass (plus one bounded repair).                                      | `true`       |
@@ -188,11 +188,11 @@ confirm a Gemini login. CLK makes no model request during these checks.
 
 For an API fallback, the project records the variable name in
 `api_key_env` and uses API mode. The generated Git rules ignore local
-environment files and allow `.env.example`. Git continues tracking files
-already committed.
+environment files and allow `.env.example`. Files already committed stay
+tracked.
 
 Saving YAML keeps the supplied mapping order and places section and inline
-comments above their keys. Quoted values containing a hash remain data.
+comments above their keys. A quoted value that contains `#` stays a value, not a comment.
 If the YAML scanner cannot read the old file, saving replaces it with the
 validated settings and drops the old comments.
 
@@ -205,7 +205,7 @@ validated settings and drops the old comments.
   workflows. Use `clk run --workflow NAME` to start a mission whose initial
   plan has one phase running `NAME.yaml`. The usual mission checks and
   retries still apply. Use `clk run --once --workflow NAME` for a single pass.
-  Supply the file name without the extension or a directory. An unknown name
+  Give the bare name, with no extension or folder. An unknown name
   exits with status 2 and `workflow not found`. Use `clk run --resume` on its
   own to continue a saved plan. Combining it with `--workflow` exits with status 2.
 - `clk configure --set key=value` updates `.clk/config/clk.config.json`.

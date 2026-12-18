@@ -11,7 +11,7 @@ Part of the [CLK documentation](../README.md). Provider adapters, authentication
 | `codex`     | `codex` on PATH                          | runs `codex exec`. |
 | `gemini`    | `gemini` on PATH                         | runs the Google Gemini CLI; prompt fed on stdin. |
 | `pi`        | `pi` on PATH or `.clk/tools/pi/bin/pi`   | pi.dev terminal harness; supports model selection, OpenRouter, and any API-key provider. See below. |
-| `ollama`    | TCP reachable at `endpoint`              | local-only LLM via HTTP. **Use a ≥14B model** (e.g. `qwen3:14b`) — see [Ollama provider](#ollama-provider) for why. |
+| `ollama`    | TCP reachable at `endpoint`              | local-only LLM via HTTP. **Use a ≥14B model** (e.g. `qwen3:14b`) - see [Ollama provider](#ollama-provider) for why. |
 | `openwebui` | TCP reachable at `endpoint`              | any OpenAI-compatible server. Configure `endpoint`, `api_key`, `model` in `providers.json`; kickoff offers a numbered model picker fetched from `/api/models`. |
 
 `./scripts/clk providers` prints availability as JSON. Customize per
@@ -22,12 +22,12 @@ provider in `.clk/config/providers.json`.
 For the CLI-driven providers (`claude`, `codex`, `gemini`) you can
 choose how authentication works at kickoff:
 
-- `CLK_AUTH_MODE=cli` (default) — spawn the provider's local CLI as a
+- `CLK_AUTH_MODE=cli` (default) - spawn the provider's local CLI as a
   subprocess and trust whatever auth that CLI already has. If you've
   run `claude login` / `codex login` / Gemini sign-in, no API key is
   required and kickoff will *not* prompt for one. Persisted to
   `providers.json` as `"mode": "cli"`.
-- `CLK_AUTH_MODE=apikey` — call the upstream HTTP API directly (no
+- `CLK_AUTH_MODE=apikey` - call the upstream HTTP API directly (no
   local CLI is spawned at all). Kickoff prompts for the standard env
   var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` /
   `GOOGLE_API_KEY`) and stores it in `providers.json` along with
@@ -40,7 +40,7 @@ authentication model described below.
 
 ### Ollama provider
 
-Ollama is local and free — no API key, no rate limits — which makes
+Ollama is local and free - no API key, no rate limits - which makes
 it tempting to default to. The catch is that **CLK asks the chief to
 emit machine-parseable YAML workflows**, and small open-weight models
 (≤8B parameters) are inconsistent at this. Specifically, the chief
@@ -56,7 +56,7 @@ allowed here :: keeping prior workflow
 [supervise] cycle N/M no progress (workflow still has zero new stages)
 ```
 
-The harness handles this safely — it detects the bad YAML, refuses
+The harness handles this safely - it detects the bad YAML, refuses
 to clobber the existing workflow file, falls back to the bundled
 engineering template, and the supervise loop keeps the run alive
 until its cap. But the visible symptom is a loop that "spins" without
@@ -72,7 +72,7 @@ ollama pull qwen3:14b
 
 Other ≥14B options that work well: `llama3.1:70b`, `qwen2.5-coder:32b`,
 `deepseek-r1:14b`. Models ≤8B (`llama3.2`, `gemma2`, `qwen2.5:7b`,
-`phi3`) are fine for chat but flaky for workflow generation — they'll
+`phi3`) are fine for chat but flaky for workflow generation - they'll
 get through some cycles cleanly but fail the YAML contract often
 enough that the loop won't make steady progress.
 
@@ -102,7 +102,7 @@ The value is forwarded to pi as `pi --model <value>`.
 
 **API keys**
 
-Pi reads provider-specific environment variables — one per backend.
+Pi reads provider-specific environment variables - one per backend.
 Two settings control this:
 
 | Setting | Purpose |
@@ -121,7 +121,7 @@ The harness derives the env var name by convention:
 | `mistral` | `MISTRAL_API_KEY` |
 | any future provider | `{NAME}_API_KEY` automatically |
 
-This means new providers require no code changes — just set
+This means new providers require no code changes - just set
 `CLK_PI_KEY_TYPE` to the provider name and `CLK_PI_API_KEY` to your key.
 
 Leave `CLK_PI_API_KEY` blank if you have already run `pi login` and pi
@@ -144,7 +144,7 @@ credentials yet:
 ```
 
 Pi's own state (credentials, profiles) is stored in pi's own config
-directory (e.g. `~/.pi/`) — no extra Docker volume is required for
+directory (e.g. `~/.pi/`) - no extra Docker volume is required for
 CLK's harness state, but if you want pi credentials to persist across
 container restarts, mount the pi config directory:
 
@@ -160,18 +160,18 @@ docker run --rm -it \
 ```
 
 Alternatively, pass the API key directly via `CLK_PI_API_KEY` and skip
-`pi login` altogether — kickoff will set the right env var for you.
+`pi login` altogether - kickoff will set the right env var for you.
 ## Pi extension
 
 A native [pi.dev](https://pi.dev) extension that brings the full CLK
-orchestration model — dynamic casting, stochastic consensus, Ralph
-refinement, and Karpathy-style autoresearch — into Pi behind a single
+orchestration model - dynamic casting, stochastic consensus, Ralph
+refinement, and Karpathy-style autoresearch - into Pi behind a single
 `/clk` command. No Python harness required at runtime.
 
 The TypeScript extension now ports the harness's response-quality
 scoring and consensus fan-out as **real tools** (`clk_consensus`,
 `clk_subagent_quality`, `clk_autoresearch`, `clk_ralph`) rather than
-relying on chief compliance — every parallel sample is scored by the
+relying on chief compliance - every parallel sample is scored by the
 same rules `clk_harness/orchestration/response_quality.py` uses, the
 winner is picked in code, and Ralph branches are created by the tool so
 the protocol can't be skipped.
@@ -179,7 +179,7 @@ the protocol can't be skipped.
 It also ports the **supervise loop** as a run watchdog: every chief
 turn that ends without `clk_done` gets re-prompted with the run state,
 consecutive no-progress turns trigger a one-shot stall-rescue prompt,
-and a cycle cap bounds token spend — so a run keeps iterating without
+and a cycle cap bounds token spend - so a run keeps iterating without
 the user babysitting it. `clk_merge`/`clk_done` accept `validate` shell
 commands and **refuse** on a non-zero exit, and `clk_ralph` refuses a
 fourth identical attempt after three consecutive reverted iterations
@@ -228,7 +228,7 @@ customisation notes.
 |---|---|
 | `CLK_GITHUB_PUSH_ON_COMMIT=true` | After every `clk_checkpoint` and `clk_merge`, run `git push origin HEAD` best-effort and surface an `↑N` ahead counter if the push fails. Same env var as the Python TUI. |
 | `CLK_STALL_CAP` | Consecutive no-progress chief turns before the watchdog's one-shot stall-rescue prompt (default 3). |
-| `CLK_MAX_AUTO_CONTINUES` | Hard cap on watchdog auto-continuations per run (default 100) — the extension's `supervise.max_cycles`. |
+| `CLK_MAX_AUTO_CONTINUES` | Hard cap on watchdog auto-continuations per run (default 100) - the extension's `supervise.max_cycles`. |
 
 A typical session:
 

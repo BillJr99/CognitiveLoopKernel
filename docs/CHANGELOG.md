@@ -6,13 +6,13 @@ Part of the [CLK documentation](../README.md). Release highlights, most recent f
 
 If you've used CLK before, the highlights of this release:
 
-- **The gauntlet loop — criteria before judgement, on every agent.** Every
+- **The gauntlet loop - criteria before judgement, on every agent.** Every
   other critique layer judged output against a critic's in-the-moment
   opinion, so "good" got invented after the work was already done. The
   gauntlet inverts that: each agent and sub-agent writes **checkable
   acceptance criteria before its work is judged** (an `ANSWER_KEY:` block
   every bundled prompt now teaches), a critic then attacks the result
-  against those criteria, the agent revises, and a final pass verifies —
+  against those criteria, the agent revises, and a final pass verifies -
   catching work that looks finished but quietly dropped a requirement.
   It wraps *every* dispatch, in both the Python harness and the Pi
   extension, and it never loses work: a broken critic, an empty critique,
@@ -20,11 +20,11 @@ If you've used CLK before, the highlights of this release:
   On by default at the `standard` preset (3 critique rounds, stopping
   early on a clean critique). Turn it off or retune it four ways:
   `clk --no-gauntlet <cmd>`, `GAUNTLET_LOOP=False`, `/gauntlet off` in the
-  TUI, or `/clk-gauntlet off` in Pi — and `kickoff.sh --setup` now asks.
+  TUI, or `/clk-gauntlet off` in Pi - and `kickoff.sh --setup` now asks.
   Because it already threads a critic, it retires the `auto_refine` pass
   by default rather than critiquing the same work twice. See
   [Robustness loops](MISSIONS.md#12-gauntlet-loop-new).
-- **Autonomous missions — one prompt to done.** `clk run` (and the TUI's first
+- **Autonomous missions - one prompt to done.** `clk run` (and the TUI's first
   message) now drive the whole lifecycle autonomously: the chief writes a
   **charter**, authors a **living plan**, and walks discovery → … →
   deployment through chief-evaluated phase gates to a **code-gated** done.
@@ -51,10 +51,10 @@ If you've used CLK before, the highlights of this release:
   commit **History** view (agent badge, relative time, +/− stats, colored
   diff per commit), time-travel any single file to a past version, and
   see **uncommitted changes** as a pseudo-entry with new/modified/deleted
-  badges — files changed since the last commit carry an amber dot.
+  badges - files changed since the last commit carry an amber dot.
 - **Work is never silently lost.** Failed stage validations no longer
   hard-reset the workspace by default (`validation.rollback_on_failure:
-  careful` — only `careful: true` stages roll back, and even then the
+  careful` - only `careful: true` stages roll back, and even then the
   discarded work is preserved behind a `refs/clk/rollbacks/` snapshot
   ref). Agent `PATH:`s are resolved chroot-style, so absolute paths no
   longer cause writes to be silently skipped.
@@ -78,10 +78,10 @@ If you've used CLK before, the highlights of this release:
   `POST: question TO: <peer> URGENCY: blocking` and the harness
   routes the answer inline. Everything is gated by
   `clk.config.json::robustness.*` (or `CLK_ROBUSTNESS_*` env vars) so
-  you can throttle cost — see **Robustness loops** below.
+  you can throttle cost - see **Robustness loops** below.
 - **The setup wizard explains itself.** `kickoff.sh --setup` is now a
   series of explain-then-ask blocks (provider, loop settings, tool
-  detection, telegram, GitHub, git identity) — every question is
+  detection, telegram, GitHub, git identity) - every question is
   preceded by a short block telling you what the value does. Modeled
   on `scripts/install_local.sh`'s narration style.
 - **Tool auto-install.** Pick a provider whose CLI isn't installed and
@@ -115,7 +115,7 @@ If you've used CLK before, the highlights of this release:
   last clk-authored commit after explicit confirm.
 - **`/doctor` and `/diag`.** Health-check every provider and config;
   `--fix` prompts before repairing. `/diag` builds a redacted
-  tarball for bug reports — API keys are replaced with
+  tarball for bug reports - API keys are replaced with
   `<redacted: N chars>`.
 - **`/tutorial`.** A 30-second sample idea against the `shell`
   provider so first-time users see agents working end-to-end without
@@ -124,7 +124,7 @@ If you've used CLK before, the highlights of this release:
   `/workspaces` inside the TUI. Old kickoff dirs no longer pile up.
 - **Always-confirm policy.** Every install, push, undo, ollama pull,
   cost-cap crossing, or `--clean` removal asks `[y/N]` every single
-  time. There is no "remember my answer" setting — by design.
+  time. There is no "remember my answer" setting - by design.
 
 See the **Recoverability**, **GitHub integration**, **Diagnostics**,
 **Workspaces**, and **Cost guardrails** sections below for the full

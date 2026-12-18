@@ -7,13 +7,13 @@ chief casts the team dynamically per project, the agents emit machine-
 parsed `ACTION:` blocks that the harness executes, and every change is
 committed automatically.
 
-> **Experimental software — use at your own risk.**
+> **Experimental software - use at your own risk.**
 > CLK is a research prototype. It is not intended for, and has not been
 > evaluated or deemed suitable for, any particular purpose, production
 > use, or critical workload. No warranty is provided, express or implied.
 > By using this software you accept all associated risks.
 >
-> Contributions, bug reports, and ideas are very welcome — feel free to
+> Contributions, bug reports, and ideas are very welcome - feel free to
 > open an issue or pull request!
 
 ## Quick start
@@ -60,7 +60,7 @@ Every agent and sub-agent dispatch runs through the **gauntlet**: the
 acceptance criteria are written down *before* the work is judged, an
 adversarial critic attacks the result against them, the agent revises, and a
 final pass verifies. It catches work that looks finished but quietly dropped
-a requirement — the failure mode you get when "good" is decided after the
+a requirement - the failure mode you get when "good" is decided after the
 fact.
 
 On by default at 3 critique rounds, stopping early as soon as a critique
@@ -77,8 +77,8 @@ clk run --gauntlet-rounds 2            # exact round cap, ignoring the preset
 clk run --gauntlet-max-dispatches 100  # session budget (default 500, 0 = unlimited)
 ```
 
-Change it live without restarting — `/gauntlet off|quick|standard|rigorous`
-in the TUI, `/clk-gauntlet ...` in the Pi extension — or set it once when
+Change it live without restarting - `/gauntlet off|quick|standard|rigorous`
+in the TUI, `/clk-gauntlet ...` in the Pi extension - or set it once when
 you run `./kickoff.sh --setup`, which now asks.
 
 Two caps, doing different jobs: **rounds** bound a single dispatch and reset

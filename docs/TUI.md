@@ -10,7 +10,7 @@ session. The safety nets:
 | Safety net | When it kicks in | How to use it |
 |---|---|---|
 | `.env.bak` rotation | Every wizard run rotates the old `.env` to `.env.bak` before writing. | `./kickoff.sh --restore` swaps it back. |
-| Atomic `.env` writes | Wizards write to `.env.tmp` and rename — Ctrl-C mid-write leaves either the old or the new file intact, never half. | Automatic; no user action. |
+| Atomic `.env` writes | Wizards write to `.env.tmp` and rename - Ctrl-C mid-write leaves either the old or the new file intact, never half. | Automatic; no user action. |
 | Atomic JSON config writes | Same pattern for `.clk/config/*.json` and any agent-written JSON, with `.bak` rotation. | Implemented in `clk_harness.config.save_json`. |
 | Per-step wizard resume | Wizard tracks last completed step in `.clk/.setup-progress`. If you Ctrl-C, the next run offers to resume. | `./kickoff.sh --setup` prompts "Resume from after step X? [Y/n]". |
 | Crashed-session detection | The TUI writes its PID to `.clk/state/.tui-active`. If a previous TUI exited uncleanly, the next launch surfaces "recovered from a crashed session" and points to the preserved `.clk/state/conversation.md`. | Automatic. |
@@ -22,7 +22,7 @@ session. The safety nets:
 
 **Confirmation policy.** Every install, push, undo, cost-cap
 crossing, ollama pull, and destructive `--clean` action asks `[y/N]`
-every single time. There is no "remember my answer" shortcut — by
+every single time. There is no "remember my answer" shortcut - by
 design.
 ## GitHub integration
 
@@ -31,14 +31,14 @@ GitHub remote so every CLK commit is checkpointed off your machine.
 
 **Three modes:**
 
-- `skip` — no GitHub, local commits only (default).
-- `existing` — paste a `https://github.com/OWNER/REPO` or
+- `skip` - no GitHub, local commits only (default).
+- `existing` - paste a `https://github.com/OWNER/REPO` or
   `git@github.com:OWNER/REPO.git` URL; the wizard validates it via
   `gh repo view` (or `git ls-remote` if `gh` isn't on PATH).
-- `create` — provide `owner/repo` (default
+- `create` - provide `owner/repo` (default
   `$USER/$CLK_PROJECT_NAME-kickoff`), the wizard runs
   `gh repo create … --private` from inside the kickoff dir. Default
-  visibility is private — making it public requires an explicit
+  visibility is private - making it public requires an explicit
   choice.
 
 **Auth.** Prefer the `gh` CLI if it's on PATH and authenticated. If
@@ -58,7 +58,7 @@ lines and the bypass instructions. Bypass once with `git push
 --no-verify`.
 
 **`CLK_GITHUB_PUSH_ON_COMMIT=true`** makes the harness follow every
-auto-commit with a `git push origin HEAD`. Failures are non-fatal —
+auto-commit with a `git push origin HEAD`. Failures are non-fatal -
 the commit stays local until the network or remote is back. The TUI
 title bar shows `↑N` for the count of unpushed commits.
 
@@ -92,13 +92,13 @@ Common findings:
 Bundles the current state into a `clk-diag-<ts>.tar.gz` for sharing
 in bug reports. Contents:
 
-- `.clk/logs/*` (recent only — capped so the bundle stays small)
+- `.clk/logs/*` (recent only - capped so the bundle stays small)
 - `.clk/runs/<last-3>/`
 - `.clk/state/*.{md,json}`
 - `clk doctor` output
 - `pyproject.toml` version, `python --version`, `git --version`,
   `uname -a`
-- A redacted copy of `.env` — every value under a key containing
+- A redacted copy of `.env` - every value under a key containing
   `KEY`, `TOKEN`, `SECRET`, or `PASS` is replaced with
   `<redacted: N chars>` so the recipient can confirm you *had* a
   key without seeing it.
@@ -107,7 +107,7 @@ Always confirms before writing the tarball.
 ## Tutorial mode
 
 First-time users can type `/tutorial` in the TUI to run a
-30-second sample idea — `"Add a hello() function to greeter.py"` —
+30-second sample idea - `"Add a hello() function to greeter.py"` -
 against the `shell` provider. Costs nothing, takes no API keys,
 demonstrates the cast → engineer → qa → commit loop end-to-end so
 the user knows what a "real" run will look like.

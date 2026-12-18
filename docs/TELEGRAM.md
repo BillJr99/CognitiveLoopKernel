@@ -6,7 +6,7 @@ Part of the [CLK documentation](../README.md). Chat-control CLK from your phone.
 
 Two-way chat control for CLK. The bot lets you kick off runs, watch live
 status updates, tail the activity log, and cancel tasks from anywhere
-Telegram works — no SSH, no port forwarding, no public URL. It connects
+Telegram works - no SSH, no port forwarding, no public URL. It connects
 via long polling, so it works behind NAT (your home network, a Pi behind
 a router, a Docker container).
 
@@ -177,7 +177,7 @@ the bot replies with a task ID.
 | `/workspace <id>` | Set the default workspace for this chat |
 
 Any plain text (no slash) from an allowlisted user is treated as
-`/run <text>` — so you can just describe what you want.
+`/run <text>` - so you can just describe what you want.
 
 ### Adding more allowed users
 

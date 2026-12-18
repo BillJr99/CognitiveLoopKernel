@@ -2,9 +2,9 @@
 
 The CLK REST API is a thin FastAPI wrapper around the CLK CLI.  It lets you
 start, monitor, and cancel research tasks (using the commands `init`, `idea`,
-`plan`, `run`, `loop`, and `status` — see `/api/capabilities` for the
+`plan`, `run`, `loop`, and `status` - see `/api/capabilities` for the
 authoritative list); manage isolated workspaces; and stream live output from
-running tasks — all over plain HTTP.
+running tasks - all over plain HTTP.
 
 ## Quick start
 
@@ -41,7 +41,7 @@ curl -sN http://localhost:8001/api/research/$TASK/stream
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CLK_WORKSPACES_DIR` | `/workspaces` | Root directory under which workspaces are created. Mount a volume here so workspace *directories* persist across container restarts (note: the in-memory workspace registry is not persisted — see workspace notes below). |
+| `CLK_WORKSPACES_DIR` | `/workspaces` | Root directory under which workspaces are created. Mount a volume here so workspace *directories* persist across container restarts (note: the in-memory workspace registry is not persisted - see workspace notes below). |
 | `CLK_API_PORT` | `8001` | TCP port the server binds to when launched as `clk-api` or `python -m clk_harness.api`. |
 
 ## Authentication
@@ -69,7 +69,7 @@ error responses include `"ok": false` and an `error` object:
 ```
 
 **Exceptions:** `GET /api/research/{task_id}/stream` returns `text/event-stream`
-(SSE — see the stream endpoint section for the event format) and
+(SSE - see the stream endpoint section for the event format) and
 `GET /api/research/{task_id}/artifacts/{path}` returns the raw file content with
 the file's natural MIME type.
 
@@ -131,10 +131,10 @@ If the template package cannot be loaded the response will be HTTP 500 with
 Create a named workspace directory.  Every call allocates a **brand-new UUID**
 and a new directory on disk, even if the same `name` has been used before.
 
-> **Important — workspace registry is in-memory only.**
+> **Important - workspace registry is in-memory only.**
 > The `WORKSPACES` mapping lives entirely in the server process and is lost
 > on every restart.  Workspace *directories* on disk survive a restart, but
-> they are **not automatically re-registered** — there is currently no
+> they are **not automatically re-registered** - there is currently no
 > "recover/import existing directory" mechanism.
 >
 > Practical consequences:
@@ -142,7 +142,7 @@ and a new directory on disk, even if the same `name` has been used before.
 >   are **not addressable through the API**.  Any stored workspace UUID or
 >   task ID from a previous server session is no longer valid.
 > - Posting to `/api/workspaces` again (with any name) creates a completely
->   new workspace with a new UUID — it does **not** reconnect to an existing
+>   new workspace with a new UUID - it does **not** reconnect to an existing
 >   directory.
 
 **Request body**
@@ -213,7 +213,7 @@ Start a CLK command as a background task.
 | `workspace_id` | string | no | Existing workspace UUID. Omit to create an ephemeral workspace. |
 | `workflow` | string | no | Convenience shortcut: injects `--workflow <value>` when `command` is `run`. Ignored if `--workflow` or `--workflow=<value>` is already in `args`. |
 
-**Example — capture an idea in an existing workspace**
+**Example - capture an idea in an existing workspace**
 ```json
 {
   "command": "idea",
@@ -222,7 +222,7 @@ Start a CLK command as a background task.
 }
 ```
 
-**Example — run the engineering workflow**
+**Example - run the engineering workflow**
 ```json
 {
   "command": "run",
@@ -231,7 +231,7 @@ Start a CLK command as a background task.
 }
 ```
 
-**Example — ephemeral workspace (auto-created)**
+**Example - ephemeral workspace (auto-created)**
 ```json
 {
   "command": "init"
@@ -364,7 +364,7 @@ Has no effect on tasks that are already `done`, `failed`, or `cancelled`.
 ### Workspace files & git history
 
 The web console's Files tab is backed by these endpoints (the full
-web-UI surface — config, providers, doctor, activity stream — lives in
+web-UI surface - config, providers, doctor, activity stream - lives in
 `clk_harness/webui_router.py`; the highlights):
 
 | Endpoint | Purpose |
@@ -375,10 +375,10 @@ web-UI surface — config, providers, doctor, activity stream — lives in
 | `GET /api/workspaces/{id}/download` | Download the workspace deliverables as a zip. |
 | `GET /api/workspaces/{id}/git/log?path=&limit=` | Commit history, newest first, with per-commit file stats; `path` filters to one file (renames followed). Harness-internal paths are excluded. |
 | `GET /api/workspaces/{id}/git/commit/{sha}` | One commit's metadata plus its unified diff (truncated past ~200 KB). |
-| `GET /api/workspaces/{id}/git/file?sha=&path=` | A file's content as of a specific commit — read-only time travel. |
+| `GET /api/workspaces/{id}/git/file?sha=&path=` | A file's content as of a specific commit - read-only time travel. |
 | `GET /api/workspaces/{id}/git/status` | Uncommitted working-tree changes vs HEAD as `{path, state}` entries (`new` / `modified` / `deleted` / `renamed`). |
 | `GET /api/workspaces/{id}/git/diff` | Unified diff of uncommitted changes vs HEAD (untracked files appear in `/git/status`, not in the patch). |
-| `GET /api/workspaces/{id}/logs?tail=` | Tail the harness session logs (`.clk/logs/*.log`) — bounded reads, safe to poll. |
+| `GET /api/workspaces/{id}/logs?tail=` | Tail the harness session logs (`.clk/logs/*.log`) - bounded reads, safe to poll. |
 
 All of them apply the same traversal and hidden-dir guards as the file
 editor, and commit SHAs are validated as hex before reaching git.
@@ -441,7 +441,7 @@ and the chat command reference.
 ## REST API
 
 CLK ships a FastAPI-based HTTP server that exposes a subset of CLI
-commands programmatically — specifically: `init`, `idea`, `plan`, `run`,
+commands programmatically - specifically: `init`, `idea`, `plan`, `run`,
 `loop`, and `status` (see `/api/capabilities` for the authoritative list).
 Use it to integrate CLK into your own tooling, drive it from a web UI,
 or orchestrate it from CI pipelines without spawning a terminal.
