@@ -326,3 +326,10 @@ def test_prompt_persists_fallback_api_mode(tmp_path, monkeypatch):
     assert providers["active"] == "codex"
     assert providers["providers"]["codex"]["mode"] == "api"
     assert providers["providers"]["codex"]["api_key_env"] == "OPENAI_API_KEY"
+
+
+def test_explicit_prompt_command_uses_the_supplied_goal(workdir: Path) -> None:
+    proc = _run_clk("prompt", "--headless", "--json", "build a budget app", cwd=workdir)
+    assert proc.returncode == 0, proc.stderr
+    assert (workdir / "build-a-budget-app" / "PROMPT.md").is_file()
+    assert not (workdir / "prompt").exists()

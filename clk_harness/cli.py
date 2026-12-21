@@ -78,7 +78,7 @@ from .providers import available_providers
 from .templates import PROMPTS, WORKFLOWS
 
 KNOWN_SUBCMDS = frozenset({
-    "init", "kickoff", "idea", "cast", "roles", "plan",
+    "prompt", "init", "kickoff", "idea", "cast", "roles", "plan",
     "run", "mission", "auto", "loop", "tui", "web", "watch",
     "status", "providers", "configure", "doctor", "diag",
 })
@@ -1698,12 +1698,6 @@ def _apply_gauntlet_flags(args: argparse.Namespace) -> None:
     if budget is not None:
         os.environ["CLK_GAUNTLET_MAX_DISPATCHES"] = str(int(budget))
 
-
-KNOWN_SUBCMDS = frozenset({
-    "init", "kickoff", "idea", "cast", "roles", "plan",
-    "run", "mission", "auto", "loop", "tui", "web", "watch",
-    "status", "providers", "configure", "doctor", "diag",
-})
 
 def main(argv: Optional[List[str]] = None) -> int:
     # Normalize argv: convert bare prompt invocation to prompt subcommand
