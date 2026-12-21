@@ -1,0 +1,242 @@
+"""Direct-PR ship mode: open, poll and merge a pull request.
+
+``direct-pr`` replaces the local merge with a push and a PR. Every git/gh
+command goes through one injectable runner, so the tests use a fake and the
+watcher can poll without a model. A missing ``gh`` or a repo with no remote
+degrades to local-only with a status line, so a slice still lands on the
+machine.
+
+Idea from firstmate/gnhf (MIT, Kun Chen).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Optional, Protocol, Sequence
+
+from ...config import Paths, save_json
+from ...log import get_logger
+from .modes import ShipPolicy
+from .state import META_FILE, task_dir
+
+logger = get_logger(__name__)
+
+#: Files a crewmate writes to override the generated PR title and body.
+PR_TITLE_FILE = "PR_TITLE.md"
+PR_BODY_FILE = "PR_BODY.md"
+
+#: A remote with no URL (no ``origin``) means there is nowhere to push.
+NO_REMOTE = "no remote"
+
+#: The marker written when a PR opens, when it degrades, and when it merges.
+MARK_PR_OPENED = "PR_OPENED"
+MARK_PR_DEGRADED = "PR_DEGRADED"
+MARK_PR_MERGED = "PR_MERGED"
+
+class Runner(Protocol):
+    """A command runner: argv plus an optional working directory."""
+
+    def __call__(self, argv: Sequence[str], cwd: Optional[Path] = None) -> CommandResult:
+        """Run one command and return its outcome."""
+        ...
+
+
+@dataclass
+class CommandResult:
+    """One command's outcome: return code, stdout and stderr."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+@dataclass
+class PrStatus:
+    """A PR's state as ``gh pr view`` reports it."""
+
+    state: str = ""
+    merge_state: str = ""
+    merged: bool = False
+    available: bool = False
+
+
+@dataclass
+class PrResult:
+    """The outcome of one PR operation (open, poll or merge)."""
+
+    ok: bool
+    degraded: bool
+    url: str = ""
+    reason: str = ""
+
+
+def run_command(argv: Sequence[str], cwd: Optional[Path] = None) -> CommandResult:
+    """Run one command outside the model, capturing its output."""
+    try:
+        proc = subprocess.run(
+            [str(part) for part in argv],
+            cwd=None if cwd is None else str(cwd),
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        return CommandResult(127, "", str(exc))
+    return CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+
+def _pr_text(paths: Paths, task: Any, policy: ShipPolicy) -> tuple[str, str]:
+    """The PR title and body: the crewmate's files when ``pr_manual``, else the task."""
+    default_title = f"[crew] {task.id}: {task.title}"
+    default_body = f"Crew slice `{task.id}` on `{task.branch}`."
+    if not policy.pr_manual:
+        return default_title, default_body
+    directory = task_dir(paths, task.id)
+    title = _read_override(directory / PR_TITLE_FILE, default_title)
+    body = _read_override(directory / PR_BODY_FILE, default_body)
+    return title, body
+
+
+def _read_override(path: Path, default: str) -> str:
+    """A crewmate's override file, stripped; the default when it is absent or blank."""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return default
+    except OSError as exc:
+        logger.warning("crew: cannot read %s: %s", path, exc)
+        return default
+    return text or default
+
+
+def _record_pr(paths: Paths, task: Any, url: str) -> None:
+    """Store the PR url on the task's ``meta.json`` so a later tick can find it."""
+    path = task_dir(paths, task.id) / META_FILE
+    try:
+        raw: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    raw["pr_url"] = url
+    raw["pr_state"] = "open"
+    save_json(path, raw)
+    logger.info("crew: recorded PR url for %s: %s", task.id, url)
+
+
+def open_pr(
+    paths: Paths,
+    task: Any,
+    policy: ShipPolicy,
+    runner: Runner = run_command,
+) -> PrResult:
+    """Push the task branch and open a PR; degrade to local-only when gh or a remote is missing.
+
+    The push and the ``gh pr create`` both run in the slice worktree. A missing
+    ``gh`` or a repo with no ``origin`` returns ``degraded`` so the caller can
+    fall back to the local merge.
+    """
+    worktree = Path(task.worktree)
+    branch = task.branch or f"{policy.branch_prefix}{task.id}"
+
+    try:
+        probe = runner(["gh", "--version"], cwd=worktree)
+    except (FileNotFoundError, OSError) as exc:
+        return PrResult(ok=False, degraded=True, reason=f"gh not available: {exc}")
+    if probe.returncode != 0:
+        return PrResult(
+            ok=False, degraded=True,
+            reason=f"gh not available: {probe.stderr.strip() or probe.stdout.strip()}",
+        )
+
+    try:
+        remote = runner(["git", "remote", "get-url", "origin"], cwd=worktree)
+    except (FileNotFoundError, OSError) as exc:
+        return PrResult(ok=False, degraded=True, reason=f"{NO_REMOTE}: {exc}")
+    if remote.returncode != 0:
+        return PrResult(
+            ok=False, degraded=True,
+            reason=f"{NO_REMOTE}: {remote.stderr.strip() or remote.stdout.strip()}",
+        )
+
+    try:
+        pushed = runner(["git", "push", "-u", "origin", branch], cwd=worktree)
+    except (FileNotFoundError, OSError) as exc:
+        return PrResult(ok=False, degraded=True, reason=f"push failed: {exc}")
+    if pushed.returncode != 0:
+        return PrResult(
+            ok=False, degraded=True,
+            reason=f"push failed: {pushed.stderr.strip() or pushed.stdout.strip()}",
+        )
+
+    title, body = _pr_text(paths, task, policy)
+    try:
+        created = runner(["gh", "pr", "create", "--title", title, "--body", body], cwd=worktree)
+    except (FileNotFoundError, OSError) as exc:
+        return PrResult(ok=False, degraded=True, reason=f"gh pr create failed: {exc}")
+    if created.returncode != 0:
+        return PrResult(
+            ok=False, degraded=False,
+            reason=f"gh pr create failed: {created.stderr.strip() or created.stdout.strip()}",
+        )
+    url = created.stdout.strip().splitlines()[-1].strip() if created.stdout.strip() else ""
+    _record_pr(paths, task, url)
+    return PrResult(ok=True, degraded=False, url=url, reason="opened")
+
+
+def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
+    """Read a PR's state and merge status; ``available`` is False when gh cannot answer."""
+    worktree = Path(task.worktree)
+    try:
+        result = runner(["gh", "pr", "view", "--json", "state,mergeStateStatus"], cwd=worktree)
+    except (FileNotFoundError, OSError):
+        return PrStatus(available=False)
+    if result.returncode != 0:
+        return PrStatus(available=False)
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return PrStatus(available=False)
+    if not isinstance(payload, dict):
+        return PrStatus(available=False)
+    state = str(payload.get("state") or "")
+    merge_state = str(payload.get("mergeStateStatus") or "")
+    return PrStatus(
+        state=state,
+        merge_state=merge_state,
+        merged=(state == "MERGED"),
+        available=True,
+    )
+
+
+def merge_pr(
+    paths: Paths,
+    task: Any,
+    status: PrStatus,
+    runner: Runner = run_command,
+) -> PrResult:
+    """Merge a PR with ``gh pr merge`` only when it is open and clean.
+
+    An already-merged PR is a no-op success. Anything else is reported as not
+    green and left alone, so the caller can wait for the checks.
+    """
+    if status.merged or status.state == "MERGED":
+        return PrResult(ok=True, degraded=False, reason="already merged")
+    if status.state != "OPEN" or status.merge_state != "CLEAN":
+        return PrResult(
+            ok=False, degraded=False,
+            reason=f"PR not green: state={status.state} merge_state={status.merge_state}",
+        )
+    worktree = Path(task.worktree)
+    try:
+        merged = runner(["gh", "pr", "merge", "--merge"], cwd=worktree)
+    except (FileNotFoundError, OSError) as exc:
+        return PrResult(ok=False, degraded=True, reason=f"gh pr merge failed: {exc}")
+    if merged.returncode != 0:
+        return PrResult(
+            ok=False, degraded=False,
+            reason=f"gh pr merge failed: {merged.stderr.strip() or merged.stdout.strip()}",
+        )
+    return PrResult(ok=True, degraded=False, reason="merged")

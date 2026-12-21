@@ -176,6 +176,18 @@ Set it per project in `clk.config.json`:
 ```json
 { "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
 ```
+
+In `direct-pr` mode a finished slice is pushed (`git push -u origin <branch>`)
+and a PR is opened with `gh pr create`. The title and body come from the task,
+or from `PR_TITLE.md` and `PR_BODY.md` in the task folder when `pr=manual`. The
+PR url is recorded as `pr_url` in the task's `meta.json`, and the status log
+gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). With `+yolo` the runner
+polls `gh pr view --json state,mergeStateStatus` and merges through
+`gh pr merge --merge` once the state is `OPEN` and the merge status is `CLEAN`,
+recording `PR_MERGED`; until then it reports `PR_WAITING` and leaves the PR
+alone. Without `yolo` it opens the PR and stops at `pr-open`. A missing `gh`
+binary or a repo with no `origin` remote degrades to the normal local merge
+with a `PR_DEGRADED` line, so the slice still lands on the machine.
 ## Prompt startup
 
 Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks
