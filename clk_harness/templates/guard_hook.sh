@@ -18,6 +18,7 @@ state="$cwd/.clk/state"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_root=$(dirname -- "$(dirname -- "$script_dir")")
 PYTHONPATH="$project_root${PYTHONPATH:+:$PYTHONPATH}" python3 - "$cwd" <<'PY'
+import json
 import sys
 from pathlib import Path
 
@@ -28,6 +29,7 @@ paths = project_paths(Path(sys.argv[1]))
 guard.ensure_watcher(paths)
 verdict = guard.should_block_stop(paths)
 if verdict.blocked:
-    print(verdict.reason)
+    print(json.dumps({"decision": "block", "reason": verdict.reason}))
+    print(verdict.reason, file=sys.stderr)
     sys.exit(2)
 PY
