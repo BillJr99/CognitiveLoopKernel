@@ -23,7 +23,7 @@ from ..orchestration import (
     Evaluator,
 )
 from ..pricing import format_usd
-from .commands import Job, Worker
+from .commands import SLASH_COMMANDS, Job, Worker
 from .dashboard import AgentCard, AgentStatus, DashboardObserver, DashboardState
 from .stream import _StreamToLog
 from .theme import _format_tokens, _word_wrap
@@ -726,6 +726,16 @@ class TuiApp:
         ("/abort",                  "Hard-kill the running provider subprocess."),
         ("",                        ""),
         ("/provider <name>",        "Switch the active provider."),
+        ("/provider add|list|remove", "Edit providers in .clk/config.yaml (keys are env var names)."),
+        ("/model add|list|use",      "Edit models; /models is shorthand for /model list."),
+        ("/mcp add|list|remove",     "Edit MCP servers in .clk/config.yaml."),
+        ("/history",                 "List experiments with score and outcome."),
+        ("/keep [n] [score]",        "Keep an experiment (merge to main, tag keep/<n>)."),
+        ("/discard [n] [score]",     "Discard an experiment (tag discard/<n>)."),
+        ("/eval",                    "Score the current state now (gate + metric)."),
+        ("/rubric",                  "Show or draft .clk/rubric.md."),
+        ("/budget [k=v ...]",        "Show or set budget caps."),
+        ("/pause, /resume",          "Pause or resume the loop after the current cycle."),
         ("/install [tool]",         "Install a missing CLI (claude, pi, ollama, …)."),
         ("/configure [tool]",       "Re-run a tool's first-use config."),
         ("/github",                 "(Re-)connect this workspace to a GitHub remote."),
@@ -926,7 +936,11 @@ class TuiApp:
                 self.worker.submit(Job("stop"))
                 return True
             if cmd == "provider":
-                if args:
+                # `/provider <name>` still switches the active provider;
+                # the config subcommands go through the slash router.
+                if not args or args[0].lower() in ("add", "list", "remove"):
+                    self.worker.submit(Job("slash", msg[1:]))
+                else:
                     self.worker.submit(Job("provider", args[0]))
                 return True
             if cmd == "status":
@@ -1000,6 +1014,9 @@ class TuiApp:
                     self.worker.submit(Job("roles", {"action": op, "name": name, "role": role_text}))
                 else:
                     self.state.add_log(f"unknown roles op: {sub}", level="WARN")
+                return True
+            if cmd in SLASH_COMMANDS:
+                self.worker.submit(Job("slash", msg[1:]))
                 return True
             self.state.add_log(
                 f"'/{cmd}' isn't a command I know. Type /help (or press F1) for the list.",
