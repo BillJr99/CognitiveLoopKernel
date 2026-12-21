@@ -871,8 +871,8 @@ class Worker(threading.Thread):
                 self.state.add_system_message("mcp: no servers configured")
                 return
             for name in sorted(servers):
-                spec = servers[name] if isinstance(servers[name], dict) else {}
-                target = spec.get("url") or spec.get("command") or "?"
+                server_spec = servers[name] if isinstance(servers[name], dict) else {}
+                target = server_spec.get("url") or server_spec.get("command") or "?"
                 self.state.add_system_message(f"  {name}: {target}")
             return
         if action == "add":
