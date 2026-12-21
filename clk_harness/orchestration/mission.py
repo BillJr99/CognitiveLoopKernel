@@ -37,6 +37,7 @@ from . import deliberation as _deliberation
 from . import done_gate as _done_gate
 from .agent import AgentRunner
 from .autoresearch_loop import AutoresearchLoop
+from .crew import guard as _crew_guard
 from .crew.runner import CrewRunner
 from .evaluator import Evaluator
 from .ralph_loop import RalphLoop
@@ -328,6 +329,7 @@ class MissionRunner:
                     if gate.passed:
                         phase.status = "done"
                         plan.status = "done"
+                        self._turn_end_guard(plan)
                         save_plan(self.paths, plan)
                         return plan
                     # rejected: keep iterating this phase
@@ -356,6 +358,7 @@ class MissionRunner:
                 plan.status = "done" if gate.passed else "stalled"
             else:
                 plan.status = "stalled"
+        self._turn_end_guard(plan)
         save_plan(self.paths, plan)
         logger.info(f"mission: finished with status={plan.status} after {plan.total_cycles_used} cycles")
         return plan
@@ -374,6 +377,18 @@ class MissionRunner:
 
     def _mission_complete(self, plan: MissionPlan) -> bool:
         return (self.paths.state / "done_granted.md").exists() and plan.all_done()
+
+    def _turn_end_guard(self, plan: MissionPlan) -> None:
+        """Block a stop while crew/overnight work is in flight with no watcher."""
+        try:
+            _crew_guard.ensure_watcher(self.paths)
+            verdict = _crew_guard.should_block_stop(self.paths)
+        except Exception as exc:  # noqa: BLE001 - the guard must not crash the loop
+            logger.warning("mission: turn-end guard failed: %s", exc)
+            return
+        if verdict.blocked:
+            logger.warning("mission: stop blocked: %s", verdict.reason)
+            plan.status = "stalled"
 
     def _bootstrap_plan(self, objective: str, charter, *, dry_run: bool,
                         workflow: Optional[str] = None) -> MissionPlan:
