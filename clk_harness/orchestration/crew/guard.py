@@ -16,6 +16,7 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -29,10 +30,12 @@ from .state import STATUS_DEAD, crew_dir, fold_status, list_tasks
 
 logger = get_logger(__name__)
 
-#: Default number of watcher restarts a single stop attempt may make.
+#: Default number of watcher restarts before the guard fails open.
 DEFAULT_GUARD_BUDGET = 3
 #: File recording the pid of the watcher this guard started.
 WATCHER_PID_FILE = "watcher.pid"
+#: File recording how many watcher restarts this incident has spent.
+GUARD_BUDGET_FILE = "guard_budget.json"
 
 #: A probe: ``fn(paths) -> bool`` (watcher alive) or ``fn(paths) -> List[str]``.
 WatcherProbe = Callable[[Paths], bool]
@@ -76,6 +79,28 @@ class Budget:
 def watcher_pid_path(paths: Paths) -> Path:
     """Path to the recorded watcher pid."""
     return crew_dir(paths) / WATCHER_PID_FILE
+
+
+def _budget_path(paths: Paths) -> Path:
+    return crew_dir(paths) / GUARD_BUDGET_FILE
+
+
+def _load_budget(paths: Paths, limit: int) -> Budget:
+    try:
+        raw = json.loads(_budget_path(paths).read_text(encoding="utf-8"))
+        used = int(raw.get("used", 0))
+    except (OSError, ValueError, TypeError):
+        used = 0
+    return Budget(limit=limit, used=max(0, used))
+
+
+def _save_budget(paths: Paths, budget: Budget) -> None:
+    try:
+        _budget_path(paths).write_text(
+            json.dumps({"used": budget.used, "limit": budget.limit}) + "\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        logger.warning("guard: could not record budget: %s", exc)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -162,11 +187,13 @@ def should_block_stop(
     *,
     in_flight_fn: Optional[InFlightProbe] = None,
     watcher_alive_fn: Optional[WatcherProbe] = None,
+    budget: Optional[Budget] = None,
 ) -> GuardVerdict:
     """Report whether the stop must be blocked.
 
     Blocked when at least one crew or overnight task is in flight and no
-    healthy watcher exists. Both probes are injectable for tests.
+    healthy watcher exists, unless the restart budget is exhausted (then the
+    guard fails open). Both probes are injectable for tests.
     """
     active_fn: InFlightProbe = in_flight_fn or in_flight
     alive_fn: WatcherProbe = watcher_alive_fn or watcher_healthy
@@ -180,9 +207,17 @@ def should_block_stop(
     except Exception as exc:  # noqa: BLE001
         logger.warning("guard: watcher probe failed: %s", exc)
         alive = False
+    active_budget = budget if budget is not None else _load_budget(paths, _guard_budget(paths))
     blocked = bool(active) and not alive
     reason = ""
-    if blocked:
+    if blocked and active_budget.exhausted:
+        blocked = False
+        reason = (
+            f"guard budget exhausted ({active_budget.used}/{active_budget.limit}); "
+            f"failing open with {len(active)} task(s) in flight"
+        )
+        logger.warning("guard: %s", reason)
+    elif blocked:
         reason = (
             f"{len(active)} task(s) in flight ({', '.join(active)}) "
             "and no live watcher"
@@ -254,11 +289,13 @@ def ensure_watcher(
     """
     active = in_flight(paths)
     if not active:
+        _save_budget(paths, Budget(limit=_guard_budget(paths)))
         return True
     alive_fn: WatcherProbe = watcher_alive_fn or watcher_healthy
     if alive_fn(paths):
         return True
-    active_budget = budget if budget is not None else Budget(limit=_guard_budget(paths))
+    limit = _guard_budget(paths)
+    active_budget = budget if budget is not None else _load_budget(paths, limit)
     if not active_budget.spend():
         logger.warning(
             "guard: crew.guard_budget=%d exhausted; failing open with in-flight: %s",
@@ -268,6 +305,8 @@ def ensure_watcher(
         return False
     starter = start or _default_start
     started = starter(paths)
+    if budget is None:
+        _save_budget(paths, active_budget)
     if started is None:
         logger.warning("guard: watcher did not start; in-flight: %s", ", ".join(active))
         return False
