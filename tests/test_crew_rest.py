@@ -222,7 +222,7 @@ async def test_cancel_reports_a_nonterminal_change_as_retryable(client: AsyncCli
     crew_state.create_task(paths, "task-1", title="Ship it")
 
     real = crew_state.append_status_if
-    def raced(task_id, status, text, if_status, **kwargs):
+    def raced(paths, task_id, status, text, if_status, **kwargs):
         # The runner starts the task between the route's read and its locked append.
         crew_state.append_status(paths, task_id, "STARTED", "running")
         return real(paths, task_id, status, text, if_status, **kwargs)
@@ -242,7 +242,7 @@ async def test_cancel_refuses_a_merge_that_lands_during_the_request(client: Asyn
     crew_state.create_task(paths, "task-1", title="Ship it")
 
     real = crew_state.append_status_if
-    def raced(task_id, status, text, if_status, **kwargs):
+    def raced(paths, task_id, status, text, if_status, **kwargs):
         crew_state.append_status(paths, task_id, "MERGED", "merged")
         return real(paths, task_id, status, text, if_status, **kwargs)
 
