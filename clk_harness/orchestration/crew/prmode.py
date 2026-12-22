@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 
 from ...config import Paths, save_json
 from ...log import get_logger
-from .modes import MODE_DIRECT_PR, ShipPolicy
+from .modes import ShipPolicy
 from .state import META_FILE, task_dir
 
 logger = get_logger(__name__)
