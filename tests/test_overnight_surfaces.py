@@ -316,7 +316,7 @@ def test_rest_in_container_starts_the_run(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> None:
-    """Red-first: --worktree/--push must be rejected before any launch."""
+    """--push is rejected before launch; --worktree is accepted (s22)."""
     from clk_harness import cli
     from clk_harness.orchestration import sandbox_launcher
 
@@ -328,22 +328,29 @@ def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> N
     monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: False)
     launched: List[int] = []
     monkeypatch.setattr(
-        sandbox_launcher, "launch",
-        lambda *a, **k: launched.append(1) or 0,
+        sandbox_launcher, "launch_background",
+        lambda *a, **k: launched.append(1) or type("H", (), {"pid": 1})(),
     )
 
     parser = cli.build_parser()
-    for flag in ("--worktree", "--push"):
-        args = parser.parse_args(["overnight", "build widget", flag])
-        rc = args.func(args)
-        captured = capsys.readouterr()
-        assert rc == 2, (flag, rc, captured.out + captured.err)
-        assert "not supported" in (captured.out + captured.err).lower()
-        assert launched == [], (flag, launched)
+    # --push still refused
+    args = parser.parse_args(["overnight", "build widget", "--push"])
+    rc = args.func(args)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "not supported" in (captured.out + captured.err).lower()
+    assert launched == []
+
+    # --worktree is allowed (s22 overnight crew)
+    args = parser.parse_args(["overnight", "build widget", "--worktree"])
+    rc = args.func(args)
+    captured = capsys.readouterr()
+    assert rc == 0, (rc, captured.out + captured.err)
+    assert launched == [1]
 
 
 def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, capsys) -> None:
-    """Red-first: --worktree must be rejected even when already in the container."""
+    """--worktree is allowed inside container (s22); push remains refused elsewhere."""
     from clk_harness import cli
     from clk_harness.orchestration import sandbox_launcher
 
@@ -367,7 +374,10 @@ def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, caps
             run_calls.append(1)
 
         def run(self):
-            raise AssertionError("overnight must not start for --worktree")
+            return type("R", (), {"status": "complete", "reason": "ok", "branch": "overnight/nightly", "iterations": 1, "tokens": 0})()
+
+        def summary(self):
+            return "ok"
 
     monkeypatch.setattr("clk_harness.orchestration.overnight.OvernightRun", FakeRun)
     launched: List[int] = []
@@ -380,10 +390,9 @@ def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, caps
     args = parser.parse_args(["overnight", "build widget", "--worktree"])
     rc = args.func(args)
     captured = capsys.readouterr()
-    assert rc == 2, (rc, captured.out + captured.err)
-    assert "not supported" in (captured.out + captured.err).lower()
+    assert rc == 0, (rc, captured.out + captured.err)
     assert launched == []
-    assert run_calls == []
+    assert run_calls == [1]
 
 
 def test_cli_and_tui_use_the_background_launcher(tmp_path: Path, monkeypatch) -> None:
