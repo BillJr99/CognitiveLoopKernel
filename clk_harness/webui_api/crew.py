@@ -21,7 +21,6 @@ from ..config import load_json
 from ..log import get_logger
 from ..orchestration.crew import digest
 from ..orchestration.crew.state import (
-    append_status,
     append_status_if,
     fold_status,
     list_tasks,
@@ -158,9 +157,15 @@ async def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
     state = str(fold_status(paths, task_id).get("status") or "")
     if state in _TERMINAL:
         raise _api()._err("task_finished", f"Task {task_id!r} is {state}; cancel is a no-op.", 409)
-    append_status(
-        paths, task_id, CANCELLED, "cancelled from the web console"
-    )
+    if not append_status_if(
+        paths, task_id, CANCELLED, "cancelled from the web console", state
+    ):
+        # A writer moved the task between the read above and the locked append. A terminal
+        # marker (MERGED, DONE, ...) stays final; a nonterminal one means retry the cancel.
+        now = str(fold_status(paths, task_id).get("status") or "")
+        if now in _TERMINAL:
+            raise _api()._err("task_finished", f"Task {task_id!r} is {now}; cancel is a no-op.", 409)
+        raise _api()._err("task_busy", f"Task {task_id!r} changed to {now}; retry the cancel.", 409)
     log_event(paths, "crew_task_cancelled", task_id=task_id, title=task.title)
     logger.info("crew: %s cancelled from the web console", task_id)
     updated = load_task(paths, task_id) or task

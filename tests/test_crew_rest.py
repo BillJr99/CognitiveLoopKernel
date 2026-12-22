@@ -47,6 +47,17 @@ def _paths(workspace_id: str) -> Paths:
     return paths
 
 
+def _activity(paths: Paths) -> list:
+    path = paths.logs / "activity.jsonl"
+    if not path.is_file():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
 async def test_list_empty_then_one_task(client: AsyncClient) -> None:
     wid = await _make_workspace(client)
     base = f"/api/workspaces/{wid}/crew"
@@ -201,12 +212,43 @@ async def test_cancel_cannot_overwrite_a_merge_that_landed_first(client: AsyncCl
     assert crew_state.fold_status(paths, "task-1")["status"] == "MERGED"
     r = await client.post(f"{base}/task-1/cancel")
     assert r.status_code == 409
-    activity = paths.logs / "activity.jsonl"
-    events = []
-    if activity.is_file():
-        events = [
-            json.loads(line)
-            for line in activity.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-    assert not any(event.get("event") == "crew_task_cancelled" for event in events)
+    assert not any(event.get("event") == "crew_task_cancelled" for event in _activity(paths))
+
+
+async def test_cancel_reports_a_nonterminal_change_as_retryable(client: AsyncClient, monkeypatch) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+
+    real = crew_state.append_status_if
+    def raced(task_id, status, text, if_status, **kwargs):
+        # The runner starts the task between the route's read and its locked append.
+        crew_state.append_status(paths, task_id, "STARTED", "running")
+        return real(paths, task_id, status, text, if_status, **kwargs)
+
+    monkeypatch.setattr(crew_api, "append_status_if", raced)
+    r = await client.post(f"{base}/task-1/cancel")
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "task_busy"
+    assert crew_state.fold_status(paths, "task-1")["status"] == "STARTED"
+    assert not any(event.get("event") == "crew_task_cancelled" for event in _activity(paths))
+
+
+async def test_cancel_refuses_a_merge_that_lands_during_the_request(client: AsyncClient, monkeypatch) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+
+    real = crew_state.append_status_if
+    def raced(task_id, status, text, if_status, **kwargs):
+        crew_state.append_status(paths, task_id, "MERGED", "merged")
+        return real(paths, task_id, status, text, if_status, **kwargs)
+
+    monkeypatch.setattr(crew_api, "append_status_if", raced)
+    r = await client.post(f"{base}/task-1/cancel")
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "task_finished"
+    assert crew_state.fold_status(paths, "task-1")["status"] == "MERGED"
+    assert not any(event.get("event") == "crew_task_cancelled" for event in _activity(paths))

@@ -541,7 +541,7 @@ the task's `status.log`; it never deletes the branch or worktree.
 | `GET` | `/api/workspaces/{workspace_id}/crew` | List every crew task with its folded state, open decisions, heartbeat age and PR link. |
 | `GET` | `/api/workspaces/{workspace_id}/crew/{task_id}` | One task. 404 when the id is unknown or not a valid task id. |
 | `GET` | `/api/workspaces/{workspace_id}/crew/{task_id}/report` | The task's `report.md` text. 404 when the task or report is missing. |
-| `POST` | `/api/workspaces/{workspace_id}/crew/{task_id}/cancel` | Append `CANCELLED` to `status.log` and emit `crew_task_cancelled` to `activity.jsonl`. Returns the updated task. 409 when the task's folded state is terminal (`DONE`, `DEAD`, `CANCELLED`, `MERGED`, `FAILED`). |
+| `POST` | `/api/workspaces/{workspace_id}/crew/{task_id}/cancel` | Append `CANCELLED` to `status.log` and emit `crew_task_cancelled` to `activity.jsonl`. Returns the updated task. 409 when the task's folded state is terminal (`DONE`, `DEAD`, `CANCELLED`, `MERGED`, `FAILED`), or when another writer moved it on before the locked append (`task_busy`, retryable). |
 | `GET` | `/api/workspaces/{workspace_id}/crew/bearings` | The four bearings sections (Fleet, Needs you, Recently done, Next) as JSON plus text. |
 | `GET` | `/api/workspaces/{workspace_id}/crew/ahoy?since=<iso>` | Activity recap since `since` plus the open decisions ordered by impact. Without `since`, the full bearings digest. |
 | `GET` | `/api/workspaces/{workspace_id}/crew/mode` | The crew chat mode flags (`quiet`, `afk`). |
