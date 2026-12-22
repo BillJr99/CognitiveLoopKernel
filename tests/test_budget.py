@@ -109,18 +109,67 @@ def test_budget_usd(tmp_path: Path) -> None:
 
 
 def test_resume_continues(tmp_path: Path) -> None:
+    from clk_harness.budget import BudgetError
+
     paths = _paths(tmp_path)
     first = load_budget(paths.root, limits=_huge_limits(max_iterations=3))
     first.charge(iterations=2, usd=1.5, tokens=500)
     first.save()
 
-    second = load_budget(paths.root)
-    assert second.used["iterations"] == 2
-    assert second.used["usd"] == 1.5
-    assert second.used["tokens"] == 500
+    # A second loop process loads the same file and continues the count.
+    loop = RalphLoop(paths, FakeRunner(), FakeEvaluator(), max_iterations=5, objective="cache")
+    outcomes = loop.run(dry_run=True)
+    assert len(outcomes) == 1
 
-    # The saved counts are the starting point, not a reset: one more
-    # iteration exhausts a three-iteration budget.
-    second.charge(iterations=1)
+    second = load_budget(paths.root)
     assert second.used["iterations"] == 3
+    assert second.used["usd"] >= 1.5
+    assert second.used["tokens"] >= 500
     assert "iterations" in (second.exhausted() or "")
+
+
+def test_corrupt_budget_state_is_not_zeroed(tmp_path: Path) -> None:
+    from clk_harness.budget import BudgetError, budget_path
+
+    paths = _paths(tmp_path)
+    target = budget_path(paths.root)
+    torn = '{"used": {"iterations": 2},'
+    target.write_text(torn, encoding="utf-8")  # torn write
+
+    with pytest.raises(BudgetError):
+        load_budget(paths.root)
+
+    # The loop still runs under default caps and leaves the bad file alone.
+    loop = RalphLoop(paths, FakeRunner(), FakeEvaluator(), max_iterations=2, objective="cache")
+    loop.run(dry_run=True)
+    assert target.read_text(encoding="utf-8") == torn
+
+
+def test_counting_runner_forwards_session_totals(tmp_path: Path) -> None:
+    from clk_harness.orchestration.overnight import _CountingRunner
+
+    inner = FakeRunner(usd_per_call=0.2)
+    wrapper = _CountingRunner(inner, lambda total: None)
+    inner.session_usd += 1.25
+    inner.session_tokens += 40
+    assert wrapper.session_usd == 1.25
+    assert wrapper.session_tokens == 40
+
+
+def test_workflow_runner_respects_budget(tmp_path: Path) -> None:
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow
+
+    paths = _paths(tmp_path)
+    saved = load_budget(paths.root, limits=_huge_limits(max_usd=1.0))
+    saved.charge(usd=1.0)
+    saved.save()
+
+    runner = FakeRunner()
+    runner.clk_cfg = {}
+    wr = WorkflowRunner(paths, runner)  # type: ignore[arg-type]
+    cycles: list = []
+    wr._run_once = lambda *a, **k: cycles.append(1) or []  # type: ignore[method-assign]
+    results = wr.run(Workflow(name="empty", description="", stages=[]))
+    assert results == []
+    assert cycles == []
