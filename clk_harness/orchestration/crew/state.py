@@ -9,6 +9,8 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import re
 from dataclasses import asdict, dataclass
@@ -155,6 +157,23 @@ def list_tasks(paths: Paths) -> List[CrewTask]:
     return sorted(tasks, key=lambda task: (task.created, task.id))
 
 
+@contextlib.contextmanager
+def status_lock(paths: Paths, task_id: str):
+    """Serialise a task's ``status.log`` reads and appends.
+
+    The web cancel reads the folded status and then appends ``CANCELLED``; without this a
+    runner could append ``MERGED`` in between and the last marker would be ``CANCELLED``.
+    """
+    directory = task_dir(paths, task_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".status.lock").open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def append_status(
     paths: Paths,
     task_id: str,
@@ -164,6 +183,38 @@ def append_status(
     clock: Optional[Clock] = None,
 ) -> None:
     """Append one line to the task's append-only ``status.log``."""
+    with status_lock(paths, task_id):
+        _append_status(paths, task_id, status, text, clock)
+
+
+def append_status_if(
+    paths: Paths,
+    task_id: str,
+    status: str,
+    text: str,
+    if_status: str,
+    *,
+    clock: Optional[Clock] = None,
+) -> bool:
+    """Append ``status`` only while the task's folded status is still ``if_status``.
+
+    Returns ``False`` (and writes nothing) when another writer moved the task on, so a
+    cancel cannot overwrite a ``MERGED`` or ``DONE`` marker that landed after its read.
+    """
+    with status_lock(paths, task_id):
+        if str(fold_status(paths, task_id).get("status") or "") != if_status:
+            return False
+        _append_status(paths, task_id, status, text, clock)
+        return True
+
+
+def _append_status(
+    paths: Paths,
+    task_id: str,
+    status: str,
+    text: str,
+    clock: Optional[Clock],
+) -> None:
     if not _STATUS_RE.match(status):
         raise ValueError(f"invalid crew status marker: {status!r}")
     # A marker line is one line: an embedded newline or carriage return is a space, so a

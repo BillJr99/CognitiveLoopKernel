@@ -183,3 +183,27 @@ async def test_cancel_on_a_finished_task_is_refused(client: AsyncClient) -> None
     r = await client.post(f"{base}/task-1/cancel")
     assert r.status_code == 409
     assert crew_state.fold_status(paths, "task-1")["status"] == "DONE"
+
+
+async def test_cancel_cannot_overwrite_a_merge_that_landed_first(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+    crew_state.append_status(paths, "task-1", "STARTED", "running")
+    # The route read STARTED; a runner merges before the cancel's append. The conditional
+    # append sees MERGED and writes nothing, so MERGED stays final.
+    crew_state.append_status(paths, "task-1", "MERGED", "merged")
+    ok = crew_state.append_status_if(
+        paths, "task-1", crew_api.CANCELLED, "cancelled from the web console", "STARTED"
+    )
+    assert ok is False
+    assert crew_state.fold_status(paths, "task-1")["status"] == "MERGED"
+    r = await client.post(f"{base}/task-1/cancel")
+    assert r.status_code == 409
+    events = [
+        json.loads(line)
+        for line in (paths.logs / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert not any(event.get("event") == "crew_task_cancelled" for event in events)
