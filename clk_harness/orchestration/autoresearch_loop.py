@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..budget import Budget, load_budget
 from ..config import Paths
 from ..experiments import ExperimentsAPI
 from ..git_ops import add_all
@@ -72,17 +73,25 @@ class AutoresearchLoop:
         self.main_score = main_score
         self.experiments = ExperimentsAPI(paths.root)
         self.experiments._objective = objective
+        # Slice 7: caps on by default; resumed from .clk/state/budget.json.
+        self.budget: Budget = load_budget(paths.root)
 
     def run(self, *, dry_run: bool = False) -> List[Experiment]:
         out: List[Experiment] = []
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective
         for i in range(1, self.max_iterations + 1):
+            reason = self.budget.exhausted()
+            if reason:
+                log(f"autoresearch: budget exhausted ({reason}); stopping")
+                break
+            before = self._session_totals()
             # One scored experiment on its own branch, so keep() has a real
             # line to merge and discard() leaves the branch for reference.
             active = None if dry_run else api.start(f"iter-{i}")
             exp = self._step(i, dry_run=dry_run, experiment=active)
             out.append(exp)
+            self._charge_budget(before)
             self._record(exp)
             if active is not None:
                 # Every real experiment is decided, committed or not: a failed gate
@@ -109,6 +118,23 @@ class AutoresearchLoop:
 
     def _robustness_cfg(self) -> Dict[str, Any]:
         return dict(self.runner.clk_cfg.get("robustness") or {})
+
+    # -- budget helpers --------------------------------------------------
+
+    def _session_totals(self) -> tuple:
+        """Runner's session cost/token counters (0 when a fake omits them)."""
+        usd = float(getattr(self.runner, "session_usd", 0.0) or 0.0)
+        tokens = int(getattr(self.runner, "session_tokens", 0) or 0)
+        return usd, tokens
+
+    def _charge_budget(self, before: tuple) -> None:
+        usd, tokens = self._session_totals()
+        self.budget.charge(
+            iterations=1,
+            usd=max(0.0, usd - float(before[0])),
+            tokens=max(0, tokens - int(before[1])),
+        )
+        self.budget.save()
 
     def _observer_log(self, line: str) -> None:
         """Mirror a status line to both the log file and the TUI status pane."""

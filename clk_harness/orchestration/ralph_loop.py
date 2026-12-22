@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Union
 
+from ..budget import Budget, load_budget
 from ..config import Paths
 from ..experiments import ExperimentsAPI
 from ..git_ops import add_all, has_changes, head_sha
@@ -83,6 +84,9 @@ class RalphLoop:
         self.main_score = main_score
         self.experiments = ExperimentsAPI(paths.root)
         self.experiments._objective = objective
+        # Slice 7: caps on by default; the file-backed store resumes with the
+        # project so a restarted `clk` keeps the spend it already used.
+        self.budget: Budget = load_budget(paths.root)
         # Optional wrapper hooks (the overnight loop uses both; default runs
         # behave exactly as before). ``on_outcome`` sees every recorded
         # outcome and may return ``"stop"`` to end the loop after it.
@@ -107,6 +111,11 @@ class RalphLoop:
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective
         for i in range(1, self.max_iterations + 1):
+            reason = self.budget.exhausted()
+            if reason:
+                log(f"ralph: budget exhausted ({reason}); stopping")
+                break
+            before = self._session_totals()
             # One scored experiment on its own branch, as autoresearch does.
             active = None if dry_run else api.start(f"iter-{i}")
             adaptive_extra = self._adaptive_extra(outcomes)
@@ -121,6 +130,7 @@ class RalphLoop:
                 i, dry_run=dry_run, adaptive_extra=adaptive_extra, experiment=active,
             )
             outcomes.append(outcome)
+            self._charge_budget(before)
             self._record(outcome)
             if active is not None:
                 decided = (
@@ -158,6 +168,23 @@ class RalphLoop:
             else:
                 plateau_streak = 0
         return outcomes
+
+    # -- budget helpers --------------------------------------------------
+
+    def _session_totals(self) -> tuple:
+        """Runner's session cost/token counters (0 when a fake omits them)."""
+        usd = float(getattr(self.runner, "session_usd", 0.0) or 0.0)
+        tokens = int(getattr(self.runner, "session_tokens", 0) or 0)
+        return usd, tokens
+
+    def _charge_budget(self, before: tuple) -> None:
+        usd, tokens = self._session_totals()
+        self.budget.charge(
+            iterations=1,
+            usd=max(0.0, usd - float(before[0])),
+            tokens=max(0, tokens - int(before[1])),
+        )
+        self.budget.save()
 
     # -- adaptive helpers ------------------------------------------------
 
