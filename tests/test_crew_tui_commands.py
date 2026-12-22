@@ -94,3 +94,11 @@ def test_crew_counts_from_registry(worker: Worker) -> None:
     done = create_task(worker.paths, "done", title="done")
     append_status(worker.paths, done.id, "DONE", "finished")
     assert _crew_counts(worker.paths) == (1, 1)
+
+
+def test_a_folded_dead_marker_is_not_counted_blocked(worker: Worker) -> None:
+    from clk_harness.tui.commands import _crew_counts
+
+    ghost = create_task(worker.paths, "ghost", title="gone")
+    append_status(worker.paths, ghost.id, "DEAD", "no live backend")
+    assert _crew_counts(worker.paths) == (0, 0)
