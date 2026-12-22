@@ -74,14 +74,19 @@ class AutoresearchLoop:
         self.experiments = ExperimentsAPI(paths.root)
         self.experiments._objective = objective
         # Slice 7: caps on by default; resumed from .clk/state/budget.json.
+        self.budget_error: Optional[str] = None
         try:
             self.budget: Budget = load_budget(paths.root)
         except BudgetError as exc:
-            logger.warning("autoresearch: %s; using default caps without saving", exc)
+            logger.warning("autoresearch: %s; refusing to run on an unusable budget store", exc)
             self.budget = Budget.create(paths.root)
             self.budget.persist = False
+            self.budget_error = str(exc)
 
     def run(self, *, dry_run: bool = False) -> List[Experiment]:
+        if self.budget_error is not None:
+            logger.error(f"autoresearch: {self.budget_error}; not running")
+            return []
         out: List[Experiment] = []
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective

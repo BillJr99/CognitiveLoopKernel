@@ -51,8 +51,10 @@ class FakeRunner:
         self.session_usd = 0.0
         self.session_tokens = 0
         self._usd_per_call = usd_per_call
+        self.calls: list = []
 
     def run(self, agent_name: str, objective: str, *, extra: Dict[str, Any] = None, dry_run: bool = None) -> FakeRun:
+        self.calls.append(agent_name)
         text = {"ralph": PLAN, "engineer": ENGINEER, "qa": QA}.get(agent_name, "ok")
         self.session_usd += self._usd_per_call
         self.session_tokens += 100
@@ -117,14 +119,18 @@ def test_resume_continues(tmp_path: Path) -> None:
     first.save()
 
     # A second loop process loads the same file and continues the count.
-    loop = RalphLoop(paths, FakeRunner(), FakeEvaluator(), max_iterations=5, objective="cache")
+    runner = FakeRunner()
+    loop = RalphLoop(paths, runner, FakeEvaluator(), max_iterations=5, objective="cache")
+    # The saved counts are exactly what the resumed loop sees, not a reset.
+    assert loop.budget.used == {"usd": 1.5, "iterations": 2.0, "tokens": 500.0}
     outcomes = loop.run(dry_run=True)
     assert len(outcomes) == 1
 
+    # One more iteration (three dispatches at $0 and 100 tokens each) exhausts
+    # the three-iteration cap; the recorded spend matches the deltas exactly.
+    assert loop.budget.used == {"usd": 1.5, "iterations": 3.0, "tokens": 800.0}
     second = load_budget(paths.root)
-    assert second.used["iterations"] == 3
-    assert second.used["usd"] >= 1.5
-    assert second.used["tokens"] >= 500
+    assert second.used == loop.budget.used
     assert "iterations" in (second.exhausted() or "")
 
 
@@ -139,9 +145,13 @@ def test_corrupt_budget_state_is_not_zeroed(tmp_path: Path) -> None:
     with pytest.raises(BudgetError):
         load_budget(paths.root)
 
-    # The loop still runs under default caps and leaves the bad file alone.
-    loop = RalphLoop(paths, FakeRunner(), FakeEvaluator(), max_iterations=2, objective="cache")
-    loop.run(dry_run=True)
+    # The loop refuses to run on the unusable store, makes no dispatch, and
+    # leaves the bad file for recovery.
+    runner = FakeRunner()
+    loop = RalphLoop(paths, runner, FakeEvaluator(), max_iterations=2, objective="cache")
+    assert loop.budget_error is not None
+    assert loop.run(dry_run=True) == []
+    assert runner.calls == []
     assert target.read_text(encoding="utf-8") == torn
 
 
@@ -154,6 +164,46 @@ def test_counting_runner_forwards_session_totals(tmp_path: Path) -> None:
     inner.session_tokens += 40
     assert wrapper.session_usd == 1.25
     assert wrapper.session_tokens == 40
+
+
+def test_workflow_runner_waits_before_stall_rescue(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    load_budget(paths.root, limits=_huge_limits(max_usd=1.0)).save()
+    runner = FakeRunner(clk_cfg={
+        "supervise": {"max_consecutive_no_progress": 1},
+        "robustness": {},
+        "provider_retry": {},
+        "mission": {},
+    })
+    wr = WorkflowRunner(paths, runner)  # type: ignore[arg-type]
+    cycles: list = []
+
+    def stalled_cycle(workflow, *, dry_run=None, cycle=1):
+        cycles.append(cycle)
+        runner.session_usd += 1.0  # the cycle itself crosses the cap
+        runner.session_tokens += 100
+        result = SimpleNamespace(
+            committed=False,
+            run=SimpleNamespace(
+                files_written=[],
+                response=SimpleNamespace(ok=True, text="PROGRESS: no"),
+            ),
+        )
+        return [result]
+
+    wr._run_once = stalled_cycle  # type: ignore[method-assign]
+    wf = Workflow(name="w", description="", stages=[WorkflowStage(id="s", agent="engineer", objective="x")])
+    wr.run(wf)
+    # Only the stalled cycle ran; the rescue dispatch never happened, because the
+    # cycle's own spend had already reached the cap.
+    assert cycles == [1]
+    assert runner.calls == []
+    assert wr.budget.used["usd"] == 1.0
 
 
 def test_workflow_runner_respects_budget(tmp_path: Path) -> None:
