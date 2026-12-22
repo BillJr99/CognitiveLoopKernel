@@ -176,6 +176,25 @@ Set it per project in `clk.config.json`:
 ```json
 { "crew": { "ship_mode": "direct-pr+yolo", "branch_prefix": "clk/" } }
 ```
+
+In `direct-pr` mode a finished slice is pushed (`git push -u origin <branch>`)
+and a PR is opened with `gh pr create`. The title and body come from the task,
+or from `PR_TITLE.md` and `PR_BODY.md` in the task folder when `pr=manual`. The
+PR url is recorded as `pr_url` in the task's `meta.json`, and the status log
+gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). With `+yolo` the runner
+polls `gh pr view --json state,mergeStateStatus` and merges through
+`gh pr merge --merge` once the state is `OPEN` and the merge status is `CLEAN`,
+recording `PR_MERGED`; until then it reports `PR_WAITING` once and leaves the PR
+alone (the watcher keeps polling it). A PR that is `CLOSED` is terminal and
+records `PR_LOST`. Without `yolo` it opens the PR and stops at `pr-open`. A
+missing `gh` binary, a repo with no `origin` remote, or a `gh pr create` that
+fails after the push degrades to the normal local merge with a `PR_DEGRADED`
+line, so the slice still lands on the machine.
+
+The watcher retries a view if GitHub omits the PR state or returns an unknown
+state. If the task switches to another PR while a merge runs, the old result
+leaves the new PR’s status and worktree intact.
+
 ## Prompt startup
 
 Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks

@@ -1024,3 +1024,49 @@ def test_parallel_headless_slices_preserve_distinct_transcripts_at_same_second(
         meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
         assert meta["run_id"] == by_obj[obj]
         assert meta["objective"] == obj
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_runner_records_the_project_yolo_policy_on_the_task(repo: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew import prmode
+
+    paths = _paths(repo)
+    launcher = FakeLauncher(repo, paths)
+    r = _runner(repo, paths, launcher, clk_cfg={"crew": {"ship_mode": "direct-pr", "yolo": True}})
+    monkeypatch.setattr(
+        runner, "open_pr",
+        lambda *a, **k: prmode.PrResult(ok=False, degraded=True, reason="no remote"),
+    )
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+
+    assert r.maybe_run() == ["merged", "merged"]
+    meta = json.loads(
+        (paths.state / "crew" / "alpha" / "meta.json").read_text(encoding="utf-8")
+    )
+    assert meta["pr_yolo"] is True
+
+
+@pytest.mark.skipif(not GIT, reason="git needed")
+def test_degraded_pr_logs_that_the_local_merge_ran(repo: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew import prmode
+
+    paths = _paths(repo)
+    launcher = FakeLauncher(repo, paths)
+    r = _runner(repo, paths, launcher, clk_cfg={"crew": {"ship_mode": "direct-pr"}})
+    monkeypatch.setattr(
+        runner, "open_pr",
+        lambda *a, **k: prmode.PrResult(ok=False, degraded=True, reason="no remote"),
+    )
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+
+    assert r.maybe_run() == ["merged", "merged"]
+    log = (paths.state / "crew" / "alpha" / "status.log").read_text(encoding="utf-8")
+    assert "PR_DEGRADED" in log
+    assert "PR_SKIPPED" in log
+    assert "local merge ran" in log
