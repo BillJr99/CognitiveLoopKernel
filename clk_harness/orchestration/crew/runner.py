@@ -48,6 +48,9 @@ PLAN_RELATIVE_PATH = ("crew", "plan.json")
 #: later plan with new slice ids. Renaming keeps the commit reachable (branch deletion is not done).
 ARCHIVED_BRANCH_PREFIX = "merged/clk/"
 
+#: The merge_task result when a PR opened but the merge is left to a later poll.
+RESULT_PR_OPEN = "pr-open"
+
 
 def _run_succeeded(result: Any) -> bool:
     """Interpret an AgentRunner or callback return value as success/failure."""
@@ -342,7 +345,7 @@ class CrewRunner:
         append_status(self.paths, task.id, MARK_PR_OPENED, result.url or result.reason)
         logger.info("crew: opened PR for %s: %s", task.id, result.url)
         if not policy.yolo:
-            return "pr-open"
+            return RESULT_PR_OPEN
         status = poll_pr(self.paths, task)
         merged = merge_pr(self.paths, task, status)
         if merged.ok:

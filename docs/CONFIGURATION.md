@@ -184,10 +184,12 @@ PR url is recorded as `pr_url` in the task's `meta.json`, and the status log
 gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). With `+yolo` the runner
 polls `gh pr view --json state,mergeStateStatus` and merges through
 `gh pr merge --merge` once the state is `OPEN` and the merge status is `CLEAN`,
-recording `PR_MERGED`; until then it reports `PR_WAITING` and leaves the PR
-alone. Without `yolo` it opens the PR and stops at `pr-open`. A missing `gh`
-binary or a repo with no `origin` remote degrades to the normal local merge
-with a `PR_DEGRADED` line, so the slice still lands on the machine.
+recording `PR_MERGED`; until then it reports `PR_WAITING` once and leaves the PR
+alone (the watcher keeps polling it). A PR that is `CLOSED` is terminal and
+records `PR_LOST`. Without `yolo` it opens the PR and stops at `pr-open`. A
+missing `gh` binary, a repo with no `origin` remote, or a `gh pr create` that
+fails after the push degrades to the normal local merge with a `PR_DEGRADED`
+line, so the slice still lands on the machine.
 ## Prompt startup
 
 Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks

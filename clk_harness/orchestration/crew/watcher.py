@@ -30,6 +30,7 @@ from .prmode import (
     MARK_PR_LOST,
     MARK_PR_MERGED,
     MARK_PR_OPENED,
+    MARK_PR_WAITING,
     _recorded_pr_url,
     merge_pr,
     poll_pr,
@@ -434,12 +435,22 @@ class Watcher:
             return bool(policy.yolo)
         return bool(self.pr_yolo)
 
+    def _record_pr_waiting(self, task: CrewTask, reason: str, last_status: str) -> None:
+        """Record a PR that is not green yet once, so a red PR does not grow the log every tick.
+
+        The PR is still polled on every tick; only the status line is deduped, so
+        ``status.log`` keeps one ``PR_WAITING`` entry while the checks stay red.
+        """
+        if last_status == MARK_PR_WAITING:
+            return
+        append_status(self.paths, task.id, MARK_PR_WAITING, reason)
+
     def _poll_pr_task(self, task: CrewTask) -> None:
         if self._alive(task) is False or getattr(task, "status", None) == STATUS_DEAD:
             return
         folded = fold_status(self.paths, task.id)
         status = str(folded.get("status") or "")
-        if status not in {MARK_PR_OPENED, "PR_WAITING"}:
+        if status not in {MARK_PR_OPENED, MARK_PR_WAITING}:
             return
         target = _recorded_pr_url(self.paths, task)
         if not target:
@@ -462,12 +473,23 @@ class Watcher:
             # do not spend the one manual report on it.
             return
         if pr_status.merged or pr_status.state == "MERGED":
-            merge_pr(
+            merged = merge_pr(
                 self.paths, task, pr_status, runner=self.pr_runner,
                 target=target,
             )
-            append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
-            self._cleanup_pr_worktree(task)
+            if merged.ok:
+                append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
+                self._cleanup_pr_worktree(task)
+            else:
+                self._record_pr_waiting(task, merged.reason, status)
+            return
+        if pr_status.state == "CLOSED":
+            # A closed PR never goes green, so it is terminal. Report it once
+            # instead of polling and appending a line every tick forever.
+            append_status(
+                self.paths, task.id, MARK_PR_LOST,
+                f"PR closed without merging: state={pr_status.state}",
+            )
             return
         yolo = yolo_before
         if yolo:
@@ -479,7 +501,7 @@ class Watcher:
                 append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
                 self._cleanup_pr_worktree(task)
             else:
-                append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+                self._record_pr_waiting(task, merged.reason, status)
         else:
             # Manual PR: report what the poll saw once, but never merge. Recording
             # PR_POLLED makes it the last marker, so later ticks do not poll again.

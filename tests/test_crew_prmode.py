@@ -465,6 +465,7 @@ def test_open_pr_with_empty_output_records_nothing(tmp_path: Path) -> None:
     })
     result = open_pr(paths, task, policy, runner=fake)
     assert result.ok is False
+    assert result.degraded is True
     assert "no PR url" in result.reason
     meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
     assert "pr_url" not in meta and "pr_state" not in meta

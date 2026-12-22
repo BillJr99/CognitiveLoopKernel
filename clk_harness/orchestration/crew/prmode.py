@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 from ...config import Paths, save_json
 from ...log import get_logger
 from .modes import ShipPolicy
-from .state import META_FILE, task_dir
+from .state import META_FILE, append_status, task_dir
 
 logger = get_logger(__name__)
 
@@ -37,6 +37,10 @@ MARK_PR_DEGRADED = "PR_DEGRADED"
 MARK_PR_LOST = "PR_LOST"
 MARK_PR_SKIPPED = "PR_SKIPPED"
 MARK_PR_MERGED = "PR_MERGED"
+#: A PR whose checks are not green yet; recorded once while the watcher waits.
+MARK_PR_WAITING = "PR_WAITING"
+#: A crewmate's title/body file that exists but could not be read, so the generated text was used.
+MARK_PR_TEXT_FALLBACK = "PR_TEXT_FALLBACK"
 
 #: A command runner: argv plus an optional working directory.
 Runner = Callable[..., "CommandResult"]
@@ -94,19 +98,34 @@ def _pr_text(paths: Paths, task: Any, policy: ShipPolicy) -> tuple[str, str]:
     if not policy.pr_manual:
         return default_title, default_body
     directory = task_dir(paths, task.id)
-    title = _read_override(directory / PR_TITLE_FILE, default_title)
-    body = _read_override(directory / PR_BODY_FILE, default_body)
+
+    def note(path: Path, exc: OSError) -> None:
+        append_status(paths, task.id, MARK_PR_TEXT_FALLBACK, f"{path.name}: {exc}")
+
+    title = _read_override(directory / PR_TITLE_FILE, default_title, note=note)
+    body = _read_override(directory / PR_BODY_FILE, default_body, note=note)
     return title, body
 
 
-def _read_override(path: Path, default: str) -> str:
-    """A crewmate's override file, stripped; the default when it is absent or blank."""
+def _read_override(
+    path: Path,
+    default: str,
+    *,
+    note: Optional[Callable[[Path, OSError], None]] = None,
+) -> str:
+    """A crewmate's override file, stripped; the default when it is absent or blank.
+
+    A file that exists but cannot be read is reported through ``note`` (a status
+    line) as well as the log, so the fallback to the generated text is visible.
+    """
     try:
         text = path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return default
     except OSError as exc:
         logger.warning("crew: cannot read %s: %s", path, exc)
+        if note is not None:
+            note(path, exc)
         return default
     return text or default
 
@@ -193,14 +212,17 @@ def open_pr(
     except (FileNotFoundError, OSError) as exc:
         return PrResult(ok=False, degraded=True, reason=f"gh pr create failed: {exc}")
     if created.returncode != 0:
+        # The branch is already on the remote, so a PR that could not be opened
+        # leaves the slice unresolved. Degrade to the local merge rather than
+        # orphaning the work.
         return PrResult(
-            ok=False, degraded=False,
+            ok=False, degraded=True,
             reason=f"gh pr create failed: {created.stderr.strip() or created.stdout.strip()}",
         )
     url = created.stdout.strip().splitlines()[-1].strip() if created.stdout.strip() else ""
     if not url:
         return PrResult(
-            ok=False, degraded=False,
+            ok=False, degraded=True,
             reason="gh pr create returned no PR url; nothing recorded",
         )
     _record_pr(paths, task, url, state="open", pr_yolo=policy.yolo)
