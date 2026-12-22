@@ -131,6 +131,62 @@ def max_parallel(clk_cfg: Optional[Dict[str, Any]]) -> int:
         logger.warning("crew: bad max_parallel %r, using %d", block.get("max_parallel"), DEFAULT_MAX_PARALLEL)
         return DEFAULT_MAX_PARALLEL
 
+def _slots_dir(paths: Paths) -> Path:
+    d = crew_dir(paths) / "slots"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def reserve_slot(paths: Paths, name: str, *, max_parallel: int = DEFAULT_MAX_PARALLEL) -> bool:
+    """Atomically reserve one concurrent slot across processes.
+
+    Uses marker files under ``.clk/state/crew/slots/`` guarded by one flock so
+    independent callers cannot take the same last slot.
+    """
+    slots = _slots_dir(paths)
+    limit = max(1, int(max_parallel))
+    lock_path = slots / ".lock"
+    lock_path.touch(exist_ok=True)
+    import fcntl
+    import os as _os
+
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            existing = sorted(p for p in slots.iterdir() if p.is_file() and p.name != ".lock")
+            mine = slots / name
+            if mine.exists():
+                return True
+            if len(existing) >= limit:
+                return False
+            fd = _os.open(str(mine), _os.O_CREAT | _os.O_EXCL | _os.O_WRONLY)
+            with _os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(name)
+            return True
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def release_slot(paths: Paths, name: str) -> None:
+    """Release a reserved slot (no-op if absent)."""
+    slots = crew_dir(paths) / "slots"
+    if not slots.exists():
+        return
+    lock_path = slots / ".lock"
+    lock_path.touch(exist_ok=True)
+    import fcntl
+
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                (slots / name).unlink()
+            except FileNotFoundError:
+                pass
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 
 class CapGate:
     """A semaphore cap for concurrent crew worktrees."""

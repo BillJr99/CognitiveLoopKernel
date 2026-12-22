@@ -833,8 +833,8 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         print(f"overnight: {exc}", file=sys.stderr)
         return 2
 
-    if getattr(args, "worktree", False) or getattr(args, "push", False):
-        print("overnight: --worktree and --push are not supported yet", file=sys.stderr)
+    if getattr(args, "push", False):
+        print("overnight: --push is not supported yet", file=sys.stderr)
         return 2
 
     existing_run_id = str(getattr(args, "run_id", None) or "").strip()
@@ -847,13 +847,29 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         log_path = paths.logs / f"overnight-{run_name}.log"
         try:
             def _launch_docker() -> object:
-                return sandbox_launcher.launch_background(
-                    sandbox_launcher.docker_runner_background,
-                    cfg,
-                    str(paths.root),
-                    argv=argv,
-                    log_path=str(log_path),
+                from .orchestration.overnight import register_overnight_crew_task, release_overnight_crew_task
+                admitted = register_overnight_crew_task(
+                    paths,
+                    run_name=run_name,
+                    objective=objective,
+                    branch=resume or f"overnight/{run_name}",
+                    worktree=str(getattr(args, "worktree_path", "") or "") if getattr(args, "worktree", False) else "",
                 )
+                if admitted is None:
+                    raise OvernightAlreadyRunningError(
+                        f"overnight run {run_name!r} refused: crew cap full"
+                    )
+                try:
+                    return sandbox_launcher.launch_background(
+                        sandbox_launcher.docker_runner_background,
+                        cfg,
+                        str(paths.root),
+                        argv=argv,
+                        log_path=str(log_path),
+                    )
+                except Exception:
+                    release_overnight_crew_task(paths, run_name)
+                    raise
 
             handle = run_serialized_start(paths, run_name, run_id, _launch_docker)
             log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)

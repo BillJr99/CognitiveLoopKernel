@@ -87,3 +87,30 @@ def test_invalid_crew_destination_is_ignored(tmp_path: Path, monkeypatch: pytest
     assert result.status == "complete"
     assert not (outside / "DONE").exists()
     assert not (paths.state / "crew").exists()
+
+def test_two_overnight_runs_parallel_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two different overnight names contend for one slot; only one admitted, then slot frees."""
+    from clk_harness.orchestration.crew.worktrees import release_slot, reserve_slot
+
+    paths = Paths(tmp_path)
+    (paths.state / "overnight" / "a").mkdir(parents=True, exist_ok=True)
+    (paths.state / "overnight" / "b").mkdir(parents=True, exist_ok=True)
+
+    assert reserve_slot(paths, "a", max_parallel=1) is True
+    assert reserve_slot(paths, "b", max_parallel=1) is False
+    release_slot(paths, "a")
+    assert reserve_slot(paths, "b", max_parallel=1) is True
+    release_slot(paths, "b")
+
+
+def test_bearings_lists_overnight_runs(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.digest import bearings
+    from clk_harness.orchestration.crew.state import create_task
+
+    paths = Paths(tmp_path)
+    create_task(paths, "nightly-1", title="nightly overnight", shape="overnight", branch="overnight/nightly-1")
+    b = bearings(paths)
+    fleet_ids = [item["id"] for item in b.fleet]
+    assert "nightly-1" in fleet_ids
+    overnight = [item for item in b.fleet if item["id"] == "nightly-1"][0]
+    assert overnight["shape"] == "overnight"

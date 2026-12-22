@@ -389,29 +389,90 @@ def load_end_state(paths: Paths, run_name: str) -> Optional[Dict[str, Any]]:
     return raw if isinstance(raw, dict) else None
 
 
-def assigned_crew_task(paths: Paths) -> Optional[Tuple[str, Path]]:
-    """Return ``(task_id, dir)`` when ``CLK_CREW_DIR`` names the task's own folder.
+def assigned_crew_task(paths: Paths, run_name: str = "") -> Optional[Tuple[str, Path]]:
+    """Return ``(task_id, dir)`` when this run is assigned to a crew task.
 
-    The launcher contract sets ``CLK_TASK_ID`` and ``CLK_CREW_DIR`` together;
-    the directory must match the registry's folder for that id, so a stray
-    value can never make the run write a marker somewhere arbitrary.
+    Primary contract: ``CLK_TASK_ID`` and ``CLK_CREW_DIR`` name the task's own
+    folder. Fallback: an overnight crew task registered as ``overnight-<run_name>``.
     """
     task_id = os.environ.get("CLK_TASK_ID", "").strip()
     raw_dir = os.environ.get("CLK_CREW_DIR", "").strip()
-    if not task_id or not raw_dir:
+    if task_id and raw_dir:
+        try:
+            expected = task_dir(paths, task_id).resolve()
+            target = Path(raw_dir).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if target != expected or not target.is_dir():
+            logger.warning(
+                "overnight: CLK_CREW_DIR does not match task %s; skipping crew marker",
+                task_id,
+            )
+            return None
+        return task_id, target
+    if run_name:
+        candidate = f"overnight-{run_name}"
+        try:
+            target = task_dir(paths, candidate).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if target.is_dir():
+            return candidate, target
+    return None
+
+
+def register_overnight_crew_task(
+    paths: Paths,
+    *,
+    run_name: str,
+    objective: str,
+    branch: Optional[str],
+    worktree: Optional[str],
+) -> Optional[str]:
+    """Register an overnight run as a crew task and reserve one slot.
+
+    Returns the task id when admitted, or None when the crew cap is full.
+    Idempotent for an already-registered run name.
+    """
+    from .crew.state import append_status, create_task
+    from .crew.state import task_dir as crew_task_dir
+    from .crew.worktrees import max_parallel as crew_max_parallel
+    from .crew.worktrees import reserve_slot
+
+    task_id = f"overnight-{run_name}"
+    if crew_task_dir(paths, task_id).is_dir():
+        reserve_slot(paths, task_id, max_parallel=crew_max_parallel(_load_clk_cfg(paths)))
+        return task_id
+    max_p = crew_max_parallel(_load_clk_cfg(paths))
+    if not reserve_slot(paths, task_id, max_parallel=max_p):
         return None
+    branch_name = branch or f"overnight/{run_name}"
+    create_task(
+        paths,
+        task_id,
+        title=(objective or f"overnight {run_name}").strip()[:120],
+        shape="overnight",
+        branch=branch_name,
+        worktree=worktree or "",
+        profile="overnight",
+    )
+    append_status(paths, task_id, "CREATED", f"overnight run {run_name}")
+    return task_id
+
+
+def release_overnight_crew_task(paths: Paths, run_name: str) -> None:
+    from .crew.worktrees import release_slot
+
+    release_slot(paths, f"overnight-{run_name}")
+
+
+def _load_clk_cfg(paths: Paths) -> Dict[str, Any]:
     try:
-        expected = task_dir(paths, task_id).resolve()
-        target = Path(raw_dir).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if target != expected or not target.is_dir():
-        logger.warning(
-            "overnight: CLK_CREW_DIR does not match task %s; skipping crew marker",
-            task_id,
-        )
-        return None
-    return task_id, target
+        from ..config import load_clk_config
+
+        return load_clk_config(paths)
+    except Exception:
+        return {}
 
 
 class OvernightRun:
@@ -635,6 +696,10 @@ class OvernightRun:
         }
         (self._dir / END_STATE_FILE).write_text(json.dumps(end, indent=2) + "\n", encoding="utf-8")
         self._publish_crew_marker(status, reason)
+        try:
+            release_overnight_crew_task(self.paths, self.config.run_name)
+        except Exception:
+            pass
 
     def _publish_crew_marker(self, status: str, reason: str) -> None:
         """Report the finished run to its crew task, when one is assigned."""

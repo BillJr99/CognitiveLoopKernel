@@ -174,8 +174,8 @@ async def start_overnight(
     """Launch an overnight run via ``sandbox_launcher`` so the container rule applies."""
     paths = _require_workspace(workspace_id)
     run_name = _validate_run_name(req.run_name)
-    if req.worktree or req.push:
-        raise HTTPException(status_code=400, detail="--worktree and --push are not supported yet")
+    if req.push:
+        raise HTTPException(status_code=400, detail="--push is not supported yet")
     if not req.objective.strip() and not req.resume:
         raise HTTPException(status_code=400, detail="objective or resume branch is required")
     cfg = load_clk_config(paths)
@@ -184,18 +184,31 @@ async def start_overnight(
     if not sandbox.in_container() and not req.allow_unsandboxed:
         try:
             log_path = paths.logs / f"overnight-{run_name}.log"
-            run_serialized_start(
-                paths,
-                run_name,
-                run_id,
-                lambda: sandbox_launcher.launch_background(
-                    sandbox_launcher.docker_runner_background,
-                    cfg,
-                    str(paths.root),
-                    argv=argv,
-                    log_path=str(log_path),
-                ),
-            )
+
+            def _launch() -> object:
+                from ..orchestration.overnight import register_overnight_crew_task, release_overnight_crew_task
+                admitted = register_overnight_crew_task(
+                    paths,
+                    run_name=run_name,
+                    objective=req.objective.strip(),
+                    branch=req.resume or f"overnight/{run_name}",
+                    worktree="",
+                )
+                if admitted is None:
+                    raise OvernightAlreadyRunningError(f"overnight run {run_name!r} refused: crew cap full")
+                try:
+                    return sandbox_launcher.launch_background(
+                        sandbox_launcher.docker_runner_background,
+                        cfg,
+                        str(paths.root),
+                        argv=argv,
+                        log_path=str(log_path),
+                    )
+                except Exception:
+                    release_overnight_crew_task(paths, run_name)
+                    raise
+
+            run_serialized_start(paths, run_name, run_id, _launch)
             log_event(
                 paths,
                 "overnight_started",
