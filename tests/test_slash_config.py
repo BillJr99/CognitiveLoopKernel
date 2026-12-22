@@ -270,3 +270,17 @@ def test_mcp_add_and_remove_update_the_nested_yaml_block(worker: Worker) -> None
     servers = load_servers(worker.paths.root, _cfg(worker))
     assert "fs" not in servers
     assert servers["old"] == {"command": "x"}
+
+
+def test_mcp_add_refuses_a_literal_secret_in_any_server_field(worker: Worker) -> None:
+    """A pasted key under any server field is refused before .mcp.json is written."""
+    store = worker.paths.root / ".mcp.json"
+    store.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    secret = "sk-ant-secretvalue123"
+    worker._do_mcp(["add", "bad", "command=npx", f"apiKey=Bearer {secret}"])
+    text = store.read_text(encoding="utf-8")
+    assert secret not in text, "a key-like value was written"
+    assert "bad" not in text
+    logged = "\n".join(line.text for line in worker.state.log)
+    assert "refused" in logged
+    assert secret not in logged
