@@ -31,6 +31,7 @@ from .prmode import (
     MARK_PR_MERGED,
     MARK_PR_OPENED,
     MARK_PR_WAITING,
+    _pr_lock,
     _recorded_pr_url,
     merge_pr,
     poll_pr,
@@ -472,17 +473,6 @@ class Watcher:
             # The view failed (gh missing or rejected); the poll is retryable, so
             # do not spend the one manual report on it.
             return
-        if pr_status.merged or pr_status.state == "MERGED":
-            merged = merge_pr(
-                self.paths, task, pr_status, runner=self.pr_runner,
-                target=target,
-            )
-            if merged.ok:
-                append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
-                self._cleanup_pr_worktree(task)
-            else:
-                self._record_pr_waiting(task, merged.reason, status)
-            return
         if pr_status.state == "CLOSED":
             # A closed PR never goes green, so it is terminal. Report it once
             # instead of polling and appending a line every tick forever.
@@ -491,17 +481,19 @@ class Watcher:
                 f"PR closed without merging: state={pr_status.state}",
             )
             return
-        yolo = yolo_before
-        if yolo:
+        if yolo_before or pr_status.merged or pr_status.state == "MERGED":
             merged = merge_pr(
                 self.paths, task, pr_status, runner=self.pr_runner,
                 target=target,
             )
-            if merged.ok:
-                append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
-                self._cleanup_pr_worktree(task)
-            else:
-                self._record_pr_waiting(task, merged.reason, status)
+            with _pr_lock(self.paths, task):
+                if _recorded_pr_url(self.paths, task) != target:
+                    return
+                if merged.ok:
+                    append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
+                    self._cleanup_pr_worktree(task)
+                else:
+                    self._record_pr_waiting(task, merged.reason, status)
         else:
             # Manual PR: report what the poll saw once, but never merge. Recording
             # PR_POLLED makes it the last marker, so later ticks do not poll again.

@@ -190,6 +190,11 @@ records `PR_LOST`. Without `yolo` it opens the PR and stops at `pr-open`. A
 missing `gh` binary, a repo with no `origin` remote, or a `gh pr create` that
 fails after the push degrades to the normal local merge with a `PR_DEGRADED`
 line, so the slice still lands on the machine.
+
+The watcher retries a view if GitHub omits the PR state or returns an unknown
+state. If the task switches to another PR while a merge runs, the old result
+leaves the new PR’s status and worktree intact.
+
 ## Prompt startup
 
 Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks

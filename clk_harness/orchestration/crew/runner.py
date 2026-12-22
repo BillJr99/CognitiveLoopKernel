@@ -31,6 +31,8 @@ from .prmode import (
     MARK_PR_MERGED,
     MARK_PR_OPENED,
     MARK_PR_SKIPPED,
+    _pr_lock,
+    _recorded_pr_url,
     merge_pr,
     open_pr,
     poll_pr,
@@ -346,15 +348,20 @@ class CrewRunner:
         logger.info("crew: opened PR for %s: %s", task.id, result.url)
         if not policy.yolo:
             return RESULT_PR_OPEN
-        status = poll_pr(self.paths, task)
+        status = poll_pr(self.paths, task, target=result.url)
+        if _recorded_pr_url(self.paths, task) != result.url:
+            return RESULT_PR_OPEN
         merged = merge_pr(self.paths, task, status)
-        if merged.ok:
-            append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
-            self._cleanup_merged_slice(task)
-            return "merged"
-        append_status(self.paths, task.id, "PR_WAITING", merged.reason)
-        logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
-        return "pr-waiting"
+        with _pr_lock(self.paths, task):
+            if _recorded_pr_url(self.paths, task) != result.url:
+                return RESULT_PR_OPEN
+            if merged.ok:
+                append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
+                self._cleanup_merged_slice(task)
+                return "merged"
+            append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+            logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
+            return "pr-waiting"
 
     def _merge_local(self, task: Any) -> Any:
         """Merge one finished slice locally; a conflict gets one repair, then the serial fallback."""

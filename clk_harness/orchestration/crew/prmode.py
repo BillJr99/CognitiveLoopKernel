@@ -11,11 +11,13 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
 from ...config import Paths, save_json
 from ...log import get_logger
@@ -130,6 +132,16 @@ def _read_override(
     return text or default
 
 
+@contextmanager
+def _pr_lock(paths: Paths, task: Any) -> Iterator[None]:
+    """Serialize PR updates across processes, even when save_json replaces meta.json."""
+    directory = task_dir(paths, task.id)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".pr.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def _record_pr(
     paths: Paths,
     task: Any,
@@ -137,25 +149,29 @@ def _record_pr(
     *,
     state: str = "open",
     pr_yolo: Optional[bool] = None,
-) -> None:
+) -> bool:
     """Store the PR url/state on the task's ``meta.json`` so a later tick can find it.
 
     ``pr_yolo`` records the merge policy that was in force when the PR opened, so
     a later tick does not have to re-read the project config.
     """
-    path = task_dir(paths, task.id) / META_FILE
-    try:
-        raw: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
-    raw["pr_url"] = url
-    raw["pr_state"] = state
-    if pr_yolo is not None:
-        raw["pr_yolo"] = bool(pr_yolo)
-    save_json(path, raw)
+    with _pr_lock(paths, task):
+        path = task_dir(paths, task.id) / META_FILE
+        try:
+            raw: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        if state == "merged" and raw.get("pr_url") not in (None, "", url):
+            return False
+        raw["pr_url"] = url
+        raw["pr_state"] = state
+        if pr_yolo is not None:
+            raw["pr_yolo"] = bool(pr_yolo)
+        save_json(path, raw)
     logger.info("crew: recorded PR url for %s: %s", task.id, url)
+    return True
 
 
 def open_pr(
@@ -272,6 +288,8 @@ def poll_pr(
     if not isinstance(payload, dict):
         return PrStatus(available=False)
     state = str(payload.get("state") or "")
+    if state not in {"OPEN", "CLOSED", "MERGED"}:
+        return PrStatus(available=False)
     merge_state = str(payload.get("mergeStateStatus") or "")
     return PrStatus(
         state=state,
@@ -319,7 +337,8 @@ def merge_pr(
                 ok=False, degraded=False,
                 reason=f"PR status was read from {status.target}, not {url}; refusing to merge",
             )
-        _record_pr(paths, task, url, state="merged")
+        if not _record_pr(paths, task, url, state="merged"):
+            return PrResult(ok=False, degraded=False, reason="tracked PR changed")
         return PrResult(ok=True, degraded=False, reason="already merged")
     if status.state != "OPEN" or status.merge_state != "CLEAN":
         return PrResult(
@@ -356,5 +375,6 @@ def merge_pr(
             ok=False, degraded=False,
             reason=f"gh pr merge failed: {merged.stderr.strip() or merged.stdout.strip()}",
         )
-    _record_pr(paths, task, url, state="merged")
+    if not _record_pr(paths, task, url, state="merged"):
+        return PrResult(ok=False, degraded=False, reason="tracked PR changed")
     return PrResult(ok=True, degraded=False, reason="merged")
