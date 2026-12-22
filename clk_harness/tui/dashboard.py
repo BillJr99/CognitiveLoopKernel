@@ -163,6 +163,9 @@ class DashboardState:
         # Count of local commits ahead of origin (refreshed lazily by
         # the worker after each successful agent commit).
         self.github_ahead: int = 0
+        # Crew wakes from the wake queue, shown as the dashboard Crew line.
+        self.crew_running: int = 0
+        self.crew_blocked: int = 0
 
     # ----- mutators (locked) --------------------------------------------
 
@@ -563,6 +566,12 @@ class DashboardState:
         with self.lock:
             return self.stop_requested
 
+    def set_crew(self, running: int, blocked: int) -> None:
+        """Update the Crew line counts (running / blocked wakes)."""
+        with self.lock:
+            self.crew_running = int(running)
+            self.crew_blocked = int(blocked)
+
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
             return {
@@ -576,6 +585,8 @@ class DashboardState:
                 "input_buffer": self.input_buffer,
                 "input_cursor": self.input_cursor,
                 "conversation": list(self.conversation),
+                "crew_running": self.crew_running,
+                "crew_blocked": self.crew_blocked,
             }
 
 

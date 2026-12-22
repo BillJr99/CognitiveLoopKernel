@@ -172,6 +172,11 @@ the bot replies with a task ID.
 | `/idea <text>` | Capture an idea |
 | `/cancel [task_id]` | Cancel a running task (latest if omitted) |
 | `/tail [N]` | Print the last N lines of `activity.jsonl` (default 20) |
+| `/ahoy` | Crew recap since your last message plus open decisions |
+| `/bearings [file]` | Four-section crew digest (Fleet / Needs you / Recently done / Next); `file` writes it to state |
+| `/quiet [off]` | Suppress routine crew wakes in chat |
+| `/afk [off]` | Route escalations to Telegram/log while away |
+| `/crew` | List crew tasks: state, backend, branch, PR |
 | `/subscribe` | Receive live event pushes in this chat |
 | `/unsubscribe` | Stop receiving live event pushes |
 | `/workspace <id>` | Set the default workspace for this chat |

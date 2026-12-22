@@ -25,9 +25,10 @@ import time
 from pathlib import Path
 from typing import Any, Optional, Set
 
+from ...config import Paths
 from .auth import is_allowed, load_allowlist
 from .clk_client import CLKClient, default_base_url
-from .formatters import TELEGRAM_MAX, chunk, code_block, format_overnight_summary, redact_token, tail
+from .formatters import TELEGRAM_MAX, chunk, code_block, format_bearings, format_overnight_summary, redact_token, tail
 from .streamer import Coalescer, format_event, interesting_events
 
 log = logging.getLogger("clk.telegram")
@@ -63,6 +64,11 @@ CLK Telegram bot commands:
   /idea <text>          - capture an idea
   /cancel [task_id]     - cancel a running task (latest if omitted)
   /tail [N]             - last N activity-log events (default 20)
+  /ahoy                 - crew recap since your last message plus open decisions
+  /bearings [file]      - four-section crew digest (Fleet / Needs you / Recently done / Next)
+  /quiet [off]          - suppress routine crew wakes in chat
+  /afk [off]            - route escalations to Telegram/log while away
+  /crew                 - list crew tasks: state, backend, branch, PR
   /subscribe            - start receiving live event pushes here
   /unsubscribe          - stop pushes
   /workspace <id>       - set default workspace for this chat
@@ -350,6 +356,89 @@ async def cmd_tail(update, context) -> None:  # pragma: no cover
     await _reply(update, text, token=state.token)
 
 
+async def cmd_ahoy(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = _crew_paths(state, update.effective_chat.id)
+    if paths is None:
+        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
+        return
+    from ...orchestration.crew.digest import ahoy
+
+    await _reply(update, code_block(ahoy(paths).text.rstrip()), token=state.token)
+
+
+async def cmd_bearings(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = _crew_paths(state, update.effective_chat.id)
+    if paths is None:
+        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
+        return
+    from ...orchestration.crew.digest import bearings, write_bearings_file
+
+    arg = context.args[0] if context.args else ""
+    if arg == "file":
+        path = write_bearings_file(paths)
+        await _reply(update, f"Bearings written to `{path}`.", token=state.token)
+    elif arg:
+        await _reply(update, "Usage: /bearings [file]", token=state.token)
+    else:
+        text = format_bearings(bearings(paths), token=state.token)
+        await _reply(update, text, token=state.token)
+
+
+async def cmd_quiet(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = _crew_paths(state, update.effective_chat.id)
+    if paths is None:
+        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
+        return
+    from ...orchestration.crew.digest import set_mode
+
+    arg = (context.args[0] if context.args else "").lower()
+    if arg not in ("", "on", "off"):
+        await _reply(update, "Usage: /quiet [off]", token=state.token)
+        return
+    mode = set_mode(paths, quiet=arg != "off")
+    await _reply(update, f"quiet={'on' if mode.quiet else 'off'}", token=state.token)
+
+
+async def cmd_afk(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = _crew_paths(state, update.effective_chat.id)
+    if paths is None:
+        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
+        return
+    from ...orchestration.crew.digest import set_mode
+
+    arg = (context.args[0] if context.args else "").lower()
+    if arg not in ("", "on", "off"):
+        await _reply(update, "Usage: /afk [off]", token=state.token)
+        return
+    mode = set_mode(paths, afk=arg != "off")
+    await _reply(update, f"afk={'on' if mode.afk else 'off'}", token=state.token)
+
+
+async def cmd_crew(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = _crew_paths(state, update.effective_chat.id)
+    if paths is None:
+        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
+        return
+    from ...orchestration.crew.digest import bearings
+
+    fleet = bearings(paths).fleet
+    if not fleet:
+        await _reply(update, "crew: no tasks", token=state.token)
+        return
+    lines = [f"crew: {len(fleet)} task(s)"]
+    for entry in fleet:
+        lines.append(
+            f"- {entry['id']} {entry['title']} [{entry['status']}] "
+            f"backend={entry['backend']} branch={entry['branch']}"
+        )
+    await _reply(update, code_block("\n".join(lines)), token=state.token)
+
+
 async def cmd_subscribe(update, context) -> None:  # pragma: no cover
     state = _state(context)
     state.subscribers.add(update.effective_chat.id)
@@ -415,6 +504,68 @@ async def _push_loop(application, state: BotState) -> None:  # pragma: no cover
                 log.warning("send_message to %s failed: %s", chat_id, exc)
 
 
+def _format_wake(item: Dict[str, Any]) -> str:
+    """One wake-queue event as a short chat line."""
+    kind = str(item.get("kind") or item.get("classification") or "wake")
+    task = str(item.get("task_id") or item.get("task") or "?")
+    message = str(item.get("message") or "")
+    head = f"Crew {kind}: {task}"
+    return f"{head}\n{message}" if message else head
+
+
+async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no cover
+    """Push crew wakes (including wedge alarms) to subscribers while afk."""
+    root = _workspace_root(state.workspace)
+    if root is None:
+        return
+    queue = root / ".clk" / "state" / "crew" / "wake_queue.jsonl"
+    seen: Set[str] = set()
+    try:
+        if queue.exists():
+            for line in queue.read_text(encoding="utf-8").splitlines():
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    seen.add(str(item.get("id") or item.get("event_id") or ""))
+    except OSError:
+        pass
+    while True:
+        await asyncio.sleep(2.0)
+        try:
+            paths = Paths(root=root)
+            from ...orchestration.crew.digest import get_mode
+
+            if not get_mode(paths).afk:
+                continue
+            if not queue.exists():
+                continue
+            lines = queue.read_text(encoding="utf-8").splitlines()
+        except Exception as exc:  # noqa: BLE001 - a bad read must not kill the pusher
+            log.warning("crew wake push read failed: %s", exc)
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            event_id = str(item.get("id") or item.get("event_id") or "")
+            if not event_id or event_id in seen:
+                continue
+            seen.add(event_id)
+            body = redact_token(_format_wake(item), state.token)
+            for chat_id in list(state.subscribers):
+                try:
+                    await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
+                except Exception as exc:
+                    log.warning("send_message to %s failed: %s", chat_id, exc)
+
+
 # ---------------------------------------------------------------------------
 # App construction
 # ---------------------------------------------------------------------------
@@ -429,6 +580,20 @@ def _activity_log_path(workspace: Optional[str]) -> Optional[Path]:
         candidate = workspaces_dir / workspace / ".clk" / "logs" / "activity.jsonl"
         return candidate
     return None
+
+
+def _workspace_root(workspace: Optional[str]) -> Optional[Path]:
+    """The project root for a workspace id, when it exists on this host."""
+    if not workspace:
+        return None
+    root = Path(os.environ.get("CLK_WORKSPACES_DIR", "/workspaces")) / workspace
+    return root if root.is_dir() else None
+
+
+def _crew_paths(state: "BotState", chat_id: int) -> Optional[Paths]:
+    """Paths for the chat's workspace, or ``None`` when it is not set/missing."""
+    root = _workspace_root(state.workspace_for(chat_id))
+    return Paths(root=root) if root is not None else None
 
 
 def build_application(
@@ -454,6 +619,11 @@ def build_application(
     app.add_handler(CommandHandler("idea", cmd_idea, filters=allow_filter))
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=allow_filter))
     app.add_handler(CommandHandler("tail", cmd_tail, filters=allow_filter))
+    app.add_handler(CommandHandler("ahoy", cmd_ahoy, filters=allow_filter))
+    app.add_handler(CommandHandler("bearings", cmd_bearings, filters=allow_filter))
+    app.add_handler(CommandHandler("quiet", cmd_quiet, filters=allow_filter))
+    app.add_handler(CommandHandler("afk", cmd_afk, filters=allow_filter))
+    app.add_handler(CommandHandler("crew", cmd_crew, filters=allow_filter))
     app.add_handler(CommandHandler("subscribe", cmd_subscribe, filters=allow_filter))
     app.add_handler(CommandHandler("unsubscribe", cmd_unsubscribe, filters=allow_filter))
     app.add_handler(CommandHandler("workspace", cmd_workspace, filters=allow_filter))
@@ -485,12 +655,14 @@ async def run_bot(
         await app.initialize()
         await app.start()
         push_task = asyncio.create_task(_push_loop(app, state))
+        crew_task = asyncio.create_task(_push_crew_wakes(app, state))
         try:
             await app.updater.start_polling()
             # Block forever; the polling task keeps running.
             await asyncio.Event().wait()
         finally:
             push_task.cancel()
+            crew_task.cancel()
             await app.updater.stop()
             await app.stop()
             await app.shutdown()

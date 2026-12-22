@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, List, Mapping, Optional
 
+from ...orchestration.crew.digest import Bearings
+
 TELEGRAM_MAX = 4096
 _TOKEN_RE = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b")
 
@@ -65,6 +67,35 @@ def tail(lines: Iterable[str], n: int) -> List[str]:
         if len(buf) > n:
             buf.pop(0)
     return buf
+
+
+def format_bearings(bearings: Bearings, *, token: Optional[str] = None) -> str:
+    """Format a crew bearings digest for Telegram chat.
+
+    The four sections Fleet, Needs you, Recently done and Next, one task per
+    line.
+    """
+    lines = ["Crew bearings", ""]
+    lines.append("Fleet:")
+    for entry in bearings.fleet:
+        lines.append(
+            f"- {entry['id']} {entry['title']} "
+            f"[{entry['shape']}/{entry['status']}] "
+            f"backend={entry['backend']} branch={entry['branch']}"
+        )
+    lines.append("")
+    lines.append("Needs you:")
+    for entry in bearings.needs_you:
+        lines.append(f"- {entry['id']}: {entry['reason']}")
+    lines.append("")
+    lines.append("Recently done:")
+    for entry in bearings.recently_done:
+        lines.append(f"- {entry['id']}: {entry['summary']} ({entry['at']})")
+    lines.append("")
+    lines.append("Next:")
+    for entry in bearings.next:
+        lines.append(f"- {entry['id']}: {entry['title']}")
+    return redact_token("\n".join(lines), token)
 
 
 def format_overnight_summary(
