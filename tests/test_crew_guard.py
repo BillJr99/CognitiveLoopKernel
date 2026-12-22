@@ -187,6 +187,7 @@ def test_interrupted_budget_replace_preserves_previous_count(tmp_path, monkeypat
 
 def test_resuming_granted_mission_cannot_demote_it(tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     from clk_harness.orchestration import mission
 
     paths = Paths(tmp_path)

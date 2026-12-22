@@ -277,8 +277,10 @@ class MissionRunner:
         save_plan(self.paths, plan)
 
         total = plan.total_cycles_used
+        completed = False
         for _outer in range(self.max_phases):
             if self._mission_complete(plan):
+                completed = True
                 break
             phase = plan.next_pending()
             if phase is None:
@@ -358,7 +360,7 @@ class MissionRunner:
         # Final attempt: if every phase is done, run the done-gate once.
         # The guard runs first so a blocked stop never writes done_granted.md,
         # and a mission that is already complete is never demoted.
-        if self._mission_complete(plan):
+        if completed:
             plan.status = "done"
         elif not self._turn_end_guard(plan):
             plan.status = "stalled"
