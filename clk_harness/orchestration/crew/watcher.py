@@ -37,6 +37,7 @@ from .state import (
     task_dir,
 )
 from .state import reconcile as reconcile_tasks
+from .wedge import Runner, WedgeLadder, file_age, worktree_age
 
 logger = get_logger(__name__)
 
@@ -245,6 +246,8 @@ class Watcher:
         config: Optional[Dict[str, Any]] = None,
         pr_runner: Any = None,
         pr_yolo: bool = False,
+        runner: Optional[Runner] = None,
+        wedge: Optional[WedgeLadder] = None,
     ) -> None:
         self.paths = paths
         self.backend = backend
@@ -254,6 +257,7 @@ class Watcher:
             self.clk_cfg: Dict[str, Any] = dict(config if config is not None else load_clk_config(paths))
         except Exception:  # noqa: BLE001 - watcher must not fail on a bad config
             self.clk_cfg = {}
+        self.wedge = wedge if wedge is not None else WedgeLadder(paths, config=config, now=now, runner=runner)
         crew = _crew_config(paths, config)
         self.poll_s = _positive(poll_s if poll_s is not None else crew.get("poll_s", DEFAULT_POLL_S), DEFAULT_POLL_S)
         self.heartbeat_s = _positive(
@@ -360,6 +364,45 @@ class Watcher:
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
                 handle.flush()
+
+    def _wedge_event(
+        self, task: CrewTask, heartbeat_age: Optional[float]
+    ) -> Optional[Dict[str, Any]]:
+        """Escalate a stale task through the wedge ladder.
+
+        The ladder owns the count, the terminal mark and the alarm; this only
+        turns its result into the same durable wake shape as any other. A dead
+        task is excluded: it already gets its own dead wake.
+        """
+        handle = self._handle(task)
+        event = self.wedge.check(
+            task,
+            heartbeat_age=heartbeat_age,
+            worktree_age=worktree_age(task.worktree, self.now()),
+            output_age=file_age(handle.log, self.now()),
+        )
+        if event is None:
+            return None
+        self._event_seq += 1
+        event_id = f"{task.id}:{self._run_id}:wedge:{self._event_seq}"
+        wake: Dict[str, Any] = {
+            "id": event_id,
+            "event_id": event_id,
+            "ts": self.now(),
+            "task_id": task.id,
+            "task": task.id,
+            "title": task.title,
+            "kind": event["kind"],
+            "classification": event["kind"],
+            "state": event["kind"],
+            "actionable": True,
+            "message": event["message"],
+            "wedge_count": event["count"],
+            "terminal": event["terminal"],
+        }
+        self._append_wake(wake)
+        logger.info("watcher: wedge wake %s %s", task.id, event["kind"])
+        return wake
 
     def _message(self, task: CrewTask, classification: str, marker: Optional[MarkerRead]) -> str:
         if marker is not None and marker.reason:
@@ -495,6 +538,10 @@ class Watcher:
                 stale_s=self.stale_s,
             )
             self._classified_counts[classification] += 1
+            if classification == "stale":
+                wedge_event = self._wedge_event(task, age)
+                if wedge_event is not None:
+                    emitted.append(wedge_event)
             signature: Tuple[str, str, str, str] = (
                 classification,
                 marker.name if marker is not None else "",

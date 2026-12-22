@@ -37,6 +37,7 @@ from . import deliberation as _deliberation
 from . import done_gate as _done_gate
 from .agent import AgentRunner
 from .autoresearch_loop import AutoresearchLoop
+from .crew import guard as _crew_guard
 from .crew.runner import CrewRunner
 from .evaluator import Evaluator
 from .ralph_loop import RalphLoop
@@ -277,8 +278,10 @@ class MissionRunner:
         save_plan(self.paths, plan)
 
         total = plan.total_cycles_used
+        completed = False
         for _outer in range(self.max_phases):
             if self._mission_complete(plan):
+                completed = True
                 break
             phase = plan.next_pending()
             if phase is None:
@@ -324,6 +327,11 @@ class MissionRunner:
                     advanced = True
                     break
                 if verdict == "done":
+                    if not self._turn_end_guard(plan):
+                        # Blocked: no watcher for in-flight work, so do not
+                        # grant done (it would write done_granted.md); keep
+                        # iterating this phase.
+                        continue
                     gate = self._maybe_finish(plan, charter, eval_result)
                     tel.record_done_gate(gate)
                     if gate.passed:
@@ -351,7 +359,13 @@ class MissionRunner:
             save_plan(self.paths, plan)
 
         # Final attempt: if every phase is done, run the done-gate once.
-        if plan.status not in ("done", "stalled"):
+        # The guard runs first so a blocked stop never writes done_granted.md,
+        # and a mission that is already complete is never demoted.
+        if completed:
+            plan.status = "done"
+        elif not self._turn_end_guard(plan):
+            plan.status = "stalled"
+        elif plan.status not in ("done", "stalled"):
             if plan.all_done():
                 gate = self._maybe_finish(plan, charter, self._evaluate(dry_run)[0])
                 plan.status = "done" if gate.passed else "stalled"
@@ -375,6 +389,24 @@ class MissionRunner:
 
     def _mission_complete(self, plan: MissionPlan) -> bool:
         return (self.paths.state / "done_granted.md").exists() and plan.all_done()
+
+    def _turn_end_guard(self, plan: MissionPlan) -> bool:
+        """Block a stop while crew/overnight work is in flight with no watcher.
+
+        Returns True when the stop may proceed. When blocked, the caller must
+        not write ``done_granted.md``; the plan is left for the final section
+        to mark stalled.
+        """
+        try:
+            _crew_guard.ensure_watcher(self.paths)
+            verdict = _crew_guard.should_block_stop(self.paths)
+        except Exception as exc:  # noqa: BLE001 - the guard must not crash the loop
+            logger.warning("mission: turn-end guard failed: %s", exc)
+            return True
+        if verdict.blocked:
+            logger.warning("mission: stop blocked: %s", verdict.reason)
+            return False
+        return True
 
     def _bootstrap_plan(self, objective: str, charter, *, dry_run: bool,
                         workflow: Optional[str] = None) -> MissionPlan:

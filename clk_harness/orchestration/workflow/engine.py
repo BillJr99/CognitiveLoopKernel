@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ...budget import Budget, BudgetError, load_budget
 from ...config import Paths
 from ...git_ops import head_sha, revert_to, snapshot_rollback
 from ...log import get_logger, log_exception
@@ -39,6 +40,16 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         # When the MissionRunner drives phases, it owns the outer loop, so it
         # sets this to 1 to make each WorkflowRunner.run() a single pass.
         self.supervise_cycles_override: Optional[int] = None
+        # Slice 7: the same default caps as the loops, resumed from state. An
+        # unreadable store stops the run rather than silently restarting caps.
+        self.budget_error: Optional[str] = None
+        try:
+            self.budget: Budget = load_budget(paths.root)
+        except BudgetError as exc:
+            logger.warning("workflow: %s; refusing to run on an unusable budget store", exc)
+            self.budget = Budget.create(paths.root, config={})
+            self.budget.persist = False
+            self.budget_error = str(exc)
 
     # Per-stage retry cap for provider errors (separate from recovery_count
     # which handles unmet deps). Uses exponential backoff starting at
@@ -74,6 +85,23 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         cfg = (self.runner.clk_cfg.get("mission") or {})
         return bool(cfg.get("telemetry_stdout", True))
 
+    # -- budget helpers --------------------------------------------------
+
+    def _session_totals(self) -> tuple:
+        """Runner's session cost/token counters (0 when a fake omits them)."""
+        usd = float(getattr(self.runner, "session_usd", 0.0) or 0.0)
+        tokens = int(getattr(self.runner, "session_tokens", 0) or 0)
+        return usd, tokens
+
+    def _charge_budget(self, before: tuple, *, iterations: int = 1) -> None:
+        usd, tokens = self._session_totals()
+        self.budget.charge(
+            iterations=iterations,
+            usd=max(0.0, usd - float(before[0])),
+            tokens=max(0, tokens - int(before[1])),
+        )
+        self.budget.save()
+
     def run(self, workflow: Workflow, *, dry_run: Optional[bool] = None) -> List[StageResult]:
         """Execute the workflow, looping it under chief supervision.
 
@@ -95,6 +123,9 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
            This way no agent is ever truly "done" until the chief signals
            ACTION:done. Capped at ``DEFAULT_MAX_SUPERVISE_CYCLES``.
         """
+        if self.budget_error is not None:
+            logger.error(f"workflow {workflow.name}: {self.budget_error}; not running")
+            return []
         all_results: List[StageResult] = []
         stopped_for_provider_failure = False
         stopped_done = False
@@ -115,6 +146,12 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 logger.info(f"workflow {workflow.name}: graceful cancel requested; stopping after cycle {cycle - 1}")
                 break
 
+            reason = self.budget.exhausted()
+            if reason:
+                logger.warning(f"workflow {workflow.name}: budget exhausted ({reason}); stopping")
+                break
+            before = self._session_totals()
+
             if cycle > 1:
                 logger.info(f"workflow {workflow.name}: supervise cycle {cycle}/{self.max_supervise_cycles}")
             # Per-cycle telemetry: when the MissionRunner owns one it is set on
@@ -129,7 +166,11 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 refreshed = load_workflow(self.paths.workflows / f"{workflow.name}.yaml")
             except Exception:
                 refreshed = workflow
-            cycle_results = self._run_once(refreshed, dry_run=dry_run, cycle=cycle)
+            try:
+                cycle_results = self._run_once(refreshed, dry_run=dry_run, cycle=cycle)
+            finally:
+                # Even an early exit pays for what it dispatched.
+                self._charge_budget(before)
             all_results.extend(cycle_results)
 
             # Check for no-progress. Two signals combine:
@@ -170,9 +211,24 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 )
                 if no_progress >= self.max_consecutive_no_progress:
                     if self.stall_rescue_enabled and not rescue_attempted and not dry_run:
+                        reason = self.budget.exhausted()
+                        if reason:
+                            logger.warning(
+                                f"workflow {workflow.name}: budget exhausted ({reason}); "
+                                "not dispatching stall rescue"
+                            )
+                            break
+                        rescue_before = self._session_totals()
                         rescue_attempted = True
                         no_progress = 0
                         self._dispatch_stall_rescue(workflow, cycle, cycle_results)
+                        # The rescue's own spend counts too, even if it ends the run.
+                        self._charge_budget(rescue_before, iterations=0)
+                        if self.budget.exhausted():
+                            logger.warning(
+                                f"workflow {workflow.name}: budget exhausted after stall rescue; stopping"
+                            )
+                            break
                         if self._stop_requested(workflow):
                             logger.info(f"workflow {workflow.name}: stop granted during stall rescue")
                             stopped_done = True
@@ -230,6 +286,10 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         cycle_context = f"Supervise cycle {cycle}/{max_cycles} — {max_cycles - cycle + 1} remaining."
 
         while True:
+            reason = self.budget.exhausted()
+            if reason:
+                logger.warning(f"workflow {workflow.name}: budget exhausted ({reason}); stopping the cycle")
+                break
             # Stages not yet dispatched and not yet in completed
             pending = [s for s in stages if s.id not in dispatched and s.id not in completed]
             if not pending:
