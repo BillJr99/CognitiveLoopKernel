@@ -233,7 +233,7 @@ def in_flight(paths: Paths) -> List[str]:
         if task.status == STATUS_DEAD:
             continue
         folded = fold_status(paths, task.id)
-        if str(folded.get("status") or "") in ("DONE", "MERGED", "FAILED"):
+        if str(folded.get("status") or "") in ("DONE", "MERGED", "FAILED", "DEAD"):
             continue
         active.append(f"crew:{task.id}")
     active.extend(f"overnight:{name}" for name in _active_overnight_runs(paths))
