@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import json
+
 import pytest
 import yaml
 
@@ -94,6 +96,30 @@ def test_mcp_add_writes_block(worker: Worker) -> None:
     server = cfg["mcp"]["mcpServers"]["fs"]
     assert server["command"] == "npx"
     assert server["args"] == ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+
+def test_mcp_add_refuses_a_literal_secret(worker: Worker) -> None:
+    store = worker.paths.root / ".mcp.json"
+    store.write_text(json.dumps({"mcpServers": {"fs": {"command": "npx"}}}), encoding="utf-8")
+    secret = "sk-ant-secretvalue123"
+    worker._do_mcp(["add", "bad", "command=npx", f"env.API_KEY={secret}"])
+    text = store.read_text(encoding="utf-8")
+    assert secret not in text, "a literal value was written"
+    assert "bad" not in text
+    logged = "\n".join(line.text for line in worker.state.log)
+    assert "refused" in logged
+    # a literal key is refused too
+    worker._do_mcp(["add", "other", "command=npx", f"api_key={secret}"])
+    assert "other" not in store.read_text(encoding="utf-8")
+
+
+def test_mcp_add_keeps_an_env_var_reference(worker: Worker) -> None:
+    store = worker.paths.root / ".mcp.json"
+    store.write_text("{}", encoding="utf-8")
+    worker._do_mcp(["add", "good", "command=npx", "env.API_KEY=$MY_KEY"])
+    text = store.read_text(encoding="utf-8")
+    assert "$MY_KEY" in text
+    assert "good" in text
 
 
 def test_diff_shown(worker: Worker) -> None:
