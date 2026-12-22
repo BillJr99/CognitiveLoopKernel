@@ -350,7 +350,7 @@ def test_headless_batch_remembers_a_failure(tmp_path: Path, line: str) -> None:
 
 
 def test_headless_valid_batch_succeeds(tmp_path: Path) -> None:
-    assert commands_mod.run_headless_slash(tmp_path, ["# comment", "", "/pause", "/resume"]) == 0
+    assert commands_mod.run_headless_slash(tmp_path, ["# comment", "", "/pause", "/resume", "/stop"]) == 0
 
 
 def test_inherited_nested_servers_stay_visible_but_local_edits_stay_local(

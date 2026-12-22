@@ -61,6 +61,7 @@ from ..pricing import format_usd
 from ..user_config import (
     ConfigError,
     _check_no_literals,
+    _load_file,
     load_config,
     project_config_path,
     save_config,
@@ -145,18 +146,32 @@ def run_headless_slash(paths: Any, lines: List[str], emit: Any = print) -> int:
     worker.runner = _StubHeadlessRunner()  # type: ignore[assignment]
     worker.evaluator = Evaluator(root)
     worker._last_eval_score = 0.0
+    failed = False
     for raw in lines:
         line = (raw or "").strip()
         if not line or line.startswith("#"):
             continue
-        if not line.startswith("/"):
+        parts = line[1:].split(maxsplit=1)
+        command = parts[0].lower() if parts else ""
+        if not line.startswith("/") or command not in SLASH_COMMANDS:
             emit(f"not a command: {line}")
+            failed = True
             continue
-        worker._do_slash(line[1:])
-    for _, text in state.conversation:
-        if text:
-            emit(text)
-    return 0
+        try:
+            worker._do_slash(line[1:])
+        except (ConfigError, OSError) as exc:
+            state.add_log(str(exc), level="ERROR")
+        for entry in state.log:
+            # Pause and stop log their successful state changes as warnings.
+            if entry.level == "ERROR" or (entry.level == "WARN" and command not in {"pause", "stop"}):
+                failed = True
+                emit(entry.text)
+        state.log.clear()
+        for _, text in state.conversation:
+            if text:
+                emit(text)
+        state.conversation.clear()
+    return int(failed)
 
 
 class _StubHeadlessRunner:
@@ -772,8 +787,9 @@ class Worker(threading.Thread):
         """The YAML file these commands read and write (project scope)."""
         return project_config_path(self.paths.root)
 
-    def _load_yaml(self) -> Dict[str, Any]:
-        return load_config(self.paths.root)
+    def _project_yaml(self) -> Dict[str, Any]:
+        """Edit only the project layer. Inherited settings belong to the user."""
+        return _load_file(self._config_path())
 
     def _write_yaml(self, cfg: Dict[str, Any], note: str) -> bool:
         """Save the YAML config and echo the diff. A refused literal writes nothing."""
@@ -832,7 +848,7 @@ class Worker(threading.Thread):
         action = (args[0] if args else "list").lower()
         rest = args[1:]
         if action == "list":
-            providers = self._load_yaml().get("providers") or {}
+            providers = load_config(self.paths.root).get("providers") or {}
             if not providers:
                 self.state.add_system_message("providers: none configured")
                 return
@@ -857,7 +873,7 @@ class Worker(threading.Thread):
             ptype = next((t for t in rest[1:] if "=" not in t), "openai-compatible")
             block: Dict[str, Any] = {"type": ptype}
             block.update(_kv_args(rest[1:]))
-            cfg = self._load_yaml()
+            cfg = self._project_yaml()
             cfg.setdefault("providers", {})[name] = block
             self._write_yaml(cfg, f"/provider add {name}")
             return
@@ -866,7 +882,7 @@ class Worker(threading.Thread):
                 self.state.add_log("usage: /provider remove <name>", level="WARN")
                 return
             name = rest[0]
-            cfg = self._load_yaml()
+            cfg = self._project_yaml()
             providers = cfg.get("providers") or {}
             if name not in providers:
                 self.state.add_log(f"/provider remove: '{name}' is not configured", level="WARN")
@@ -880,7 +896,7 @@ class Worker(threading.Thread):
         action = (args[0] if args else "list").lower()
         rest = args[1:]
         if action == "list":
-            cfg = self._load_yaml()
+            cfg = load_config(self.paths.root)
             models = cfg.get("models") or {}
             default = cfg.get("default_model")
             if not models:
@@ -905,7 +921,7 @@ class Worker(threading.Thread):
                 return
             block: Dict[str, Any] = {"provider": provider}
             block.update(_kv_args(rest[1:]))
-            cfg = self._load_yaml()
+            cfg = self._project_yaml()
             cfg.setdefault("models", {})[name] = block
             self._write_yaml(cfg, f"/model add {name}")
             return
@@ -914,16 +930,16 @@ class Worker(threading.Thread):
                 self.state.add_log("usage: /model use <name>", level="WARN")
                 return
             name = rest[0]
-            cfg = self._load_yaml()
-            if name not in (cfg.get("models") or {}):
+            if name not in (load_config(self.paths.root).get("models") or {}):
                 self.state.add_log(f"/model use: '{name}' is not a known model", level="WARN")
                 return
+            cfg = self._project_yaml()
             cfg["default_model"] = name
             self._write_yaml(cfg, f"/model use {name}")
             return
         self.state.add_log(f"unknown model action: {action}", level="WARN")
 
-    def _mcp_load(self) -> Optional[Tuple[str, Path, Dict[str, Any], Dict[str, Any]]]:
+    def _mcp_load(self, *, editing: bool = False) -> Optional[Tuple[str, Path, Dict[str, Any], Dict[str, Any]]]:
         """The store :func:`clk_harness.mcp_client.load_servers` reads, or ``None`` if unreadable.
 
         Returns ``(kind, path, servers, payload)``: ``servers`` is exactly what ``load_servers``
@@ -945,8 +961,15 @@ class Worker(threading.Thread):
                 return None
             return "file", path, servers, payload
         try:
-            cfg = self._load_yaml()
+            cfg = load_config(self.paths.root)
             servers = load_servers(self.paths.root, cfg)
+            if editing:
+                # Match the effective layout without copying inherited server definitions.
+                nested = isinstance(cfg.get("mcp"), dict) and cfg["mcp"].get("config") is not None
+                cfg = self._project_yaml()
+                if nested:
+                    cfg.setdefault("mcp", {}).setdefault("config", {})
+                servers = load_servers(self.paths.root, cfg)
         except (ConfigError, MCPError) as exc:
             self.state.add_log(f"/mcp: {exc}", level="WARN")
             return None
@@ -959,7 +982,7 @@ class Worker(threading.Thread):
         one write; this TUI command is the only writer today, and a future caller
         that allows concurrency must serialise it (a file lock around both steps).
         """
-        loaded = self._mcp_load()
+        loaded = self._mcp_load(editing=True)
         if loaded is None:
             return False
         kind, path, servers, payload = loaded
@@ -1066,7 +1089,7 @@ class Worker(threading.Thread):
                 self.state.add_log("usage: /mcp remove <name>", level="WARN")
                 return
             name = rest[0]
-            loaded = self._mcp_load()
+            loaded = self._mcp_load(editing=True)
             if loaded is None:
                 return
             _kind, _path, servers, _payload = loaded
@@ -1167,15 +1190,15 @@ class Worker(threading.Thread):
             self.state.add_system_message(f"  {line}")
 
     def _do_budget(self, args: List[str]) -> None:
-        cfg = self._load_yaml()
         if not args:
-            budget = cfg.get("budget") or {}
+            budget = load_config(self.paths.root).get("budget") or {}
             if not budget:
                 self.state.add_system_message("budget: not set")
                 return
             for key, value in sorted(budget.items()):
                 self.state.add_system_message(f"  {key}: {value}")
             return
+        cfg = self._project_yaml()
         block = dict(cfg.get("budget") or {})
         block.update(_kv_args(args))
         cfg["budget"] = block
