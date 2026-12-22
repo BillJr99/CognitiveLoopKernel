@@ -285,9 +285,9 @@ def merge_pr(
         if not url:
             # Nothing is left to do and nothing was recorded; that is success.
             return PrResult(ok=True, degraded=False, reason="already merged")
-        # A status with no target of its own cannot prove it describes the recorded
-        # PR, so it must not authorize recording that PR as merged.
-        if not status.target:
+        # A status with no target of its own (or no inspection at all) cannot prove
+        # it describes the recorded PR, so it must not authorize recording it merged.
+        if not status.available or not status.target:
             return PrResult(
                 ok=False, degraded=False,
                 reason="PR status carries no target; refusing to record it as merged",
@@ -307,7 +307,14 @@ def merge_pr(
     url = target or _recorded_pr_url(paths, task)
     if not url:
         return PrResult(ok=False, degraded=False, reason="no recorded PR url to merge")
-    if status.target and status.target != url:
+    # The status must be an actual inspection of this PR. A status that was never
+    # read, or that names no target, must not authorize a merge.
+    if not status.available or not status.target:
+        return PrResult(
+            ok=False, degraded=False,
+            reason="PR status carries no target; refusing to merge",
+        )
+    if status.target != url:
         return PrResult(
             ok=False, degraded=False,
             reason=(

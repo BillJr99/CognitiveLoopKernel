@@ -447,7 +447,20 @@ class Watcher:
             # it once instead of polling every tick with no PR to merge.
             append_status(self.paths, task.id, MARK_PR_LOST, "no recorded PR url to poll")
             return
+        yolo_before = self._pr_yolo_for(task)
         pr_status = poll_pr(self.paths, task, runner=self.pr_runner, target=target)
+        # A replacement PR can appear while the poll runs, and the poll's result
+        # then describes a PR the task no longer tracks. Read the url and the
+        # policy together and reject a stale result before any success path acts.
+        if (
+            _recorded_pr_url(self.paths, task) != target
+            or self._pr_yolo_for(task) != yolo_before
+        ):
+            return
+        if not pr_status.available:
+            # The view failed (gh missing or rejected); the poll is retryable, so
+            # do not spend the one manual report on it.
+            return
         if pr_status.merged or pr_status.state == "MERGED":
             merge_pr(
                 self.paths, task, pr_status, runner=self.pr_runner,
@@ -456,7 +469,7 @@ class Watcher:
             append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
             self._cleanup_pr_worktree(task)
             return
-        yolo = self._pr_yolo_for(task)
+        yolo = yolo_before
         if yolo:
             merged = merge_pr(
                 self.paths, task, pr_status, runner=self.pr_runner,
