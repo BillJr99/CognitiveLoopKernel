@@ -121,7 +121,7 @@ def _kv_args(args: List[str]) -> Dict[str, Any]:
 _MCP_ADD_USAGE = "usage: /mcp add <name> [command=..|url=..] [args=a,b] [env.NAME=$VAR]"
 
 
-def run_headless_slash(paths: Path, lines: List[str], emit: Any = print) -> int:
+def run_headless_slash(paths: Any, lines: List[str], emit: Any = print) -> int:
     """Run piped slash commands without a TUI and print each reply line.
 
     Used by ``cat "/provider add ..." | clk`` and ``clk --headless`` reading stdin.
@@ -142,7 +142,7 @@ def run_headless_slash(paths: Path, lines: List[str], emit: Any = print) -> int:
     worker.state = state
     worker.clk_cfg = {}
     worker.providers_cfg = {}
-    worker.runner = _StubHeadlessRunner()
+    worker.runner = _StubHeadlessRunner()  # type: ignore[assignment]
     worker.evaluator = Evaluator(root)
     worker._last_eval_score = 0.0
     for raw in lines:
