@@ -18,6 +18,7 @@ from clk_harness.orchestration.crew.prmode import (
     PR_TITLE_FILE,
     CommandResult,
     PrStatus,
+    _record_pr,
     merge_pr,
     open_pr,
     poll_pr,
@@ -112,7 +113,11 @@ def test_pr_manual_uses_crewmate_text(tmp_path: Path) -> None:
     (directory / PR_TITLE_FILE).write_text("Crewmate title\n", encoding="utf-8")
     (directory / PR_BODY_FILE).write_text("Crewmate body\n", encoding="utf-8")
     policy = ShipPolicy(mode="direct-pr", pr_manual=True)
-    fake = FakeRunner()
+    url = "https://github.com/acme/repo/pull/8"
+    fake = FakeRunner(results={
+        ("gh", "pr", "create", "--head", "clk/slice1", "--title", "Crewmate title",
+         "--body", "Crewmate body"): CommandResult(0, url + "\n", ""),
+    })
 
     result = open_pr(paths, task, policy, runner=fake)
 
@@ -127,6 +132,8 @@ def test_pr_manual_uses_crewmate_text(tmp_path: Path) -> None:
 def test_yolo_merges_only_when_green(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url, state="open")
     policy = ShipPolicy(mode="direct-pr", yolo=True)
     fake = FakeRunner()
 
@@ -143,15 +150,95 @@ def test_yolo_merges_only_when_green(tmp_path: Path) -> None:
     assert closed.ok is False
     assert fake.subcommands("gh", "merge") == []
 
-    already = merge_pr(paths, task, PrStatus(state="MERGED", merged=True), runner=fake)
+    already = merge_pr(
+        paths,
+        task,
+        PrStatus(state="MERGED", merged=True, available=True, target=url),
+        runner=fake,
+    )
     assert already.ok is True
     assert fake.subcommands("gh", "merge") == []
 
-    green = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake)
+    green = merge_pr(
+        paths,
+        task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=url),
+        runner=fake,
+    )
     assert green.ok is True
     assert green.reason == "merged"
-    assert fake.subcommands("gh", "merge") == [["gh", "pr", "merge", "--merge"]]
+    assert fake.subcommands("gh", "merge") == [["gh", "pr", "merge", url, "--merge"]]
     assert policy.yolo is True
+
+
+def test_poll_pr_binds_the_status_to_the_url_it_read(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url, state="open")
+    fake = FakeRunner(results={
+        ("gh", "pr", "view", url, "--json", "state,mergeStateStatus"): CommandResult(
+            0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), ""
+        ),
+    })
+
+    status = poll_pr(paths, task, runner=fake)
+
+    assert status.available is True
+    assert status.target == url
+
+
+def test_merge_pr_refuses_a_status_read_from_another_pr(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    recorded = "https://github.com/acme/repo/pull/7"
+    other = "https://github.com/acme/repo/pull/8"
+    _record_pr(paths, task, recorded, state="open")
+    fake = FakeRunner()
+
+    result = merge_pr(
+        paths,
+        task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=other),
+        runner=fake,
+    )
+
+    assert result.ok is False
+    assert "not" in result.reason and other in result.reason
+    assert fake.subcommands("gh", "merge") == []
+
+
+def test_merge_pr_refuses_an_unavailable_or_untargeted_status(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url, state="open")
+    fake = FakeRunner()
+
+    unavailable = merge_pr(
+        paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake
+    )
+    assert unavailable.ok is False
+    assert "target" in unavailable.reason
+    assert fake.subcommands("gh", "merge") == []
+
+
+def test_open_pr_rejects_an_empty_create_output(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    policy = ShipPolicy(mode="direct-pr", branch_prefix="clk/")
+    fake = FakeRunner(results={
+        ("gh", "pr", "create", "--head", "clk/slice1", "--title", "[crew] slice1: Add thing",
+         "--body", "Crew slice `slice1` on `clk/slice1`."): CommandResult(0, "\n", ""),
+    })
+
+    result = open_pr(paths, task, policy, runner=fake)
+
+    assert result.ok is False
+    assert result.degraded is False
+    assert "no PR url" in result.reason
+    meta = json.loads((task_dir(paths, "slice1") / "meta.json").read_text(encoding="utf-8"))
+    assert not str(meta.get("pr_url") or "")
 
 
 def test_no_gh_degrades_to_local_only(tmp_path: Path) -> None:
@@ -270,7 +357,12 @@ def test_merge_pr_records_merged_state(tmp_path: Path) -> None:
 
     opened = open_pr(paths, task, policy, runner=fake)
     assert opened.ok is True
-    merged = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake)
+    merged = merge_pr(
+        paths,
+        task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=url),
+        runner=fake,
+    )
     assert merged.ok is True
     meta = json.loads((task_dir(paths, "slice1") / "meta.json").read_text(encoding="utf-8"))
     assert meta["pr_url"] == url

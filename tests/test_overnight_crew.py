@@ -133,18 +133,58 @@ def test_invalid_crew_destination_is_ignored(tmp_path: Path, monkeypatch: pytest
     assert not (paths.state / "crew").exists()
 
 def test_two_overnight_runs_parallel_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two different overnight names contend for one slot; only one admitted, then slot frees."""
-    from clk_harness.orchestration.crew.worktrees import release_slot, reserve_slot
+    """Two runs contend through the CLI/WebUI registration path, not a direct slot call."""
+    from clk_harness.orchestration import overnight as overnight_mod
+    from clk_harness.orchestration.crew.worktrees import release_slot
 
     paths = Paths(tmp_path)
+    paths.config.mkdir(parents=True, exist_ok=True)
+    (paths.config / "clk.config.json").write_text(
+        '{"crew": {"max_parallel": 1}}', encoding="utf-8"
+    )
     (paths.state / "overnight" / "a").mkdir(parents=True, exist_ok=True)
     (paths.state / "overnight" / "b").mkdir(parents=True, exist_ok=True)
 
-    assert reserve_slot(paths, "a", max_parallel=1) is True
-    assert reserve_slot(paths, "b", max_parallel=1) is False
-    release_slot(paths, "a")
-    assert reserve_slot(paths, "b", max_parallel=1) is True
-    release_slot(paths, "b")
+    first = overnight_mod.register_overnight_crew_task(
+        paths, run_name="a", objective="first", branch="overnight/a", worktree=""
+    )
+    second = overnight_mod.register_overnight_crew_task(
+        paths, run_name="b", objective="second", branch="overnight/b", worktree=""
+    )
+    assert first == "overnight-a"
+    assert second is None, "the crew cap must refuse the second run"
+    release_slot(paths, "overnight-a")
+    again = overnight_mod.register_overnight_crew_task(
+        paths, run_name="b", objective="second", branch="overnight/b", worktree=""
+    )
+    assert again == "overnight-b"
+    release_slot(paths, "overnight-b")
+
+
+def test_idempotent_registration_returns_none_when_the_cap_is_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registered task whose slot was reclaimed must not run with no slot."""
+    from clk_harness.orchestration import overnight as overnight_mod
+    from clk_harness.orchestration.crew.state import create_task, crew_dir
+    from clk_harness.orchestration.crew.worktrees import release_slot, reserve_slot
+
+    paths = Paths(tmp_path)
+    create_task(
+        paths, "overnight-nightly", title="nightly", shape="overnight", branch="overnight/nightly"
+    )
+    # The task directory survives; its slot file is gone (reclaimed after 24 h).
+    for name in ("x1", "x2", "x3"):
+        assert reserve_slot(paths, name, max_parallel=3) is True
+
+    admitted = overnight_mod.register_overnight_crew_task(
+        paths, run_name="nightly", objective="x", branch="overnight/nightly", worktree=""
+    )
+
+    assert admitted is None
+    assert not (crew_dir(paths) / "slots" / "overnight-nightly").exists()
+    for name in ("x1", "x2", "x3"):
+        release_slot(paths, name)
 
 
 def test_bearings_lists_overnight_runs(tmp_path: Path) -> None:

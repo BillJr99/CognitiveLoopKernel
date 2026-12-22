@@ -315,6 +315,46 @@ def test_rest_in_container_starts_the_run(tmp_path: Path, monkeypatch) -> None:
     assert started == ["nightly"]
 
 
+def test_rest_in_container_registers_crew_task_and_honors_cap(tmp_path: Path, monkeypatch) -> None:
+    """The in-container REST branch is a crew task and honors crew.max_parallel."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from clk_harness import api
+    from clk_harness.orchestration.crew.state import task_dir
+    from clk_harness.webui_api import overnight as overnight_api
+
+    paths = _make_workspace(tmp_path, "ws-rest-crew")
+    (paths.config / "clk.config.json").write_text(
+        json.dumps({"crew": {"max_parallel": 1}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: True)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.require_container", lambda **kw: None)
+
+    started: List[str] = []
+    monkeypatch.setattr(
+        overnight_api, "_start_in_container_async",
+        lambda paths, cfg, run_name, req, run_id="": started.append(run_name),
+    )
+    client = TestClient(api.app)
+    first = client.post(
+        "/api/workspaces/ws-rest-crew/overnight",
+        json={"objective": "build widget", "run_name": "first"},
+    )
+    assert first.status_code == 200, first.text
+    assert started == ["first"]
+    assert task_dir(paths, "overnight-first").is_dir()
+
+    second = client.post(
+        "/api/workspaces/ws-rest-crew/overnight",
+        json={"objective": "other work", "run_name": "second"},
+    )
+    assert second.status_code == 409, second.text
+    assert started == ["first"]
+    assert not task_dir(paths, "overnight-second").exists()
+
+
 def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> None:
     """--push and --worktree are both rejected before launch (--worktree is not implemented yet)."""
     from clk_harness import cli
@@ -430,7 +470,7 @@ def test_web_rejects_worktree(tmp_path: Path, monkeypatch) -> None:
         "/api/workspaces/ws-rest-wt/overnight", json={"objective": "build widget", "worktree": True}
     )
     assert resp.status_code == 400
-    assert "worktree" in resp.json()["detail"].lower()
+    assert "worktree" in resp.json()["error"]["message"].lower()
     assert started == []
 
 
