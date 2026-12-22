@@ -562,6 +562,16 @@ class DashboardState:
         with self.lock:
             self.stop_requested = False
 
+    def stop_for_new_loop(self) -> None:
+        """Clear a pending /stop unless a deliberate pause holds it.
+
+        The check and the clear share one lock: a UI pause that lands between them must leave the
+        pause standing instead of being cleared with the stop.
+        """
+        with self.lock:
+            if not self.paused:
+                self.stop_requested = False
+
     def is_stop_requested(self) -> bool:
         with self.lock:
             return self.stop_requested

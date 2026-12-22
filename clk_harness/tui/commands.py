@@ -36,8 +36,9 @@ from ..log import get_logger, log_exception
 from ..mcp_client import (
     MCP_CONFIG_NAME,
     MCPError,
+    check_server_env,
     load_config_file,
-    write_config_file,
+    load_servers,
 )
 from ..orchestration import (
     AgentRunner,
@@ -457,14 +458,9 @@ class Worker(threading.Thread):
         finally:
             self.state.set_phase("idle", busy=False)
 
-    def _reset_stop_for_new_loop(self) -> None:
-        """Clear a pending /stop, but keep a deliberate pause."""
-        if not self.state.is_paused():
-            self.state.clear_stop()
-
     def _do_mission(self) -> None:
         """Drive the autonomous mission (charter -> plan -> phases -> done)."""
-        self._reset_stop_for_new_loop()
+        self.state.stop_for_new_loop()
         self.state.set_phase("mission", busy=True)
         self.state.add_system_message(
             "starting autonomous mission — the chief writes a charter and plan, "
@@ -497,7 +493,7 @@ class Worker(threading.Thread):
                 )
 
     def _do_loop(self, mode: str, n: int) -> None:
-        self._reset_stop_for_new_loop()
+        self.state.stop_for_new_loop()
         self.state.set_phase(f"loop:{mode}", busy=True)
         self.state.add_system_message(
             f"starting {mode} loop for up to {n} iterations. "
@@ -868,40 +864,60 @@ class Worker(threading.Thread):
             return
         self.state.add_log(f"unknown model action: {action}", level="WARN")
 
-    def _mcp_store(self) -> Tuple[str, Path, Dict[str, Any]]:
-        """The store :func:`clk_harness.mcp_client.load_servers` will read.
+    def _mcp_load(self) -> Optional[Tuple[str, Path, Dict[str, Any], Dict[str, Any]]]:
+        """The store :func:`clk_harness.mcp_client.load_servers` reads, or ``None`` if unreadable.
 
-        ``.mcp.json`` at the project root wins; without it the YAML
-        ``mcp:`` block is used. Returns ``(kind, path, servers)`` so list,
-        add and remove all agree on one file.
+        Returns ``(kind, path, servers, payload)``: ``servers`` is exactly what ``load_servers``
+        validates, and ``payload`` is the whole ``.mcp.json`` object (so unrelated top-level fields
+        survive a write) or the YAML config mapping. A malformed or invalid store refuses instead
+        of being replaced by an empty one.
         """
         path = self.paths.root / MCP_CONFIG_NAME
         if path.is_file():
             try:
-                return "file", path, load_config_file(self.paths.root)
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                self.state.add_log(f"/mcp: cannot read {path}: {exc}", level="WARN")
+                return None
+            try:
+                servers = load_config_file(self.paths.root)
             except MCPError as exc:
                 self.state.add_log(f"/mcp: {exc}", level="WARN")
-                return "file", path, {}
-        cfg = self._load_yaml()
-        block = cfg.get("mcp") or {}
-        inner = block.get("config") if isinstance(block, dict) else None
-        source = inner if isinstance(inner, dict) else block
-        servers = source.get("mcpServers") if isinstance(source, dict) else None
-        return "yaml", self._config_path(), dict(servers or {})
+                return None
+            return "file", path, servers, payload
+        try:
+            cfg = self._load_yaml()
+            servers = load_servers(self.paths.root, cfg)
+        except (ConfigError, MCPError) as exc:
+            self.state.add_log(f"/mcp: {exc}", level="WARN")
+            return None
+        return "yaml", self._config_path(), servers, cfg
 
     def _mutate_mcp(self, note: str, mutate: Any) -> bool:
-        """Apply ``mutate(servers)`` to the live MCP store and show the diff."""
-        kind, path, servers = self._mcp_store()
+        """Apply ``mutate(servers)`` to the live MCP store and show the diff, or refuse."""
+        loaded = self._mcp_load()
+        if loaded is None:
+            return False
+        kind, path, servers, payload = loaded
         old = path.read_text(encoding="utf-8") if path.is_file() else ""
         try:
             mutate(servers)
             if kind == "file":
-                write_config_file(self.paths.root, servers)
+                out = dict(payload) if isinstance(payload, dict) else {}
+                out["mcpServers"] = servers
+                for spec in servers.values():
+                    if not isinstance(spec, dict):
+                        raise MCPError(f"{path}: every server must be a mapping")
+                    check_server_env(spec.get("env"), path)
+                path.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             else:
-                cfg = self._load_yaml()
-                cfg.setdefault("mcp", {})["mcpServers"] = servers
+                cfg = payload
+                block = cfg.setdefault("mcp", {})
+                inner = block.get("config") if isinstance(block, dict) else None
+                target = inner if inner is not None else block
+                target["mcpServers"] = servers
                 save_config(path, cfg)
-        except ConfigError as exc:
+        except (ConfigError, MCPError, OSError, ValueError) as exc:
             self.state.add_log(f"{note} refused: {exc}", level="WARN")
             return False
         new = path.read_text(encoding="utf-8")
@@ -914,7 +930,10 @@ class Worker(threading.Thread):
         action = (args[0] if args else "list").lower()
         rest = args[1:]
         if action == "list":
-            _kind, _path, servers = self._mcp_store()
+            loaded = self._mcp_load()
+            if loaded is None:
+                return
+            _kind, _path, servers, _payload = loaded
             if not servers:
                 self.state.add_system_message("mcp: no servers configured")
                 return
@@ -958,7 +977,10 @@ class Worker(threading.Thread):
                 self.state.add_log("usage: /mcp remove <name>", level="WARN")
                 return
             name = rest[0]
-            _kind, _path, servers = self._mcp_store()
+            loaded = self._mcp_load()
+            if loaded is None:
+                return
+            _kind, _path, servers, _payload = loaded
             if name not in servers:
                 self.state.add_log(f"/mcp remove: '{name}' is not configured", level="WARN")
                 return
