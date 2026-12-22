@@ -107,8 +107,19 @@ def _read_override(path: Path, default: str) -> str:
     return text or default
 
 
-def _record_pr(paths: Paths, task: Any, url: str, *, state: str = "open") -> None:
-    """Store the PR url/state on the task's ``meta.json`` so a later tick can find it."""
+def _record_pr(
+    paths: Paths,
+    task: Any,
+    url: str,
+    *,
+    state: str = "open",
+    pr_yolo: Optional[bool] = None,
+) -> None:
+    """Store the PR url/state on the task's ``meta.json`` so a later tick can find it.
+
+    ``pr_yolo`` records the merge policy that was in force when the PR opened, so
+    a later tick does not have to re-read the project config.
+    """
     path = task_dir(paths, task.id) / META_FILE
     try:
         raw: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
@@ -118,6 +129,8 @@ def _record_pr(paths: Paths, task: Any, url: str, *, state: str = "open") -> Non
         raw = {}
     raw["pr_url"] = url
     raw["pr_state"] = state
+    if pr_yolo is not None:
+        raw["pr_yolo"] = bool(pr_yolo)
     save_json(path, raw)
     logger.info("crew: recorded PR url for %s: %s", task.id, url)
 
@@ -181,7 +194,7 @@ def open_pr(
             reason=f"gh pr create failed: {created.stderr.strip() or created.stdout.strip()}",
         )
     url = created.stdout.strip().splitlines()[-1].strip() if created.stdout.strip() else ""
-    _record_pr(paths, task, url, state="open")
+    _record_pr(paths, task, url, state="open", pr_yolo=policy.yolo)
     return PrResult(ok=True, degraded=False, url=url, reason="opened")
 
 
@@ -196,14 +209,23 @@ def _recorded_pr_url(paths: Paths, task: Any) -> str:
     return str(raw.get("pr_url") or "")
 
 
-def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
-    """Read a PR's state and merge status; ``available`` is False when gh cannot answer."""
+def poll_pr(
+    paths: Paths,
+    task: Any,
+    target: Optional[str] = None,
+    runner: Runner = run_command,
+) -> PrStatus:
+    """Read a PR's state and merge status; ``available`` is False when there is no target.
+
+    The recorded PR url is the default target; an explicit ``target`` overrides it.
+    Without either, ``gh pr view`` would fall back to the current branch, which can
+    inspect a different PR, so the call is refused.
+    """
     worktree = Path(task.worktree)
-    url = _recorded_pr_url(paths, task)
-    argv = ["gh", "pr", "view"]
-    if url:
-        argv.append(url)
-    argv.extend(["--json", "state,mergeStateStatus"])
+    url = target or _recorded_pr_url(paths, task)
+    if not url:
+        return PrStatus(available=False)
+    argv = ["gh", "pr", "view", url, "--json", "state,mergeStateStatus"]
     try:
         result = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError):
@@ -230,12 +252,16 @@ def merge_pr(
     paths: Paths,
     task: Any,
     status: PrStatus,
+    target: Optional[str] = None,
     runner: Runner = run_command,
 ) -> PrResult:
     """Merge a PR with ``gh pr merge`` only when it is open and clean.
 
     An already-merged PR is a no-op success. Anything else is reported as not
-    green and left alone, so the caller can wait for the checks.
+    green and left alone, so the caller can wait for the checks. The recorded
+    PR url is the default target; an explicit ``target`` overrides it. Without
+    either, ``gh pr merge`` would fall back to the current branch, which can
+    act on a different PR, so the call is refused.
     """
     if status.merged or status.state == "MERGED":
         _record_pr(paths, task, _recorded_pr_url(paths, task), state="merged")
@@ -246,11 +272,10 @@ def merge_pr(
             reason=f"PR not green: state={status.state} merge_state={status.merge_state}",
         )
     worktree = Path(task.worktree)
-    url = _recorded_pr_url(paths, task)
-    argv = ["gh", "pr", "merge"]
-    if url:
-        argv.append(url)
-    argv.append("--merge")
+    url = target or _recorded_pr_url(paths, task)
+    if not url:
+        return PrResult(ok=False, degraded=False, reason="no recorded PR url to merge")
+    argv = ["gh", "pr", "merge", url, "--merge"]
     try:
         merged = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError) as exc:

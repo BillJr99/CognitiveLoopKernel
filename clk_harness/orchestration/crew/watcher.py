@@ -25,6 +25,7 @@ from ...config import Paths, load_clk_config
 from ...log import get_logger
 from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
+from .modes import MODE_DIRECT_PR, effective_policy
 from .prmode import MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, poll_pr, run_command
 from .state import (
     STATUS_DEAD,
@@ -235,6 +236,7 @@ class Watcher:
         self.alive_fn = alive_fn
         self.now = now
         crew = _crew_config(paths, config)
+        self.crew_config = crew
         self.poll_s = _positive(poll_s if poll_s is not None else crew.get("poll_s", DEFAULT_POLL_S), DEFAULT_POLL_S)
         self.heartbeat_s = _positive(
             heartbeat_s if heartbeat_s is not None else crew.get("heartbeat_s", DEFAULT_HEARTBEAT_S),
@@ -393,15 +395,34 @@ class Watcher:
         if not wt.exists():
             return
         try:
-            import subprocess
-            res = subprocess.run(
+            res = self.pr_runner(
                 ["git", "worktree", "remove", worktree],
-                cwd=str(self.paths.root), capture_output=True, text=True,
+                cwd=self.paths.root,
             )
             if res.returncode != 0:
                 logger.debug("watcher: could not remove worktree %s: %s", worktree, res.stderr.strip())
         except Exception as exc:  # noqa: BLE001
             logger.debug("watcher: worktree cleanup failed for %s: %s", task.id, exc)
+
+    def _pr_yolo_for(self, task: CrewTask) -> bool:
+        """The merge policy for one PR: recorded on the task, then its mode, then the default.
+
+        A policy recorded when the PR opened wins, so a later tick does not
+        re-read the project config. A task with its own ``direct-pr`` mode then
+        uses that mode. Only a task with no policy of its own falls back to the
+        watcher's ``pr_yolo`` constructor flag.
+        """
+        meta_path = task_dir(self.paths, task.id) / "meta.json"
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict) and raw.get("pr_yolo") is not None:
+            return bool(raw.get("pr_yolo"))
+        policy = effective_policy(dict(self.crew_config or {}), task)
+        if policy.mode == MODE_DIRECT_PR:
+            return bool(policy.yolo)
+        return bool(self.pr_yolo)
 
     def _poll_pr_task(self, task: CrewTask) -> None:
         folded = fold_status(self.paths, task.id)
@@ -414,15 +435,19 @@ class Watcher:
             append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
             self._cleanup_pr_worktree(task)
             return
-        if self.pr_yolo:
+        yolo = self._pr_yolo_for(task)
+        if yolo:
             merged = merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
             if merged.ok:
                 append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
                 self._cleanup_pr_worktree(task)
             else:
                 append_status(self.paths, task.id, "PR_WAITING", merged.reason)
-        # non-yolo: poll for visibility but keep PR_OPENED/PR_WAITING as the last marker
-        # so future ticks continue to poll.
+        else:
+            # Manual PR: report what the poll saw, but never merge. The last
+            # marker stays PR_OPENED/PR_WAITING so later ticks keep polling.
+            reason = f"state={pr_status.state} merge_state={pr_status.merge_state}"
+            self._log_triage(task, "pr-waiting", MarkerRead(name="PR_WAITING", reason=reason))
 
     def tick(self) -> List[Dict[str, Any]]:
         """One poll: classify every task, log benign ticks and queue wakes."""
