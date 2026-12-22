@@ -372,6 +372,16 @@ class _CountingRunner:
                 self._last_error = str(err)
         return result
 
+    @property
+    def session_usd(self) -> float:
+        """Forward the wrapped runner's spend so loops can charge it."""
+        return float(getattr(self._inner, "session_usd", 0.0) or 0.0)
+
+    @property
+    def session_tokens(self) -> int:
+        """Forward the wrapped runner's token count."""
+        return int(getattr(self._inner, "session_tokens", 0) or 0)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(object.__getattribute__(self, "_inner"), name)
 

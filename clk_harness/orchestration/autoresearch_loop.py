@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..budget import Budget, load_budget
+from ..budget import Budget, BudgetError, load_budget
 from ..config import Paths
 from ..experiments import ExperimentsAPI
 from ..git_ops import add_all
@@ -74,9 +74,19 @@ class AutoresearchLoop:
         self.experiments = ExperimentsAPI(paths.root)
         self.experiments._objective = objective
         # Slice 7: caps on by default; resumed from .clk/state/budget.json.
-        self.budget: Budget = load_budget(paths.root)
+        self.budget_error: Optional[str] = None
+        try:
+            self.budget: Budget = load_budget(paths.root)
+        except BudgetError as exc:
+            logger.warning("autoresearch: %s; refusing to run on an unusable budget store", exc)
+            self.budget = Budget.create(paths.root, config={})
+            self.budget.persist = False
+            self.budget_error = str(exc)
 
     def run(self, *, dry_run: bool = False) -> List[Experiment]:
+        if self.budget_error is not None:
+            logger.error(f"autoresearch: {self.budget_error}; not running")
+            return []
         out: List[Experiment] = []
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective

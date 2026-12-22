@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from ..budget import Budget, load_budget
+from ..budget import Budget, BudgetError, load_budget
 from ..config import Paths
 from ..experiments import ExperimentsAPI
 from ..git_ops import add_all, has_changes, head_sha
@@ -86,7 +86,14 @@ class RalphLoop:
         self.experiments._objective = objective
         # Slice 7: caps on by default; the file-backed store resumes with the
         # project so a restarted `clk` keeps the spend it already used.
-        self.budget: Budget = load_budget(paths.root)
+        self.budget_error: Optional[str] = None
+        try:
+            self.budget: Budget = load_budget(paths.root)
+        except BudgetError as exc:
+            logger.warning("ralph: %s; refusing to run on an unusable budget store", exc)
+            self.budget = Budget.create(paths.root, config={})
+            self.budget.persist = False
+            self.budget_error = str(exc)
         # Optional wrapper hooks (the overnight loop uses both; default runs
         # behave exactly as before). ``on_outcome`` sees every recorded
         # outcome and may return ``"stop"`` to end the loop after it.
@@ -106,6 +113,9 @@ class RalphLoop:
                 logger.debug("observer log failed: %s", _exc)
 
     def run(self, *, dry_run: bool = False) -> List[IterationOutcome]:
+        if self.budget_error is not None:
+            logger.error(f"ralph: {self.budget_error}; not running")
+            return []
         outcomes: List[IterationOutcome] = []
         plateau_streak = 0
         api = ExperimentsAPI(self.paths.root)
