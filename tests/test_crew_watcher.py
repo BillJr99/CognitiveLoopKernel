@@ -144,3 +144,43 @@ def test_drain_done_filter_keeps_actionable_events(tmp_path: Path) -> None:
     drained = drain_wakes(paths)
     assert [item["kind"] for item in drained] == ["blocked"]
     assert _read_wakes(paths) == []
+
+
+def test_dead_task_does_not_escalate_the_wedge_ladder(tmp_path: Path) -> None:
+    """A dead backend already gets its own dead wake; it must not also count as wedged (review L1)."""
+    paths = Paths(tmp_path)
+    create_task(paths, "t1", title="dead task")
+    hb = markers.heartbeat(paths, "t1")
+    os.utime(hb, (100.0, 100.0))
+    watcher = Watcher(
+        paths,
+        alive_fn=lambda task: False,
+        now=lambda: 200.0,
+        heartbeat_s=10.0,
+        config={"crew": {"busy_turn_max_s": 50.0}},
+    )
+    watcher.tick()
+    wakes = _read_wakes(paths)
+    assert [w["kind"] for w in wakes] == ["dead"]
+    assert all("wedge" not in w["kind"] for w in wakes)
+    assert "PERMANENTLY_WEDGED" not in (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
+
+
+def test_stale_task_still_escalates_the_wedge_ladder(tmp_path: Path) -> None:
+    """The wedge ladder is for a task that stays running; stale still escalates."""
+    paths = Paths(tmp_path)
+    create_task(paths, "t1", title="stale task")
+    hb = markers.heartbeat(paths, "t1")
+    os.utime(hb, (100.0, 100.0))
+    watcher = Watcher(
+        paths,
+        alive_fn=lambda task: True,
+        now=lambda: 200.0,
+        heartbeat_s=10.0,
+        stale_s=10.0,
+        config={"crew": {"busy_turn_max_s": 50.0}},
+    )
+    watcher.tick()
+    kinds = [w["kind"] for w in _read_wakes(paths)]
+    assert "stale" in kinds
+    assert "wedge" in kinds
