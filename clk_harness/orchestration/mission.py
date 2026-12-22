@@ -218,6 +218,7 @@ class MissionRunner:
             gauntlet=self._crew_gauntlet,
             repair=self._crew_repair,
             serial=self._crew_serial,
+            clk_cfg=getattr(self.runner, "clk_cfg", None),
         )
 
     # -- config accessors --------------------------------------------------
