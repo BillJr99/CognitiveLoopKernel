@@ -200,8 +200,17 @@ def test_watcher_persists_effective_policy_across_pending_to_clean(tmp_path: Pat
     from clk_harness.orchestration.crew.state import append_status, create_task
 
     paths = Paths(tmp_path)
-    create_task(paths, "auto", title="auto merge", shape="ship", mode="direct-pr+yolo", branch="clk/auto", worktree=str(tmp_path / "wt-auto"))
-    (tmp_path / "wt-auto").mkdir()
+    auto_wt = tmp_path / "wt-auto"
+    create_task(
+        paths,
+        "auto",
+        title="auto merge",
+        shape="ship",
+        mode="direct-pr+yolo",
+        branch="clk/auto",
+        worktree=str(auto_wt),
+    )
+    auto_wt.mkdir()
     _record_pr(paths, "auto", "https://github.com/acme/repo/pull/7")
     append_status(paths, "auto", "PR_OPENED", "https://github.com/acme/repo/pull/7")
 
@@ -232,8 +241,17 @@ def test_watcher_manual_pr_never_merges(tmp_path: Path) -> None:
     from clk_harness.orchestration.crew.state import append_status, create_task
 
     paths = Paths(tmp_path)
-    create_task(paths, "manual", title="manual merge", shape="ship", mode="direct-pr", branch="clk/manual", worktree=str(tmp_path / "wt-manual"))
-    (tmp_path / "wt-manual").mkdir()
+    manual_wt = tmp_path / "wt-manual"
+    create_task(
+        paths,
+        "manual",
+        title="manual merge",
+        shape="ship",
+        mode="direct-pr",
+        branch="clk/manual",
+        worktree=str(manual_wt),
+    )
+    manual_wt.mkdir()
     _record_pr(paths, "manual", "https://github.com/acme/repo/pull/8")
     append_status(paths, "manual", "PR_OPENED", "https://github.com/acme/repo/pull/8")
 
