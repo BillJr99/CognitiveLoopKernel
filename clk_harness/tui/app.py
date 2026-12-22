@@ -932,9 +932,6 @@ class TuiApp:
                 n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 5
                 self.worker.submit(Job("loop", {"mode": mode, "n": n}))
                 return True
-            if cmd == "stop":
-                self.worker.submit(Job("stop"))
-                return True
             if cmd == "provider":
                 # `/provider <name>` still switches the active provider;
                 # the config subcommands go through the slash router.
@@ -942,9 +939,6 @@ class TuiApp:
                     self.worker.submit(Job("slash", msg[1:]))
                 else:
                     self.worker.submit(Job("provider", args[0]))
-                return True
-            if cmd == "status":
-                self.worker.submit(Job("status"))
                 return True
             if cmd == "gauntlet":
                 self.worker.submit(Job("gauntlet", args[0] if args else ""))

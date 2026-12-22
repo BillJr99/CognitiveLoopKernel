@@ -284,3 +284,32 @@ def test_mcp_add_refuses_a_literal_secret_in_any_server_field(worker: Worker) ->
     logged = "\n".join(line.text for line in worker.state.log)
     assert "refused" in logged
     assert secret not in logged
+
+
+def test_mcp_add_allows_a_var_reference_under_a_reserved_field_name(worker: Worker) -> None:
+    store = worker.paths.root / ".mcp.json"
+    store.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    worker._do_mcp(["add", "good", "command=npx", "token=$MY_TOKEN"])
+    data = json.loads(store.read_text(encoding="utf-8"))
+    assert data["mcpServers"]["good"]["token"] == "$MY_TOKEN"
+
+
+def test_headless_stdin_runs_slash_commands(tmp_path: Path) -> None:
+    from clk_harness.tui.commands import run_headless_slash
+
+    paths = Paths(root=tmp_path)
+    paths.ensure()
+    out: list = []
+    run_headless_slash(
+        paths,
+        ["/provider add anthropic anthropic api_key_env=MY_ANTHROPIC_KEY", "/provider list"],
+        emit=out.append,
+    )
+    text = "\n".join(out)
+    assert "MY_ANTHROPIC_KEY" in text
+    cfg = _cfg_paths(paths)
+    assert cfg["providers"]["anthropic"]["api_key_env"] == "MY_ANTHROPIC_KEY"
+
+
+def _cfg_paths(paths: Paths) -> dict:
+    return yaml.safe_load((paths.root / ".clk" / "config.yaml").read_text(encoding="utf-8"))

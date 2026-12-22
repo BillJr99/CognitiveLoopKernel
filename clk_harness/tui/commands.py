@@ -84,6 +84,8 @@ SLASH_COMMANDS = {
     "budget",
     "pause",
     "resume",
+    "status",
+    "stop",
 }
 
 
@@ -117,6 +119,52 @@ def _kv_args(args: List[str]) -> Dict[str, Any]:
 
 
 _MCP_ADD_USAGE = "usage: /mcp add <name> [command=..|url=..] [args=a,b] [env.NAME=$VAR]"
+
+
+def run_headless_slash(paths: Path, lines: List[str], emit: Any = print) -> int:
+    """Run piped slash commands without a TUI and print each reply line.
+
+    Used by ``cat "/provider add ..." | clk`` and ``clk --headless`` reading stdin.
+    Only the pure/config commands make sense here; loops are not started.
+    """
+    from ..orchestration import Evaluator
+    from .dashboard import DashboardState
+
+    root = paths.root if isinstance(paths, Paths) else Path(paths)
+    state = DashboardState(
+        ["chief"],
+        paths=Paths(root=root),
+        agents_cfg={"agents": {"chief": {"provider": "shell"}}},
+    )
+    state.provider = "shell"
+    worker = Worker.__new__(Worker)
+    worker.paths = Paths(root=root)
+    worker.state = state
+    worker.clk_cfg = {}
+    worker.providers_cfg = {}
+    worker.runner = _StubHeadlessRunner()
+    worker.evaluator = Evaluator(root)
+    worker._last_eval_score = 0.0
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith("/"):
+            emit(f"not a command: {line}")
+            continue
+        worker._do_slash(line[1:])
+    for _, text in state.conversation:
+        if text:
+            emit(text)
+    return 0
+
+
+class _StubHeadlessRunner:
+    observer = None
+    clk_cfg: Dict[str, Any] = {}
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the headless slash path does not dispatch agents")
 
 
 def _diff_lines(old: str, new: str) -> List[str]:
@@ -774,6 +822,11 @@ class Worker(threading.Thread):
         elif cmd == "resume":
             self.state.resume()
             self.state.add_system_message("resumed.")
+        elif cmd == "status":
+            self._emit_status()
+        elif cmd == "stop":
+            self.state.request_stop()
+            self.state.add_system_message("stop requested: the loop ends after the current cycle.")
 
     def _do_provider(self, args: List[str]) -> None:
         action = (args[0] if args else "list").lower()
@@ -902,9 +955,9 @@ class Worker(threading.Thread):
     def _mutate_mcp(self, note: str, mutate: Any) -> bool:
         """Apply ``mutate(servers)`` to the live MCP store and show the diff, or refuse.
 
-        Not atomic: the store is read here and written a moment later, so another
-        writer in that window would be lost. The config is only edited through this
-        command today, but a future caller should not rely on the pair.
+        The read and the write are two steps, so two concurrent editors could lose
+        one write; this TUI command is the only writer today, and a future caller
+        that allows concurrency must serialise it (a file lock around both steps).
         """
         loaded = self._mcp_load()
         if loaded is None:
@@ -921,8 +974,22 @@ class Worker(threading.Thread):
                         raise MCPError(f"{path}: every server must be a mapping")
                 # Refuse a literal secret in any scalar field, using the same
                 # key-like rule as the YAML store; `env` is checked separately.
+                # A forbidden-looking key whose value is a $VAR reference is a
+                # variable name, not a pasted key, so it is allowed through.
+                import re as _re
+
+                env_ref = _re.compile(r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
                 clean = {
-                    name: {key: value for key, value in spec.items() if key != "env"}
+                    name: {
+                        key: value
+                        for key, value in spec.items()
+                        if key != "env"
+                        and not (
+                            str(key).lower() in ("api_key", "key", "token", "secret", "password")
+                            and isinstance(value, str)
+                            and env_ref.match(value)
+                        )
+                    }
                     for name, spec in servers.items()
                 }
                 _check_no_literals(clean, "", path)
