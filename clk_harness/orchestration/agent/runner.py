@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 from ...config import Paths
 from ...log import get_logger, log_exception
 from ...mcp_client import ConfigError, MCPError, load_servers, write_passthrough
+from ...pricing import estimate_usd
 from ...providers import AgentProvider, AgentRequest, AgentResponse, load_provider
 from ...user_config import load_config as load_user_config
 from ...utils.activity_log import log_event
@@ -64,8 +65,30 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
         self._mcp_servers: Optional[Dict[str, Any]] = None
         self._mcp_config_path: Optional[Path] = None
         self._mcp_config_written = False
+        # Slice 7 budget accounting: every dispatch adds its estimated cost
+        # and tokens here so the loops can charge the run's budget.
+        self.session_usd: float = 0.0
+        self.session_tokens: int = 0
 
     # -- public ------------------------------------------------------------
+
+    def _account_usage(self, provider: AgentProvider, resp: AgentResponse) -> None:
+        """Add one response's estimated USD and tokens to the session totals."""
+        usage = resp.usage or {}
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        if not in_tok and not out_tok:
+            total = int(usage.get("total_tokens") or 0)
+            in_tok, out_tok = total // 2, total - total // 2
+        cfg = getattr(provider, "config", None)
+        cfg = cfg if isinstance(cfg, dict) else {}
+        try:
+            self.session_usd += float(
+                estimate_usd(provider.name, cfg.get("model"), in_tok, out_tok, cfg)
+            )
+        except Exception as exc:
+            logger.debug("usage accounting failed: %s", exc)
+        self.session_tokens += in_tok + out_tok
 
     def get_agent(self, name: str) -> AgentSpec:
         cfg = (self.agents_cfg.get("agents") or {}).get(name)
@@ -772,6 +795,7 @@ class AgentRunner(PromptsMixin, TranscriptMixin):
             )
             if backoff_s > 0:
                 time.sleep(backoff_s * (2 ** (attempt - 1)))
+        self._account_usage(provider, resp)
         finished = datetime.now().isoformat(timespec="seconds")
         run = AgentRun(
             agent=agent.name,

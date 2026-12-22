@@ -310,3 +310,56 @@ export function useHarnessLogs(wsId: string | null, enabled = true) {
     refetchInterval: 3000,
   });
 }
+
+export function useCrewTasks(ws: string | null) {
+  return useQuery({
+    enabled: !!ws,
+    queryKey: ["crew-tasks", ws],
+    queryFn: () => apiGet<{ ok: boolean; tasks: import("./types").CrewTask[]; count: number }>(`/api/workspaces/${ws}/crew`),
+    refetchInterval: 5_000,
+  });
+}
+
+export function useCrewMode(ws: string | null) {
+  return useQuery({
+    enabled: !!ws,
+    queryKey: ["crew-mode", ws],
+    queryFn: () =>
+      apiGet<{ ok: boolean; mode: { quiet: boolean; afk: boolean } }>(`/api/workspaces/${ws}/crew/mode`),
+    refetchInterval: 10_000,
+  });
+}
+
+export function useCrewBearings(ws: string | null) {
+  return useQuery({
+    enabled: !!ws,
+    queryKey: ["crew-bearings", ws],
+    queryFn: () =>
+      apiGet<{ ok: boolean; text: string }>(`/api/workspaces/${ws}/crew/bearings`),
+    refetchInterval: 15_000,
+  });
+}
+
+export function useCancelCrewTask(ws: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (taskId: string) =>
+      apiPost<{ ok: boolean }>(`/api/workspaces/${ws}/crew/${taskId}/cancel`),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["crew-tasks", ws] });
+      qc.invalidateQueries({ queryKey: ["activity"] });
+    },
+  });
+}
+
+export function useSetCrewMode(ws: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ quiet, afk }: { quiet?: boolean; afk?: boolean }) =>
+      apiPut<{ ok: boolean; mode: { quiet: boolean; afk: boolean } }>(
+        `/api/workspaces/${ws}/crew/mode`,
+        { quiet, afk },
+      ),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["crew-mode", ws] }),
+  });
+}
