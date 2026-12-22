@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -359,7 +360,7 @@ def test_rest_in_container_registers_crew_task_and_honors_cap(tmp_path: Path, mo
 def _init_repo(paths: Paths) -> None:
     subprocess.run(["git", "init", "-b", "main"], cwd=paths.root, check=True)
     subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test",
+        ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test",
          "commit", "--allow-empty", "-m", "initial"],
         cwd=paths.root, check=True,
     )
@@ -399,6 +400,7 @@ def test_cli_launches_worktree_but_rejects_push(tmp_path: Path, monkeypatch, cap
     assert task and task.worktree == str(wt_dir(paths, task.id))
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
 @pytest.mark.parametrize("isolated", [False, True])
 def test_cli_admits_direct_container_start(tmp_path: Path, monkeypatch, capsys, isolated) -> None:
     from clk_harness import cli
@@ -466,6 +468,12 @@ def test_cli_admits_direct_container_start(tmp_path: Path, monkeypatch, capsys, 
         for root, branch in [(wt, task.branch), (paths.root, "main")]:
             assert subprocess.check_output(["git", "branch", "--show-current"], cwd=root, text=True).strip() == branch
     assert not slot.exists()
+    if not isolated:
+        retry = parser.parse_args(["overnight", "--resume", "custom", "--worktree"])
+        assert retry.func(retry) == 0
+        updated = load_task(paths, task.id)
+        assert updated and updated.worktree == str(wt) and updated.branch == "custom"
+        assert run_calls.pop() == wt
     for other in ("a", "b", "c"):
         assert reserve_slot(paths, other, max_parallel=3)
     assert args.func(args) == 2
@@ -473,6 +481,7 @@ def test_cli_admits_direct_container_start(tmp_path: Path, monkeypatch, capsys, 
     assert len(run_calls) == 1
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
 def test_web_runs_in_worktree(tmp_path: Path, monkeypatch) -> None:
     from clk_harness.orchestration.crew.worktrees import wt_dir
 
