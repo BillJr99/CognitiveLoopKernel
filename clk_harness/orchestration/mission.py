@@ -356,10 +356,13 @@ class MissionRunner:
             save_plan(self.paths, plan)
 
         # Final attempt: if every phase is done, run the done-gate once.
-        # The guard runs first so a blocked stop never writes done_granted.md.
-        if not self._turn_end_guard(plan):
+        # The guard runs first so a blocked stop never writes done_granted.md,
+        # and a mission that is already complete is never demoted.
+        if self._mission_complete(plan):
+            plan.status = "done"
+        elif not self._turn_end_guard(plan):
             plan.status = "stalled"
-        if plan.status not in ("done", "stalled"):
+        elif plan.status not in ("done", "stalled"):
             if plan.all_done():
                 gate = self._maybe_finish(plan, charter, self._evaluate(dry_run)[0])
                 plan.status = "done" if gate.passed else "stalled"

@@ -86,21 +86,46 @@ def _budget_path(paths: Paths) -> Path:
 
 
 def _load_budget(paths: Paths, limit: int) -> Budget:
+    """Read the restart budget; a missing or invalid file means exhausted.
+
+    A torn or corrupt ``guard_budget.json`` must not silently reset the
+    count to zero, so it fails open (exhausted) instead.
+    """
+    exhausted = Budget(limit=limit, used=limit)
     try:
-        raw = json.loads(_budget_path(paths).read_text(encoding="utf-8"))
-        used = int(raw.get("used", 0))
-    except (OSError, ValueError, TypeError):
-        used = 0
-    return Budget(limit=limit, used=max(0, used))
+        text = _budget_path(paths).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return Budget(limit=limit, used=0)
+    except OSError:
+        return exhausted
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return exhausted
+    if not isinstance(raw, dict):
+        return exhausted
+    used = raw.get("used")
+    if isinstance(used, bool) or not isinstance(used, int) or used < 0:
+        return exhausted
+    return Budget(limit=limit, used=min(used, limit))
 
 
 def _save_budget(paths: Paths, budget: Budget) -> None:
+    """Atomically record the restart budget (temp file plus replace)."""
+    path = _budget_path(paths)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        _budget_path(paths).write_text(
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(
             json.dumps({"used": budget.used, "limit": budget.limit}) + "\n", encoding="utf-8"
         )
+        os.replace(tmp, path)
     except OSError as exc:
         logger.warning("guard: could not record budget: %s", exc)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _pid_alive(pid: int) -> bool:
@@ -109,41 +134,73 @@ def _pid_alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return False
     except OSError:
         return False
     return True
 
 
-def _proc_has_watcher() -> bool:
-    """True when a ``clk watch`` process is visible under ``/proc``."""
-    proc = Path("/proc")
+def _is_watcher_argv(argv: List[str]) -> bool:
+    """True when ``argv`` is a ``clk watch`` / ``python -m clk_harness.cli watch``.
+
+    The ``--once`` form runs a single tick and exits, so it is not a watcher.
+    """
+    if not argv:
+        return False
+    for i, part in enumerate(argv):
+        if part == "-m" and i + 2 < len(argv):
+            if argv[i + 1] == "clk_harness.cli" and argv[i + 2] == "watch":
+                return "--once" not in argv
+    for i in range(len(argv) - 1):
+        if Path(argv[i]).name == "clk" and argv[i + 1] == "watch":
+            return "--once" not in argv
+    return False
+
+
+def _proc_watcher(root: Path, entry: Path) -> bool:
+    """True when ``entry`` is a watcher process whose cwd is ``root``."""
     try:
-        entries = list(proc.iterdir())
+        if (entry / "cwd").resolve() != root:
+            return False
+        raw = (entry / "cmdline").read_bytes()
+    except OSError:
+        return False
+    argv = [part.decode("utf-8", "ignore") for part in raw.split(b"\0") if part]
+    return _is_watcher_argv(argv)
+
+
+def _scan_proc_for_watcher(root: Path) -> bool:
+    """True when any process under ``/proc`` is a watcher for ``root``."""
+    try:
+        entries = list(Path("/proc").iterdir())
     except OSError:
         return False
     for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            raw = (entry / "cmdline").read_bytes()
-        except OSError:
-            continue
-        cmdline = raw.replace(b"\0", b" ").decode("utf-8", "ignore")
-        if "clk watch" in cmdline or "clk_harness.cli watch" in cmdline:
+        if entry.name.isdigit() and _proc_watcher(root, entry):
             return True
     return False
 
 
-def watcher_healthy(paths: Paths) -> bool:
-    """True when a recorded watcher pid is alive, or one is running anyway."""
+def _read_pid(paths: Paths) -> int:
     try:
-        pid = int(watcher_pid_path(paths).read_text(encoding="utf-8").strip())
+        return int(watcher_pid_path(paths).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        pid = 0
-    if pid > 0 and _pid_alive(pid):
+        return 0
+
+
+def watcher_healthy(paths: Paths) -> bool:
+    """True only for a live watcher process bound to this project.
+
+    The recorded pid is accepted only when its ``/proc`` entry is a
+    ``clk watch`` command whose cwd is this project; otherwise the scan
+    looks for one. A recycled pid or another checkout's watcher cannot
+    make this project look guarded.
+    """
+    root = paths.root.resolve()
+    pid = _read_pid(paths)
+    if pid > 0 and _pid_alive(pid) and _proc_watcher(root, Path("/proc") / str(pid)):
         return True
-    return _proc_has_watcher()
+    return _scan_proc_for_watcher(root)
 
 
 def _active_overnight_runs(paths: Paths) -> List[str]:
@@ -167,15 +224,16 @@ def in_flight(paths: Paths) -> List[str]:
     """Crew tasks and overnight runs that are still running.
 
     A crew task is in flight while it is not reconciled dead and its newest
-    status marker is not ``DONE``; an overnight run while its ``ACTIVE`` run id
-    has no matching ``end-state.json``.
+    status marker is not terminal (``DONE``, ``MERGED``, ``FAILED``); an
+    overnight run while its ``ACTIVE`` run id has no matching
+    ``end-state.json``.
     """
     active: List[str] = []
     for task in list_tasks(paths):
         if task.status == STATUS_DEAD:
             continue
         folded = fold_status(paths, task.id)
-        if str(folded.get("status") or "") == "DONE":
+        if str(folded.get("status") or "") in ("DONE", "MERGED", "FAILED"):
             continue
         active.append(f"crew:{task.id}")
     active.extend(f"overnight:{name}" for name in _active_overnight_runs(paths))
@@ -312,4 +370,5 @@ def ensure_watcher(
     if started is None:
         logger.warning("guard: watcher did not start; in-flight: %s", ", ".join(active))
         return False
-    return True
+    # The restart is only an attempt; health is confirmed by the probe.
+    return bool(alive_fn(paths))
