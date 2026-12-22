@@ -35,3 +35,11 @@ def test_headless_json_lines_parse(tmp_path: Path, flags: tuple[str, str]) -> No
     assert (tmp_path / expected / "PROMPT.md").is_file()
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert events == [{"event": "project_created", "project": expected}]
+
+
+def test_readme_quick_start_does_not_use_prompt_as_a_goal() -> None:
+    """`prompt` is a real subcommand now, so it cannot be the example goal."""
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert 'clk "prompt"' not in readme
+    assert 'clk --headless "prompt"' not in readme
+    assert '--name demo "prompt"' not in readme
