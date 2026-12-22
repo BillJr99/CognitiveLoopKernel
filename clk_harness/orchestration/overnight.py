@@ -444,7 +444,7 @@ def register_overnight_crew_task(
     Returns the task id when admitted, or None when the crew cap is full.
     Idempotent for an already-registered run name.
     """
-    from .crew.state import append_status, create_task
+    from .crew.state import create_task
     from .crew.state import task_dir as crew_task_dir
     from .crew.worktrees import max_parallel as crew_max_parallel
     from .crew.worktrees import release_slot, reserve_slot
@@ -459,10 +459,9 @@ def register_overnight_crew_task(
             return task_id
         return None
     max_p = crew_max_parallel(_load_clk_cfg(paths))
-    if not reserve_slot(paths, task_id, max_parallel=max_p):
-        return None
     branch_name = branch or f"overnight/{run_name}"
-    try:
+
+    def _create() -> None:
         create_task(
             paths,
             task_id,
@@ -472,11 +471,12 @@ def register_overnight_crew_task(
             worktree=worktree or "",
             profile="overnight",
         )
-    except Exception:
-        # The slot was already reserved; do not leave it behind for 24 hours.
-        release_slot(paths, task_id)
-        raise
-    append_status(paths, task_id, "CREATED", f"overnight run {run_name}")
+    # The task is created while the slot flock is held, so two processes
+    # registering the same name cannot both create it: the loser sees the slot
+    # already there and takes the idempotent path. create_task emits the single
+    # CREATED line, so the acceptance check sees exactly one per admitted run.
+    if not reserve_slot(paths, task_id, max_parallel=max_p, then=_create):
+        return None
     return task_id
 
 

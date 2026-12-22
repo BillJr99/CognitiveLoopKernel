@@ -253,3 +253,38 @@ def test_failed_create_task_releases_the_slot(
             paths, run_name="nightly", objective="x", branch="b", worktree=""
         )
     assert not (crew_dir(paths) / "slots" / "overnight-nightly").exists()
+
+
+def test_reserve_slot_runs_then_only_for_the_caller_that_creates_it(tmp_path: Path) -> None:
+    """A repeated name must not run ``then`` twice, so one registration makes one task."""
+    from clk_harness.orchestration.crew.worktrees import reserve_slot
+
+    paths = Paths(tmp_path)
+    calls: list[int] = []
+    assert reserve_slot(paths, "overnight-nightly", max_parallel=1, then=lambda: calls.append(1)) is True
+    assert reserve_slot(paths, "overnight-nightly", max_parallel=1, then=lambda: calls.append(2)) is True
+    assert calls == [1]
+
+
+def test_register_crew_task_creates_the_task_once_under_the_slot_lock(tmp_path: Path) -> None:
+    """Two same-name registrations at once produce one task and one CREATED line."""
+    import threading
+
+    from clk_harness.orchestration import overnight as overnight_mod
+
+    paths = Paths(tmp_path)
+    results: list[object] = [None, None]
+
+    def _run(i: int) -> None:
+        results[i] = overnight_mod.register_overnight_crew_task(
+            paths, run_name="nightly", objective="x", branch="overnight/nightly", worktree=""
+        )
+
+    threads = [threading.Thread(target=_run, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert results == ["overnight-nightly", "overnight-nightly"]
+    log = (paths.state / "crew" / "overnight-nightly" / "status.log").read_text(encoding="utf-8")
+    assert log.count("CREATED") == 1

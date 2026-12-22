@@ -14,12 +14,13 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 try:  # fcntl is unavailable on some platforms; the slot gate is Linux-only.
     import fcntl
@@ -154,12 +155,24 @@ def _require_flock() -> None:
         raise WorktreeError("crew slots require fcntl (Linux-only)")
 
 
-def reserve_slot(paths: Paths, name: str, *, max_parallel: int = DEFAULT_MAX_PARALLEL) -> bool:
+def reserve_slot(
+    paths: Paths,
+    name: str,
+    *,
+    max_parallel: int = DEFAULT_MAX_PARALLEL,
+    then: Optional[Callable[[], None]] = None,
+) -> bool:
     """Atomically reserve one concurrent slot across processes.
 
     Uses marker files under ``.clk/state/crew/slots/`` guarded by one flock so
     independent callers cannot take the same last slot. Slot files older than
     ``STALE_SLOT_S`` are reclaimed first, so a crashed run does not pin a slot.
+
+    ``then``, when given, runs while the flock is held, immediately after the
+    slot file is created and only for the caller that created it. A caller that
+    finds the slot already there returns True without running it, so a
+    same-name registration performed under ``then`` happens exactly once. If
+    ``then`` raises, the new slot file is removed again.
     """
     _require_flock()
     slots = _slots_dir(paths)
@@ -181,6 +194,13 @@ def reserve_slot(paths: Paths, name: str, *, max_parallel: int = DEFAULT_MAX_PAR
             fd = os.open(str(mine), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             with os.fdopen(fd, "w", encoding="utf-8") as out:
                 out.write(name)
+            if then is not None:
+                try:
+                    then()
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        mine.unlink()
+                    raise
             return True
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
