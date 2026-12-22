@@ -809,13 +809,15 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     """Hands-off overnight loop; re-executes inside CLK's Docker container by default."""
     from .orchestration import sandbox, sandbox_launcher
     from .orchestration.overnight import (
-        OvernightAlreadyRunningError,
         OvernightConfig,
         OvernightError,
         OvernightRun,
         clear_active_run,
+        overnight_branch,
+        overnight_checkout,
+        release_overnight_crew_task,
         require_reservation,
-        run_serialized_start,
+        start_overnight_task,
         validate_run_name,
     )
     from .utils.activity_log import log_event
@@ -844,14 +846,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         print("overnight: --push is not supported yet", file=sys.stderr)
         return 2
 
-    if getattr(args, "worktree", False):
-        # Recorded gap (s22): an isolated overnight worktree is still not plumbed
-        # through the container launch, so the flag stays refused rather than
-        # registering a crew task whose worktree does not exist. See
-        # docs/QUICKSTART.md.
-        print("overnight: --worktree is not supported yet", file=sys.stderr)
-        return 2
-
+    isolated = bool(getattr(args, "worktree", False))
     existing_run_id = str(getattr(args, "run_id", None) or "").strip()
 
     if not sandbox.in_container() and not allow_unsandboxed:
@@ -861,45 +856,18 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             argv += ["--run-id", run_id]
         log_path = paths.logs / f"overnight-{run_name}.log"
         try:
-            def _launch_docker() -> object:
-                from .orchestration.overnight import register_overnight_crew_task, release_overnight_crew_task
-                admitted = register_overnight_crew_task(
-                    paths,
-                    run_name=run_name,
-                    objective=objective,
-                    branch=resume or f"overnight/{run_name}",
-                    # --worktree is refused above until the isolated worktree exists.
-                    worktree="",
-                )
-                if admitted is None:
-                    raise OvernightAlreadyRunningError(
-                        f"overnight run {run_name!r} refused: crew cap full"
-                    )
-                try:
-                    return sandbox_launcher.launch_background(
-                        sandbox_launcher.docker_runner_background,
-                        cfg,
-                        str(paths.root),
-                        argv=argv,
-                        log_path=str(log_path),
-                    )
-                except Exception:
-                    release_overnight_crew_task(paths, run_name)
-                    raise
-
-            handle = run_serialized_start(paths, run_name, run_id, _launch_docker)
+            handle = start_overnight_task(
+                paths, run_name, run_id, objective, resume, isolated,
+                lambda project: sandbox_launcher.launch_background(
+                    sandbox_launcher.docker_runner_background, cfg, str(project.root),
+                    argv=argv, log_path=str(log_path),
+                ),
+                docker=True,
+            )
             log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
             print(f"overnight started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}", file=sys.stderr)
-        except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
+        except (OvernightError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
-            # A refused start may still have registered the crew task before
-            # the launch failed; remove it so no orphan task is left behind.
-            try:
-                from .orchestration.overnight import release_overnight_crew_task
-
-                release_overnight_crew_task(paths, run_name)
-            except Exception:  # noqa: BLE001 - cleanup must not mask the refusal
-                pass
             print(
                 f"overnight refused outside container: {exc} "
                 f"(pass {sandbox.OVERRIDE_FLAG} to override)",
@@ -923,13 +891,22 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         if existing_run_id:
             require_reservation(paths, run_name, run_id)
         else:
-            run_serialized_start(paths, run_name, run_id, lambda: None)
+            paths = start_overnight_task(
+                paths, run_name, run_id, objective, resume, isolated, lambda worker: worker,
+            )
     except OvernightError as exc:
         log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
         print(f"overnight refused: {exc}", file=sys.stderr)
         close_log()
         return 2
     try:
+        if existing_run_id and isolated:
+            try:
+                paths = overnight_checkout(paths, run_name, overnight_branch(paths, run_name, resume))
+            except OvernightError as exc:
+                print(f"overnight failed: {exc}", file=sys.stderr)
+                close_log()
+                return 2
         if objective:
             try:
                 _capture_idea(paths, objective)
@@ -966,6 +943,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             close_log()
             return 2
     finally:
+        release_overnight_crew_task(paths, run_name)
         clear_active_run(paths, run_name, run_id)
     log_event(
         paths,

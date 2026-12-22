@@ -431,6 +431,64 @@ def assigned_crew_task(paths: Paths, run_name: str = "") -> Optional[Tuple[str, 
     return None
 
 
+def overnight_checkout(paths: Paths, run_name: str, branch: str) -> Paths:
+    """Create or reuse the checkout where the worker sees the mounted repository."""
+    from .crew.worktrees import wt_dir
+
+    directory = wt_dir(paths, f"overnight-{run_name}")
+    git = OvernightGit(paths.root)
+    if directory.resolve() != directory.absolute():
+        raise OvernightError("overnight worktree path contains a symbolic link")
+    if directory.exists():
+        checkout = OvernightGit(directory)
+        if (
+            not (directory / ".git").is_file()
+            or checkout.current_branch() != branch
+            or checkout._run("rev-parse", "--path-format=absolute", "--git-common-dir")
+            != git._run("rev-parse", "--path-format=absolute", "--git-common-dir")
+        ):
+            raise OvernightError(f"existing overnight worktree does not match {branch}")
+    else:
+        git._run("check-ref-format", "--branch", branch)
+        exists = git._run("branch", "--list", branch).strip()
+        args = [str(directory), branch] if exists else ["-b", branch, str(directory), "HEAD"]
+        git._run("worktree", "add", *args)
+    return Paths.for_worktree(paths, directory)
+
+
+def start_overnight_task(
+    paths: Paths, run_name: str, run_id: str, objective: str, resume: Optional[str],
+    isolated: bool, launch: Callable[[Paths], _T], *, docker: bool = False,
+) -> _T:
+    """Reserve the name and crew slot together. Only the worker checks out files."""
+    from .crew.worktrees import wt_dir
+
+    def admit() -> _T:
+        branch = overnight_branch(paths, run_name, resume)
+        directory = wt_dir(paths, f"overnight-{run_name}") if isolated else None
+        task = register_overnight_crew_task(
+            paths, run_name=run_name, objective=objective, branch=branch,
+            worktree=str(directory) if directory else "",
+        )
+        if task is None:
+            raise OvernightAlreadyRunningError(f"overnight run {run_name!r} refused: crew cap full")
+        try:
+            worker = overnight_checkout(paths, run_name, branch) if isolated and not docker else paths
+            return launch(worker)
+        except BaseException:
+            release_overnight_crew_task(paths, run_name)
+            raise
+
+    return run_serialized_start(paths, run_name, run_id, admit)
+
+
+def overnight_branch(paths: Paths, run_name: str, resume: Optional[str]) -> str:
+    if resume:
+        return resume
+    previous = (load_end_state(paths, run_name) or {}).get("branch")
+    return previous if isinstance(previous, str) and previous else f"overnight/{run_name}"
+
+
 def register_overnight_crew_task(
     paths: Paths,
     *,

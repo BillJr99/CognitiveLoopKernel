@@ -100,6 +100,8 @@ export function CrewTab() {
   const setMode = useSetCrewMode(activeId);
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const [cancelError, setCancelError] = useState<string | null>(null);
+
   if (!activeId) {
     return (
       <EmptyState
@@ -122,9 +124,12 @@ export function CrewTab() {
   const afk = Boolean(modeQuery.data?.mode.afk);
 
   async function handleCancel(taskId: string) {
+    setCancelError(null);
     setBusyId(taskId);
     try {
       await cancel.mutateAsync(taskId);
+    } catch {
+      setCancelError(`Could not cancel ${taskId}. Refresh the task list and try again.`);
     } finally {
       setBusyId(null);
     }
@@ -132,6 +137,7 @@ export function CrewTab() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
+      {cancelError && <p role="alert">{cancelError}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h2 className="font-display text-lg font-semibold text-[var(--color-frost)]">Crew</h2>
