@@ -5,9 +5,11 @@ Pure filesystem and fake clock; no git, tmux, pi, gh, docker, network or model c
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from pathlib import Path
+from typing import Optional
 
 from clk_harness.config import Paths
 from clk_harness.orchestration.crew import markers
@@ -174,3 +176,108 @@ def test_pr_opened_task_polled_on_tick(tmp_path: Path) -> None:
     assert any(cmd[:3] == ["gh", "pr", "merge"] for cmd in calls)
     log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
     assert "PR_MERGED" in log
+
+
+def _pr_watcher(paths: Paths, runner, *, now: float = 100.0, yolo: bool = False) -> Watcher:
+    return Watcher(paths, alive_fn=lambda task: True, now=lambda: now, pr_runner=runner, pr_yolo=yolo)
+
+
+def _record_pr(paths: Paths, task_id: str, url: str, *, state: str = "open", pr_yolo: Optional[bool] = None) -> None:
+    meta_path = paths.state / "crew" / task_id / "meta.json"
+    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    raw["pr_url"] = url
+    raw["pr_state"] = state
+    if pr_yolo is not None:
+        raw["pr_yolo"] = pr_yolo
+    meta_path.write_text(json.dumps(raw), encoding="utf-8")
+
+
+def test_watcher_persists_effective_policy_across_pending_to_clean(tmp_path: Path) -> None:
+    """A task's own yolo policy drives the merge, not a global watcher flag."""
+    import json
+
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status, create_task
+
+    paths = Paths(tmp_path)
+    create_task(paths, "auto", title="auto merge", shape="ship", mode="direct-pr+yolo", branch="clk/auto", worktree=str(tmp_path / "wt-auto"))
+    (tmp_path / "wt-auto").mkdir()
+    _record_pr(paths, "auto", "https://github.com/acme/repo/pull/7")
+    append_status(paths, "auto", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+
+    views = {"n": 0}
+
+    def runner(argv, cwd=None):
+        args = list(argv)
+        if args[:3] == ["gh", "pr", "view"]:
+            views["n"] += 1
+            merge_state = "BLOCKED" if views["n"] == 1 else "CLEAN"
+            return CommandResult(0, json.dumps({"state": "OPEN", "mergeStateStatus": merge_state}), "")
+        if args[:3] == ["gh", "pr", "merge"]:
+            return CommandResult(0, "", "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner)
+    watcher.tick()
+    assert "PR_MERGED" not in (paths.state / "crew" / "auto" / "status.log").read_text(encoding="utf-8")
+    watcher.tick()
+    assert "PR_MERGED" in (paths.state / "crew" / "auto" / "status.log").read_text(encoding="utf-8")
+
+
+def test_watcher_manual_pr_never_merges(tmp_path: Path) -> None:
+    """A manual task's policy is not overridden by the watcher default."""
+    import json
+
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status, create_task
+
+    paths = Paths(tmp_path)
+    create_task(paths, "manual", title="manual merge", shape="ship", mode="direct-pr", branch="clk/manual", worktree=str(tmp_path / "wt-manual"))
+    (tmp_path / "wt-manual").mkdir()
+    _record_pr(paths, "manual", "https://github.com/acme/repo/pull/8")
+    append_status(paths, "manual", "PR_OPENED", "https://github.com/acme/repo/pull/8")
+
+    def runner(argv, cwd=None):
+        args = list(argv)
+        if args[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), "")
+        if args[:3] == ["gh", "pr", "merge"]:
+            return CommandResult(0, "", "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=True)
+    watcher.tick()
+    log = (paths.state / "crew" / "manual" / "status.log").read_text(encoding="utf-8")
+    assert "PR_MERGED" not in log
+    assert "PR_OPENED" in log
+
+
+def test_watcher_cleanup_uses_injected_runner(tmp_path: Path) -> None:
+    """Merged cleanup goes through the injected runner, never subprocess."""
+    import json
+
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status, create_task
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt-cleanup"
+    wt.mkdir()
+    create_task(paths, "clean", title="cleanup", shape="ship", mode="direct-pr", branch="clk/clean", worktree=str(wt))
+    _record_pr(paths, "clean", "https://github.com/acme/repo/pull/9", pr_yolo=True)
+    append_status(paths, "clean", "PR_OPENED", "https://github.com/acme/repo/pull/9")
+    calls = []
+
+    def runner(argv, cwd=None):
+        args = list(argv)
+        calls.append(args)
+        if args[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), "")
+        if args[:3] == ["gh", "pr", "merge"]:
+            return CommandResult(0, "", "")
+        if args[:2] == ["git", "worktree"]:
+            return CommandResult(0, "", "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=True)
+    watcher.tick()
+    assert ["git", "worktree", "remove", str(wt)] in calls

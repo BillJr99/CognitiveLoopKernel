@@ -147,10 +147,16 @@ def test_yolo_merges_only_when_green(tmp_path: Path) -> None:
     assert already.ok is True
     assert fake.subcommands("gh", "merge") == []
 
+    (task_dir(paths, "slice1") / "meta.json").write_text(
+        '{"id":"slice1","pr_url":"https://github.com/acme/repo/pull/7","pr_state":"open"}',
+        encoding="utf-8",
+    )
     green = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake)
     assert green.ok is True
     assert green.reason == "merged"
-    assert fake.subcommands("gh", "merge") == [["gh", "pr", "merge", "--merge"]]
+    assert fake.subcommands("gh", "merge") == [
+        ["gh", "pr", "merge", "https://github.com/acme/repo/pull/7", "--merge"]
+    ]
     assert policy.yolo is True
 
 
@@ -189,9 +195,14 @@ def test_no_remote_degrades(tmp_path: Path) -> None:
 def test_poll_pr_reads_state_and_merge_status(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    (task_dir(paths, "slice1") / "meta.json").write_text(
+        json.dumps({"id": "slice1", "pr_url": url, "pr_state": "open"}),
+        encoding="utf-8",
+    )
     payload = json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"})
     fake = FakeRunner(results={
-        ("gh", "pr", "view", "--json", "state,mergeStateStatus"): CommandResult(0, payload, ""),
+        ("gh", "pr", "view", url, "--json", "state,mergeStateStatus"): CommandResult(0, payload, ""),
     })
 
     status = poll_pr(paths, task, runner=fake)
@@ -200,7 +211,7 @@ def test_poll_pr_reads_state_and_merge_status(tmp_path: Path) -> None:
     assert status.merge_state == "CLEAN"
     assert status.merged is False
     assert status.available is True
-    assert fake.subcommands("gh", "view") == [["gh", "pr", "view", "--json", "state,mergeStateStatus"]]
+    assert fake.subcommands("gh", "view") == [["gh", "pr", "view", url, "--json", "state,mergeStateStatus"]]
 
 def test_open_pr_uses_explicit_branch_ref(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
@@ -275,3 +286,63 @@ def test_merge_pr_records_merged_state(tmp_path: Path) -> None:
     meta = json.loads((task_dir(paths, "slice1") / "meta.json").read_text(encoding="utf-8"))
     assert meta["pr_url"] == url
     assert meta["pr_state"] == "merged"
+
+
+def test_poll_pr_requires_recorded_url(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    # meta.json has no pr_url; there is no recorded PR to inspect.
+    fake = FakeRunner(results={
+        ("gh", "pr", "view", "--json", "state,mergeStateStatus"): CommandResult(
+            0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', ""
+        ),
+    })
+
+    status = poll_pr(paths, task, runner=fake)
+
+    assert status.available is False
+    assert fake.subcommands("gh", "view") == []
+
+
+def test_poll_pr_uses_explicit_target(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    fake = FakeRunner(results={
+        ("gh", "pr", "view", "https://github.com/acme/repo/pull/9", "--json", "state,mergeStateStatus"): CommandResult(
+            0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', ""
+        ),
+    })
+
+    status = poll_pr(paths, task, target="https://github.com/acme/repo/pull/9", runner=fake)
+
+    assert status.available is True
+    assert status.state == "OPEN"
+    assert fake.subcommands("gh", "view") == [
+        ["gh", "pr", "view", "https://github.com/acme/repo/pull/9", "--json", "state,mergeStateStatus"]
+    ]
+
+
+def test_merge_pr_requires_target(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    fake = FakeRunner()
+
+    result = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake)
+
+    assert result.ok is False
+    assert "url" in result.reason.lower()
+    assert fake.subcommands("gh", "merge") == []
+
+
+def test_merge_pr_uses_explicit_target(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/9"
+    fake = FakeRunner(results={
+        ("gh", "pr", "merge", url, "--merge"): CommandResult(0, "", ""),
+    })
+
+    result = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), target=url, runner=fake)
+
+    assert result.ok is True
+    assert fake.subcommands("gh", "merge") == [["gh", "pr", "merge", url, "--merge"]]
