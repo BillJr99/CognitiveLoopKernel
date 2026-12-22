@@ -74,3 +74,21 @@ def test_sandbox_reads_project_yaml(tmp_path: Path) -> None:
     )
     assert mode == "none"
     assert warning is None
+
+
+def test_sandbox_explicit_none_never_probes_docker(tmp_path: Path) -> None:
+    probed: list = []
+
+    def _probe() -> bool:
+        probed.append(True)
+        return True
+
+    mode, warning = sandbox.resolve_sandbox_mode(
+        {"sandbox": "none"},
+        dockerenv_path=_host(tmp_path),
+        which=lambda name: "/usr/bin/docker",
+        probe=_probe,
+    )
+    assert mode == "none"
+    assert warning is None
+    assert probed == []
