@@ -150,7 +150,7 @@ def test_pr_opened_task_polled_on_tick(tmp_path: Path) -> None:
     from clk_harness.orchestration.crew.state import append_status
 
     paths = Paths(tmp_path)
-    task = create_task(paths, "t1", title="pr task", worktree=str(tmp_path / "wt"))
+    create_task(paths, "t1", title="pr task", worktree=str(tmp_path / "wt"))
     (tmp_path / "wt").mkdir()
     (paths.state / "crew" / "t1" / "meta.json").write_text(
         '{"id":"t1","pr_url":"https://github.com/acme/repo/pull/7","pr_state":"open"}',
