@@ -172,6 +172,13 @@ def _start_in_container_async(
             log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
         finally:
             clear_active_run(paths, run_name, run_id)
+            # The crew task and its slot live exactly as long as the run.
+            try:
+                from ..orchestration.overnight import release_overnight_crew_task
+
+                release_overnight_crew_task(paths, run_name)
+            except Exception:  # noqa: BLE001 - cleanup must not mask the result
+                pass
 
     threading.Thread(target=_target, daemon=True).start()
 
@@ -187,6 +194,8 @@ async def start_overnight(
     if req.push:
         raise HTTPException(status_code=400, detail="--push is not supported yet")
     if req.worktree:
+        # Recorded gap (s22): the isolated worktree is not created or bound through
+        # the container launch yet; see docs/QUICKSTART.md.
         raise HTTPException(status_code=400, detail="--worktree is not supported yet")
     if not req.objective.strip() and not req.resume:
         raise HTTPException(status_code=400, detail="objective or resume branch is required")
@@ -253,6 +262,23 @@ async def start_overnight(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if sandbox.in_container() or req.allow_unsandboxed:
+        # Inside the container (or an unsandboxed override) this request is the run:
+        # register it as a crew task and take one slot before the loop starts, so the
+        # watcher sees ``overnight-<run>`` and ``crew.max_parallel`` applies. The slot is
+        # released by the loop's own finally and again here if startup fails.
+        from ..orchestration.overnight import register_overnight_crew_task
+
+        admitted = register_overnight_crew_task(
+            paths,
+            run_name=run_name,
+            objective=req.objective.strip(),
+            branch=req.resume or f"overnight/{run_name}",
+            worktree="",
+        )
+        if admitted is None:
+            reason = f"overnight run {run_name!r} refused: crew cap full"
+            log_event(paths, "overnight_refused", run_name=run_name, reason=reason)
+            raise HTTPException(status_code=409, detail=reason)
         try:
             run_serialized_start(
                 paths,
@@ -261,9 +287,11 @@ async def start_overnight(
                 lambda: _start_in_container_async(paths, cfg, run_name, req, run_id),
             )
         except OvernightAlreadyRunningError as exc:
+            _drop_crew_task(paths, run_name)
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            _drop_crew_task(paths, run_name)
             log_exception("webui_api.overnight.start_in_container", exc)
             log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
             raise HTTPException(status_code=500, detail=f"failed to start overnight run: {exc}") from exc

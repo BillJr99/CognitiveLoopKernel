@@ -838,6 +838,10 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         return 2
 
     if getattr(args, "worktree", False):
+        # Recorded gap (s22): an isolated overnight worktree is still not plumbed
+        # through the container launch, so the flag stays refused rather than
+        # registering a crew task whose worktree does not exist. See
+        # docs/QUICKSTART.md.
         print("overnight: --worktree is not supported yet", file=sys.stderr)
         return 2
 

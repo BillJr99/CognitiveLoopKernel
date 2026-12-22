@@ -63,6 +63,8 @@ class PrStatus:
     merge_state: str = ""
     merged: bool = False
     available: bool = False
+    #: The PR url this status was read from, so a merge cannot act on another PR.
+    target: str = ""
 
 
 @dataclass
@@ -187,6 +189,12 @@ def open_pr(
             reason=f"gh pr create failed: {created.stderr.strip() or created.stdout.strip()}",
         )
     url = created.stdout.strip().splitlines()[-1].strip() if created.stdout.strip() else ""
+    if not url:
+        return PrResult(
+            ok=False,
+            degraded=False,
+            reason="gh pr create returned no PR url; nothing recorded",
+        )
     _record_pr(paths, task, url, state="open")
     return PrResult(ok=True, degraded=False, url=url, reason="opened")
 
@@ -229,6 +237,7 @@ def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
         merge_state=merge_state,
         merged=(state == "MERGED"),
         available=True,
+        target=url,
     )
 
 
@@ -244,7 +253,25 @@ def merge_pr(
     green and left alone, so the caller can wait for the checks.
     """
     if status.merged or status.state == "MERGED":
-        _record_pr(paths, task, _recorded_pr_url(paths, task), state="merged")
+        url = _recorded_pr_url(paths, task)
+        if not url:
+            # Nothing was recorded and nothing is left to do: that is success.
+            return PrResult(ok=True, degraded=False, reason="already merged")
+        # A status with no target of its own (or no inspection at all) cannot prove
+        # it describes the recorded PR, so it must not authorize recording it merged.
+        if not status.available or not status.target:
+            return PrResult(
+                ok=False,
+                degraded=False,
+                reason="PR status carries no target; refusing to record it as merged",
+            )
+        if status.target != url:
+            return PrResult(
+                ok=False,
+                degraded=False,
+                reason=f"PR status was read from {status.target}, not {url}; refusing to merge",
+            )
+        _record_pr(paths, task, url, state="merged")
         return PrResult(ok=True, degraded=False, reason="already merged")
     if status.state == "CLOSED":
         # A closed PR is terminal (rejected or closed unmerged); never poll it again.
@@ -257,10 +284,26 @@ def merge_pr(
         )
     worktree = Path(task.worktree)
     url = _recorded_pr_url(paths, task)
-    argv = ["gh", "pr", "merge"]
-    if url:
-        argv.append(url)
-    argv.append("--merge")
+    if not url:
+        return PrResult(ok=False, degraded=False, reason="no recorded PR url to merge")
+    # The status must be an actual inspection of this PR; a stale or untargeted
+    # result for another PR must never authorize this merge.
+    if not status.available or not status.target:
+        return PrResult(
+            ok=False,
+            degraded=False,
+            reason="PR status carries no target; refusing to merge",
+        )
+    if status.target != url:
+        return PrResult(
+            ok=False,
+            degraded=False,
+            reason=(
+                "PR status was read from "
+                f"{status.target}, not {url}; refusing to merge"
+            ),
+        )
+    argv = ["gh", "pr", "merge", url, "--merge"]
     try:
         merged = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError) as exc:

@@ -441,8 +441,13 @@ def register_overnight_crew_task(
 
     task_id = f"overnight-{run_name}"
     if crew_task_dir(paths, task_id).is_dir():
-        reserve_slot(paths, task_id, max_parallel=crew_max_parallel(_load_clk_cfg(paths)))
-        return task_id
+        # Idempotent for an already-registered run, but only while it still holds a
+        # slot: a slot reclaimed under a full cap must not let the run proceed.
+        if reserve_slot(
+            paths, task_id, max_parallel=crew_max_parallel(_load_clk_cfg(paths))
+        ):
+            return task_id
+        return None
     max_p = crew_max_parallel(_load_clk_cfg(paths))
     if not reserve_slot(paths, task_id, max_parallel=max_p):
         return None
