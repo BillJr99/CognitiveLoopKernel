@@ -26,7 +26,14 @@ from ...log import get_logger
 from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
 from .modes import MODE_DIRECT_PR, effective_policy
-from .prmode import MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, poll_pr, run_command
+from .prmode import (
+    MARK_PR_MERGED,
+    MARK_PR_OPENED,
+    _recorded_pr_url,
+    merge_pr,
+    poll_pr,
+    run_command,
+)
 from .state import (
     STATUS_DEAD,
     CrewTask,
@@ -419,7 +426,9 @@ class Watcher:
             raw = {}
         if isinstance(raw, dict) and raw.get("pr_yolo") is not None:
             return bool(raw.get("pr_yolo"))
-        policy = effective_policy(dict(self.crew_config or {}), task)
+        # `crew_config` is the crew block, but `effective_policy` expects the outer
+        # config; wrap it so a project-level ship_mode/direct-pr still applies.
+        policy = effective_policy({"crew": dict(self.crew_config or {})}, task)
         if policy.mode == MODE_DIRECT_PR:
             return bool(policy.yolo)
         return bool(self.pr_yolo)
@@ -429,15 +438,22 @@ class Watcher:
         status = str(folded.get("status") or "")
         if status not in {MARK_PR_OPENED, "PR_WAITING"}:
             return
-        pr_status = poll_pr(self.paths, task, runner=self.pr_runner)
+        target = _recorded_pr_url(self.paths, task)
+        pr_status = poll_pr(self.paths, task, runner=self.pr_runner, target=target or None)
         if pr_status.merged or pr_status.state == "MERGED":
-            merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
+            merge_pr(
+                self.paths, task, pr_status, runner=self.pr_runner,
+                target=target or None,
+            )
             append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
             self._cleanup_pr_worktree(task)
             return
         yolo = self._pr_yolo_for(task)
         if yolo:
-            merged = merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
+            merged = merge_pr(
+                self.paths, task, pr_status, runner=self.pr_runner,
+                target=target or None,
+            )
             if merged.ok:
                 append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
                 self._cleanup_pr_worktree(task)

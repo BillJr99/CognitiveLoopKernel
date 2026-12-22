@@ -57,6 +57,8 @@ class PrStatus:
     merge_state: str = ""
     merged: bool = False
     available: bool = False
+    # The PR this status was read from, so a later merge cannot act on another PR.
+    target: str = ""
 
 
 @dataclass
@@ -194,6 +196,11 @@ def open_pr(
             reason=f"gh pr create failed: {created.stderr.strip() or created.stdout.strip()}",
         )
     url = created.stdout.strip().splitlines()[-1].strip() if created.stdout.strip() else ""
+    if not url:
+        return PrResult(
+            ok=False, degraded=False,
+            reason="gh pr create returned no PR url; nothing recorded",
+        )
     _record_pr(paths, task, url, state="open", pr_yolo=policy.yolo)
     return PrResult(ok=True, degraded=False, url=url, reason="opened")
 
@@ -212,8 +219,9 @@ def _recorded_pr_url(paths: Paths, task: Any) -> str:
 def poll_pr(
     paths: Paths,
     task: Any,
-    target: Optional[str] = None,
     runner: Runner = run_command,
+    *,
+    target: Optional[str] = None,
 ) -> PrStatus:
     """Read a PR's state and merge status; ``available`` is False when there is no target.
 
@@ -245,6 +253,7 @@ def poll_pr(
         merge_state=merge_state,
         merged=(state == "MERGED"),
         available=True,
+        target=url,
     )
 
 
@@ -252,8 +261,9 @@ def merge_pr(
     paths: Paths,
     task: Any,
     status: PrStatus,
-    target: Optional[str] = None,
     runner: Runner = run_command,
+    *,
+    target: Optional[str] = None,
 ) -> PrResult:
     """Merge a PR with ``gh pr merge`` only when it is open and clean.
 
@@ -261,20 +271,41 @@ def merge_pr(
     green and left alone, so the caller can wait for the checks. The recorded
     PR url is the default target; an explicit ``target`` overrides it. Without
     either, ``gh pr merge`` would fall back to the current branch, which can
-    act on a different PR, so the call is refused.
+    act on a different PR, so the call is refused. The status must have been read
+    from that same target: a clean result for one PR must never authorize merging
+    another.
     """
-    if status.merged or status.state == "MERGED":
-        _record_pr(paths, task, _recorded_pr_url(paths, task), state="merged")
+    # A caller that passed no explicit target and whose status carries no target of its
+    # own (a legacy/manual call) is still judged on greenness before the url question.
+    if status.state == "MERGED" or status.merged:
+        url = target or _recorded_pr_url(paths, task)
+        if not url:
+            # Nothing is left to do and nothing was recorded; that is success.
+            return PrResult(ok=True, degraded=False, reason="already merged")
+        if status.target and status.target != url:
+            return PrResult(
+                ok=False, degraded=False,
+                reason=f"PR status was read from {status.target}, not {url}; refusing to merge",
+            )
+        _record_pr(paths, task, url, state="merged")
         return PrResult(ok=True, degraded=False, reason="already merged")
     if status.state != "OPEN" or status.merge_state != "CLEAN":
         return PrResult(
             ok=False, degraded=False,
             reason=f"PR not green: state={status.state} merge_state={status.merge_state}",
         )
-    worktree = Path(task.worktree)
     url = target or _recorded_pr_url(paths, task)
     if not url:
         return PrResult(ok=False, degraded=False, reason="no recorded PR url to merge")
+    if status.target and status.target != url:
+        return PrResult(
+            ok=False, degraded=False,
+            reason=(
+                "PR status was read from "
+                f"{status.target}, not {url}; refusing to merge"
+            ),
+        )
+    worktree = Path(task.worktree)
     argv = ["gh", "pr", "merge", url, "--merge"]
     try:
         merged = runner(argv, cwd=worktree)
