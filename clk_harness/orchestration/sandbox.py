@@ -104,9 +104,10 @@ def resolve_sandbox_mode(
     if in_container(environ=environ, dockerenv_path=dockerenv_path):
         return "none", None
     raw = str((cfg or {}).get("sandbox") or "auto").strip().lower()
-    available = docker_available(which=which, probe=probe)
+    # An explicit opt-out must not pay for a docker probe it will discard.
     if raw == "none":
         return "none", None
+    available = docker_available(which=which, probe=probe)
     if available:
         return "docker", None
     return "none", DOCKER_MISSING_WARNING
