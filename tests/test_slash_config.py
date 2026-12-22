@@ -139,13 +139,23 @@ def test_pause_resume_set_state_from_the_ui_thread(worker: Worker) -> None:
 
 def test_new_loop_clears_stop_but_keeps_pause(worker: Worker) -> None:
     worker.state.request_stop()
-    worker._reset_stop_for_new_loop()
+    worker.state.stop_for_new_loop()
     assert not worker.state.is_stop_requested()
 
     worker.state.pause()
-    worker._reset_stop_for_new_loop()
+    worker.state.stop_for_new_loop()
     assert worker.state.is_stop_requested()
     assert worker.state.is_paused()
+
+
+def test_pause_landing_between_the_check_and_the_clear_is_not_lost(worker: Worker) -> None:
+    # The UI thread pauses while the worker is between its old is_paused check and clear_stop:
+    # paused true with no stop requested. The atomic clear must leave both alone.
+    worker.state.pause()
+    worker.state.clear_stop()
+    worker.state.stop_for_new_loop()
+    assert worker.state.is_stop_requested() is False
+    assert worker.state.is_paused() is True
 
 
 def _write_mcp_json(worker: Worker, servers: dict) -> None:
@@ -186,3 +196,53 @@ def test_mcp_add_writes_yaml_only_without_mcp_json(worker: Worker) -> None:
     worker._do_mcp(["add", "fs", "command=npx"])
     cfg = _cfg(worker)
     assert cfg["mcp"]["mcpServers"]["fs"]["command"] == "npx"
+
+
+def test_mcp_add_refuses_an_unreadable_mcp_json(worker: Worker) -> None:
+    import json
+
+    path = worker.paths.root / ".mcp.json"
+    broken = '{"version": 3, "mcpServers": {"old": {"command": "x"}}},'
+    path.write_text(broken, encoding="utf-8")
+    worker._do_mcp(["add", "fs", "command=npx"])
+    assert path.read_text(encoding="utf-8") == broken, "a bad store must not be replaced"
+    assert "fs" not in path.read_text(encoding="utf-8")
+    logged = "\n".join(line.text for line in worker.state.log)
+    assert "cannot read" in logged or "refused" in logged
+    # and a valid-but-env-invalid store refuses too, without writing
+    valid_bad_env = json.dumps({"version": 3, "mcpServers": {"old": {"command": "x", "env": {"TOKEN": "literal"}}}})
+    path.write_text(valid_bad_env, encoding="utf-8")
+    worker._do_mcp(["remove", "old"])
+    assert path.read_text(encoding="utf-8") == valid_bad_env
+
+
+def test_mcp_add_keeps_unrelated_mcp_json_fields(worker: Worker) -> None:
+    import json
+
+    path = worker.paths.root / ".mcp.json"
+    path.write_text(json.dumps({"version": 3, "mcpServers": {"old": {"command": "x"}}}), encoding="utf-8")
+    worker._do_mcp(["add", "fs", "command=npx"])
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["version"] == 3, "unrelated top-level fields survive"
+    assert data["mcpServers"]["old"] == {"command": "x"}
+    assert data["mcpServers"]["fs"]["command"] == "npx"
+
+
+def test_mcp_add_and_remove_update_the_nested_yaml_block(worker: Worker) -> None:
+    from clk_harness.mcp_client import load_servers
+
+    cfg_dir = worker.paths.root / ".clk"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.yaml").write_text(
+        yaml.safe_dump({"mcp": {"config": {"mcpServers": {"old": {"command": "x"}}}}}),
+        encoding="utf-8",
+    )
+    worker._do_mcp(["add", "fs", "command=npx"])
+    servers = load_servers(worker.paths.root, _cfg(worker))
+    assert servers["fs"]["command"] == "npx"
+    assert servers["old"] == {"command": "x"}, "the inner block is updated, not a new flat one"
+    assert "mcpServers" not in (_cfg(worker).get("mcp") or {})
+    worker._do_mcp(["remove", "fs"])
+    servers = load_servers(worker.paths.root, _cfg(worker))
+    assert "fs" not in servers
+    assert servers["old"] == {"command": "x"}
