@@ -115,7 +115,7 @@ def test_mcp_add_refuses_a_literal_secret(worker: Worker) -> None:
 
 def test_mcp_add_keeps_an_env_var_reference(worker: Worker) -> None:
     store = worker.paths.root / ".mcp.json"
-    store.write_text("{}", encoding="utf-8")
+    store.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
     worker._do_mcp(["add", "good", "command=npx", "env.API_KEY=$MY_KEY"])
     text = store.read_text(encoding="utf-8")
     assert "$MY_KEY" in text
