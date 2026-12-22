@@ -201,9 +201,12 @@ async def test_cancel_cannot_overwrite_a_merge_that_landed_first(client: AsyncCl
     assert crew_state.fold_status(paths, "task-1")["status"] == "MERGED"
     r = await client.post(f"{base}/task-1/cancel")
     assert r.status_code == 409
-    events = [
-        json.loads(line)
-        for line in (paths.logs / "activity.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    activity = paths.logs / "activity.jsonl"
+    events = []
+    if activity.is_file():
+        events = [
+            json.loads(line)
+            for line in activity.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
     assert not any(event.get("event") == "crew_task_cancelled" for event in events)
