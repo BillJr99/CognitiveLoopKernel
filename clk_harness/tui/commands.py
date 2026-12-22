@@ -913,7 +913,14 @@ class Worker(threading.Thread):
                 for spec in servers.values():
                     if not isinstance(spec, dict):
                         raise MCPError(f"{path}: every server must be a mapping")
-                # Validate no literal secrets in server configs\n                for srv in servers.values():\n                    if isinstance(srv, dict):\n                        for k in srv:\n                            if str(k).lower() in ("api_key", "key", "token", "secret", "password"):\n                                raise ConfigError(\n                                    f"{path}: refusing literal key; name an env var with api_key_env instead"\n                                )\n                    check_server_env(spec.get("env"), path)
+                # Refuse a literal secret; name an env var with api_key_env instead.
+                for spec in servers.values():
+                    for key in spec:
+                        if str(key).lower() in ("api_key", "key", "token", "secret", "password"):
+                            raise ConfigError(
+                                f"{path}: refusing literal key; name an env var with api_key_env instead"
+                            )
+                    check_server_env(spec.get("env"), path)
                 path.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             else:
                 cfg = payload
