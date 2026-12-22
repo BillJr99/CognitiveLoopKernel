@@ -58,7 +58,13 @@ from ..orchestration import (
 from ..orchestration.scoring import draft_rubric, metric_command, run_metric
 from ..orchestration.scoring import score as score_run
 from ..pricing import format_usd
-from ..user_config import ConfigError, load_config, project_config_path, save_config
+from ..user_config import (
+    ConfigError,
+    _check_no_literals,
+    load_config,
+    project_config_path,
+    save_config,
+)
 from .dashboard import DashboardState
 from .theme import _format_tokens
 
@@ -913,13 +919,14 @@ class Worker(threading.Thread):
                 for spec in servers.values():
                     if not isinstance(spec, dict):
                         raise MCPError(f"{path}: every server must be a mapping")
-                # Refuse a literal secret; name an env var with api_key_env instead.
+                # Refuse a literal secret in any scalar field, using the same
+                # key-like rule as the YAML store; `env` is checked separately.
+                clean = {
+                    name: {key: value for key, value in spec.items() if key != "env"}
+                    for name, spec in servers.items()
+                }
+                _check_no_literals(clean, "", path)
                 for spec in servers.values():
-                    for key in spec:
-                        if str(key).lower() in ("api_key", "key", "token", "secret", "password"):
-                            raise ConfigError(
-                                f"{path}: refusing literal key; name an env var with api_key_env instead"
-                            )
                     check_server_env(spec.get("env"), path)
                 path.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             else:
@@ -1061,7 +1068,7 @@ class Worker(threading.Thread):
         self.state.add_system_message(f"{action}ed experiment {n} (score={score})")
 
     def _do_eval(self) -> None:
-        """Score the current state now and remember it for /keep //discard."""
+        """Score the current state now and remember it for /keep and /discard."""
         try:
             gate = self.evaluator.run()
         except Exception as exc:
