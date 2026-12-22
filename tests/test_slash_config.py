@@ -177,8 +177,9 @@ def test_mcp_remove_edits_mcp_json_when_present(worker: Worker) -> None:
     assert "fs" not in data["mcpServers"]
     assert "docs" in data["mcpServers"]
     worker._do_slash("mcp list")
-    assert "docs" in _conversation(worker)
-    assert "fs" not in _conversation(worker)
+    listed = [text.strip() for _, text in worker.state.conversation]
+    assert any(line.startswith("docs:") for line in listed)
+    assert not any(line.startswith("fs:") for line in listed)
 
 
 def test_mcp_add_writes_yaml_only_without_mcp_json(worker: Worker) -> None:

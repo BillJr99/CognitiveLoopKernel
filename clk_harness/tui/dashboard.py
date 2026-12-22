@@ -130,6 +130,9 @@ class DashboardState:
         self.input_cursor: int = 0
         self.conversation: List[Tuple[str, str]] = []
         self.stop_requested: bool = False
+        # A pause is a stop that survives starting a new loop: /stop is
+        # cleared by the next /loop, /pause is not.
+        self.paused: bool = False
         self.iteration_count: int = 0
         # Project-wide token + file totals (sum across all agents).
         self.total_input_tokens: int = 0
@@ -562,6 +565,22 @@ class DashboardState:
     def is_stop_requested(self) -> bool:
         with self.lock:
             return self.stop_requested
+
+    def pause(self) -> None:
+        """Pause: like a stop, but a new loop keeps the pause."""
+        with self.lock:
+            self.paused = True
+            self.stop_requested = True
+        self.add_log("paused by user", level="WARN")
+
+    def resume(self) -> None:
+        with self.lock:
+            self.paused = False
+            self.stop_requested = False
+
+    def is_paused(self) -> bool:
+        with self.lock:
+            return self.paused
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:

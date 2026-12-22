@@ -1015,6 +1015,16 @@ class TuiApp:
                 else:
                     self.state.add_log(f"unknown roles op: {sub}", level="WARN")
                 return True
+            if cmd == "pause":
+                # Set the flag on the UI thread: the worker is busy inside a
+                # loop job, so a queued pause would only run after it ends.
+                self.state.pause()
+                self.state.add_system_message("paused: the loop stops after the current cycle.")
+                return True
+            if cmd == "resume":
+                self.state.resume()
+                self.state.add_system_message("resumed.")
+                return True
             if cmd in SLASH_COMMANDS:
                 self.worker.submit(Job("slash", msg[1:]))
                 return True

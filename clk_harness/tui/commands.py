@@ -33,7 +33,12 @@ from ..git_ops import (
     push as git_push,
 )
 from ..log import get_logger, log_exception
-from ..mcp_client import MCPError, load_servers
+from ..mcp_client import (
+    MCP_CONFIG_NAME,
+    MCPError,
+    load_config_file,
+    write_config_file,
+)
 from ..orchestration import (
     AgentRunner,
     AutoresearchLoop,
@@ -452,9 +457,14 @@ class Worker(threading.Thread):
         finally:
             self.state.set_phase("idle", busy=False)
 
+    def _reset_stop_for_new_loop(self) -> None:
+        """Clear a pending /stop, but keep a deliberate pause."""
+        if not self.state.is_paused():
+            self.state.clear_stop()
+
     def _do_mission(self) -> None:
         """Drive the autonomous mission (charter -> plan -> phases -> done)."""
-        self.state.clear_stop()
+        self._reset_stop_for_new_loop()
         self.state.set_phase("mission", busy=True)
         self.state.add_system_message(
             "starting autonomous mission — the chief writes a charter and plan, "
@@ -487,7 +497,7 @@ class Worker(threading.Thread):
                 )
 
     def _do_loop(self, mode: str, n: int) -> None:
-        self.state.clear_stop()
+        self._reset_stop_for_new_loop()
         self.state.set_phase(f"loop:{mode}", busy=True)
         self.state.add_system_message(
             f"starting {mode} loop for up to {n} iterations. "
@@ -757,10 +767,10 @@ class Worker(threading.Thread):
         elif cmd == "budget":
             self._do_budget(args)
         elif cmd == "pause":
-            self.state.request_stop()
+            self.state.pause()
             self.state.add_system_message("paused: the loop stops after the current cycle.")
         elif cmd == "resume":
-            self.state.clear_stop()
+            self.state.resume()
             self.state.add_system_message("resumed.")
 
     def _do_provider(self, args: List[str]) -> None:
@@ -858,15 +868,53 @@ class Worker(threading.Thread):
             return
         self.state.add_log(f"unknown model action: {action}", level="WARN")
 
+    def _mcp_store(self) -> Tuple[str, Path, Dict[str, Any]]:
+        """The store :func:`clk_harness.mcp_client.load_servers` will read.
+
+        ``.mcp.json`` at the project root wins; without it the YAML
+        ``mcp:`` block is used. Returns ``(kind, path, servers)`` so list,
+        add and remove all agree on one file.
+        """
+        path = self.paths.root / MCP_CONFIG_NAME
+        if path.is_file():
+            try:
+                return "file", path, load_config_file(self.paths.root)
+            except MCPError as exc:
+                self.state.add_log(f"/mcp: {exc}", level="WARN")
+                return "file", path, {}
+        cfg = self._load_yaml()
+        block = cfg.get("mcp") or {}
+        inner = block.get("config") if isinstance(block, dict) else None
+        source = inner if isinstance(inner, dict) else block
+        servers = source.get("mcpServers") if isinstance(source, dict) else None
+        return "yaml", self._config_path(), dict(servers or {})
+
+    def _mutate_mcp(self, note: str, mutate: Any) -> bool:
+        """Apply ``mutate(servers)`` to the live MCP store and show the diff."""
+        kind, path, servers = self._mcp_store()
+        old = path.read_text(encoding="utf-8") if path.is_file() else ""
+        try:
+            mutate(servers)
+            if kind == "file":
+                write_config_file(self.paths.root, servers)
+            else:
+                cfg = self._load_yaml()
+                cfg.setdefault("mcp", {})["mcpServers"] = servers
+                save_config(path, cfg)
+        except ConfigError as exc:
+            self.state.add_log(f"{note} refused: {exc}", level="WARN")
+            return False
+        new = path.read_text(encoding="utf-8")
+        self.state.add_system_message(f"{note}: wrote {path}")
+        for line in _diff_lines(old, new):
+            self.state.add_system_message(f"  {line}")
+        return True
+
     def _do_mcp(self, args: List[str]) -> None:
         action = (args[0] if args else "list").lower()
         rest = args[1:]
         if action == "list":
-            try:
-                servers = load_servers(self.paths.root, self._load_yaml())
-            except MCPError as exc:
-                self.state.add_log(f"/mcp list: {exc}", level="WARN")
-                return
+            _kind, _path, servers = self._mcp_store()
             if not servers:
                 self.state.add_system_message("mcp: no servers configured")
                 return
@@ -899,22 +947,26 @@ class Worker(threading.Thread):
             if env:
                 spec["env"] = env
             spec.update({key: value for key, value in opts.items() if not key.startswith("env.")})
-            cfg = self._load_yaml()
-            cfg.setdefault("mcp", {}).setdefault("mcpServers", {})[name] = spec
-            self._write_yaml(cfg, f"/mcp add {name}")
+
+            def _add(servers: Dict[str, Any]) -> None:
+                servers[name] = spec
+
+            self._mutate_mcp(f"/mcp add {name}", _add)
             return
         if action == "remove":
             if not rest:
                 self.state.add_log("usage: /mcp remove <name>", level="WARN")
                 return
             name = rest[0]
-            cfg = self._load_yaml()
-            servers = (cfg.get("mcp") or {}).get("mcpServers") or {}
+            _kind, _path, servers = self._mcp_store()
             if name not in servers:
                 self.state.add_log(f"/mcp remove: '{name}' is not configured", level="WARN")
                 return
-            del servers[name]
-            self._write_yaml(cfg, f"/mcp remove {name}")
+
+            def _remove(current: Dict[str, Any]) -> None:
+                current.pop(name, None)
+
+            self._mutate_mcp(f"/mcp remove {name}", _remove)
             return
         self.state.add_log(f"unknown mcp action: {action}", level="WARN")
 
