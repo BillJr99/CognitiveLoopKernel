@@ -437,7 +437,7 @@ def register_overnight_crew_task(
     from .crew.state import append_status, create_task
     from .crew.state import task_dir as crew_task_dir
     from .crew.worktrees import max_parallel as crew_max_parallel
-    from .crew.worktrees import reserve_slot
+    from .crew.worktrees import release_slot, reserve_slot
 
     task_id = f"overnight-{run_name}"
     if crew_task_dir(paths, task_id).is_dir():
@@ -447,15 +447,20 @@ def register_overnight_crew_task(
     if not reserve_slot(paths, task_id, max_parallel=max_p):
         return None
     branch_name = branch or f"overnight/{run_name}"
-    create_task(
-        paths,
-        task_id,
-        title=(objective or f"overnight {run_name}").strip()[:120],
-        shape="overnight",
-        branch=branch_name,
-        worktree=worktree or "",
-        profile="overnight",
-    )
+    try:
+        create_task(
+            paths,
+            task_id,
+            title=(objective or f"overnight {run_name}").strip()[:120],
+            shape="overnight",
+            branch=branch_name,
+            worktree=worktree or "",
+            profile="overnight",
+        )
+    except Exception:
+        # The slot was already reserved; do not leave it behind for 24 hours.
+        release_slot(paths, task_id)
+        raise
     append_status(paths, task_id, "CREATED", f"overnight run {run_name}")
     return task_id
 

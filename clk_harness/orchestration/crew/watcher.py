@@ -26,7 +26,7 @@ from ...log import get_logger
 from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
 from .modes import effective_policy
-from .prmode import MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, poll_pr, run_command
+from .prmode import MARK_PR_CLOSED, MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, poll_pr, run_command
 from .state import (
     STATUS_DEAD,
     CrewTask,
@@ -212,6 +212,21 @@ def drain_wakes(
         if selected or timeout <= 0 or time.monotonic() >= deadline:
             return selected
         time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
+def _last_line_is(paths: Paths, task_id: str, marker: str, text: str) -> bool:
+    """Whether the task's last ``status.log`` line already records this marker and text."""
+    try:
+        lines = (task_dir(paths, task_id) / "status.log").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    if not lines:
+        return False
+    tail = lines[-1].split(" ", 1)
+    if len(tail) != 2:
+        return False
+    want = marker if not text else f"{marker} {text}"
+    return tail[1] == want
 
 
 class Watcher:
@@ -415,7 +430,11 @@ class Watcher:
         runner reads it, or from the explicit ``pr_yolo`` override. Without
         yolo an open PR is polled once for visibility and the task is dropped
         from the poll set with a ``PR_POLLED`` line, so ticks stop re-running
-        ``gh pr view`` for a PR the watcher will never merge itself.
+        ``gh pr view`` for a PR the watcher will never merge itself. With
+        yolo a closed PR is recorded once as ``PR_CLOSED`` (terminal, out of
+        the poll set), and a repeated not-green or unavailable result
+        appends ``PR_WAITING`` only when it differs from the last line, so
+        the log does not grow on every tick.
         """
         folded = fold_status(self.paths, task.id)
         status = str(folded.get("status") or "")
@@ -437,7 +456,11 @@ class Watcher:
             if merged.ok:
                 append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
                 self._cleanup_pr_worktree(task)
-            else:
+            elif pr_status.state == "CLOSED":
+                # Terminal: a closed PR never merges; record once and leave the poll set.
+                if status != MARK_PR_CLOSED:
+                    append_status(self.paths, task.id, MARK_PR_CLOSED, merged.reason)
+            elif not _last_line_is(self.paths, task.id, "PR_WAITING", merged.reason):
                 append_status(self.paths, task.id, "PR_WAITING", merged.reason)
             return
         if status == MARK_PR_OPENED:

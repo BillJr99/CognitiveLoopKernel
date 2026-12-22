@@ -186,6 +186,8 @@ async def start_overnight(
     run_name = _validate_run_name(req.run_name)
     if req.push:
         raise HTTPException(status_code=400, detail="--push is not supported yet")
+    if req.worktree:
+        raise HTTPException(status_code=400, detail="--worktree is not supported yet")
     if not req.objective.strip() and not req.resume:
         raise HTTPException(status_code=400, detail="objective or resume branch is required")
     cfg = load_clk_config(paths)

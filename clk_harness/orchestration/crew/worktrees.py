@@ -148,6 +148,12 @@ def _slots_dir(paths: Paths) -> Path:
 STALE_SLOT_S = 24 * 3600
 
 
+def _require_flock() -> None:
+    """The slot gate needs a flock; without fcntl say so instead of raising AttributeError."""
+    if fcntl is None:  # pragma: no cover - platform guard
+        raise WorktreeError("crew slots require fcntl (Linux-only)")
+
+
 def reserve_slot(paths: Paths, name: str, *, max_parallel: int = DEFAULT_MAX_PARALLEL) -> bool:
     """Atomically reserve one concurrent slot across processes.
 
@@ -155,6 +161,7 @@ def reserve_slot(paths: Paths, name: str, *, max_parallel: int = DEFAULT_MAX_PAR
     independent callers cannot take the same last slot. Slot files older than
     ``STALE_SLOT_S`` are reclaimed first, so a crashed run does not pin a slot.
     """
+    _require_flock()
     slots = _slots_dir(paths)
     limit = max(1, int(max_parallel))
     lock_path = slots / ".lock"
@@ -194,6 +201,7 @@ def _reclaim_stale_slots(slots: Path, existing: List[Path], *, now: Optional[flo
 
 def release_slot(paths: Paths, name: str) -> None:
     """Release a reserved slot (no-op if absent)."""
+    _require_flock()
     slots = crew_dir(paths) / "slots"
     if not slots.exists():
         return

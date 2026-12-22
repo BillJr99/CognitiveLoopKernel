@@ -35,6 +35,8 @@ NO_REMOTE = "no remote"
 MARK_PR_OPENED = "PR_OPENED"
 MARK_PR_DEGRADED = "PR_DEGRADED"
 MARK_PR_MERGED = "PR_MERGED"
+#: The marker written when the PR is closed unmerged: terminal, the watcher drops the task.
+MARK_PR_CLOSED = "PR_CLOSED"
 
 class Runner(Protocol):
     """A command runner: argv plus an optional working directory."""

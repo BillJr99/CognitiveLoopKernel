@@ -837,6 +837,10 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         print("overnight: --push is not supported yet", file=sys.stderr)
         return 2
 
+    if getattr(args, "worktree", False):
+        print("overnight: --worktree is not supported yet", file=sys.stderr)
+        return 2
+
     existing_run_id = str(getattr(args, "run_id", None) or "").strip()
 
     if not sandbox.in_container() and not allow_unsandboxed:
@@ -853,7 +857,8 @@ def cmd_overnight(args: argparse.Namespace) -> int:
                     run_name=run_name,
                     objective=objective,
                     branch=resume or f"overnight/{run_name}",
-                    worktree=str(getattr(args, "worktree_path", "") or "") if getattr(args, "worktree", False) else "",
+                    # --worktree is refused above until the isolated worktree exists.
+                    worktree="",
                 )
                 if admitted is None:
                     raise OvernightAlreadyRunningError(
