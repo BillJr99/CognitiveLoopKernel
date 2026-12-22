@@ -374,7 +374,18 @@ def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, caps
             run_calls.append(1)
 
         def run(self):
-            return type("R", (), {"status": "complete", "reason": "ok", "branch": "overnight/nightly", "iterations": 1, "tokens": 0})()
+            result = type(
+                "R",
+                (),
+                {
+                    "status": "complete",
+                    "reason": "ok",
+                    "branch": "overnight/nightly",
+                    "iterations": 1,
+                    "tokens": 0,
+                },
+            )
+            return result()
 
         def summary(self):
             return "ok"
