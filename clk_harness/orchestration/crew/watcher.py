@@ -341,10 +341,11 @@ class Watcher:
     def _wedge_event(
         self, task: CrewTask, heartbeat_age: Optional[float]
     ) -> Optional[Dict[str, Any]]:
-        """Escalate a stale or dead task through the wedge ladder.
+        """Escalate a stale task through the wedge ladder.
 
         The ladder owns the count, the terminal mark and the alarm; this only
-        turns its result into the same durable wake shape as any other.
+        turns its result into the same durable wake shape as any other. A dead
+        task is excluded: it already gets its own dead wake.
         """
         handle = self._handle(task)
         event = self.wedge.check(
@@ -444,7 +445,7 @@ class Watcher:
                 stale_s=self.stale_s,
             )
             self._classified_counts[classification] += 1
-            if classification in ("stale", "dead"):
+            if classification == "stale":
                 wedge_event = self._wedge_event(task, age)
                 if wedge_event is not None:
                     emitted.append(wedge_event)
