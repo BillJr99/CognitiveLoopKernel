@@ -144,3 +144,33 @@ def test_drain_done_filter_keeps_actionable_events(tmp_path: Path) -> None:
     drained = drain_wakes(paths)
     assert [item["kind"] for item in drained] == ["blocked"]
     assert _read_wakes(paths) == []
+
+def test_pr_opened_task_polled_on_tick(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "t1", title="pr task", worktree=str(tmp_path / "wt"))
+    (tmp_path / "wt").mkdir()
+    (paths.state / "crew" / "t1" / "meta.json").write_text(
+        '{"id":"t1","pr_url":"https://github.com/acme/repo/pull/7","pr_state":"open"}',
+        encoding="utf-8",
+    )
+    append_status(paths, "t1", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+        if argv[:3] == ["gh", "pr", "merge"]:
+            return CommandResult(0, "", "")
+        return CommandResult(0, "", "")
+
+    watcher = Watcher(paths, alive_fn=lambda task: True, now=lambda: 100.0, pr_runner=runner, pr_yolo=True)
+    watcher.tick()
+
+    assert any(cmd[:3] == ["gh", "pr", "view"] for cmd in calls)
+    assert any(cmd[:3] == ["gh", "pr", "merge"] for cmd in calls)
+    log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
+    assert "PR_MERGED" in log
