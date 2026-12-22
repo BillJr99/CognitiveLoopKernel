@@ -299,3 +299,37 @@ def test_watcher_cleanup_uses_injected_runner(tmp_path: Path) -> None:
     watcher = _pr_watcher(paths, runner, yolo=True)
     watcher.tick()
     assert ["git", "worktree", "remove", str(wt)] in calls
+
+
+def test_crew_block_policy_governs_a_task_without_its_own_mode(tmp_path: Path) -> None:
+    """A project-level ship_mode/direct-pr in the crew block must be honored."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    create_task(paths, "t1", title="plain task", worktree=str(tmp_path / "wt"))
+    (tmp_path / "wt").mkdir()
+    (paths.state / "crew" / "t1" / "meta.json").write_text(
+        '{"id":"t1","pr_url":"https://github.com/acme/repo/pull/7","pr_state":"open"}',
+        encoding="utf-8",
+    )
+    append_status(paths, "t1", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = Watcher(
+        paths,
+        alive_fn=lambda task: True,
+        now=lambda: 100.0,
+        pr_runner=runner,
+        pr_yolo=False,
+        config={"crew": {"ship_mode": "direct-pr", "yolo": True}},
+    )
+    watcher.tick()
+
+    assert any(cmd[:3] == ["gh", "pr", "merge"] for cmd in calls)

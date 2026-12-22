@@ -17,7 +17,9 @@ from clk_harness.orchestration.crew.prmode import (
     PR_BODY_FILE,
     PR_TITLE_FILE,
     CommandResult,
+    PrResult,
     PrStatus,
+    _record_pr,
     merge_pr,
     open_pr,
     poll_pr,
@@ -112,7 +114,11 @@ def test_pr_manual_uses_crewmate_text(tmp_path: Path) -> None:
     (directory / PR_TITLE_FILE).write_text("Crewmate title\n", encoding="utf-8")
     (directory / PR_BODY_FILE).write_text("Crewmate body\n", encoding="utf-8")
     policy = ShipPolicy(mode="direct-pr", pr_manual=True)
-    fake = FakeRunner()
+    url = "https://github.com/acme/repo/pull/9"
+    fake = FakeRunner(results={
+        ("gh", "pr", "create", "--head", task.branch, "--title", "Crewmate title",
+         "--body", "Crewmate body"): CommandResult(0, url + "\n", ""),
+    })
 
     result = open_pr(paths, task, policy, runner=fake)
 
@@ -224,6 +230,9 @@ def test_open_pr_uses_explicit_branch_ref(tmp_path: Path) -> None:
         ("gh", "pr", "create", "--head", "feat/custom", "--title", title, "--body", body): CommandResult(
             0, url + "\n", ""
         ),
+        ("gh", "pr", "view", url, "--json", "state,mergeStateStatus"): CommandResult(
+            0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), ""
+        ),
     })
 
     result = open_pr(paths, task, policy, runner=fake)
@@ -257,7 +266,7 @@ def test_poll_and_merge_use_recorded_pr_url(tmp_path: Path) -> None:
 
     opened = open_pr(paths, task, policy, runner=fake)
     assert opened.ok is True
-    status = poll_pr(paths, task, runner=fake)
+    status = poll_pr(paths, task, runner=fake, target=url)
     assert status.state == "OPEN"
     merged = merge_pr(paths, task, status, runner=fake)
     assert merged.ok is True
@@ -346,3 +355,87 @@ def test_merge_pr_uses_explicit_target(tmp_path: Path) -> None:
 
     assert result.ok is True
     assert fake.subcommands("gh", "merge") == [["gh", "pr", "merge", url, "--merge"]]
+
+
+def test_a_clean_status_for_one_pr_cannot_authorize_merging_another(tmp_path: Path) -> None:
+    """Poll 9, then try to merge 7 with that status: refused, and 7 is not touched."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    seven = "https://github.com/acme/repo/pull/7"
+    nine = "https://github.com/acme/repo/pull/9"
+    fake = FakeRunner(results={
+        ("gh", "pr", "view", nine, "--json", "state,mergeStateStatus"): CommandResult(
+            0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), ""
+        ),
+        ("gh", "pr", "merge", seven, "--merge"): CommandResult(0, "", ""),
+    })
+    status = poll_pr(paths, task, runner=fake, target=nine)
+    assert status.target == nine
+    merged = merge_pr(paths, task, status, runner=fake, target=seven)
+    assert merged.ok is False
+    assert "refusing to merge" in merged.reason
+    assert fake.commands("gh") == [] or all("merge" not in c for c in fake.commands("gh"))
+
+
+def test_the_recorded_merged_state_names_the_inspected_pr(tmp_path: Path) -> None:
+    """An already-merged PR recorded under 9 is not rewritten as merged for 7."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    seven = "https://github.com/acme/repo/pull/7"
+    nine = "https://github.com/acme/repo/pull/9"
+    fake = FakeRunner(results={
+        ("gh", "pr", "view", nine, "--json", "state,mergeStateStatus"): CommandResult(
+            0, json.dumps({"state": "MERGED", "mergeStateStatus": "CLEAN"}), ""
+        ),
+    })
+    status = poll_pr(paths, task, runner=fake, target=nine)
+    result = merge_pr(paths, task, status, runner=fake, target=seven)
+    assert result.ok is False
+    assert "refusing to merge" in result.reason
+    meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
+    assert meta.get("pr_url", "") != nine
+    assert meta.get("pr_state") != "merged"
+
+
+def test_runner_stays_positional_and_target_is_keyword_only(tmp_path: Path) -> None:
+    """The pre-fix call shapes `poll_pr(p, t, fake)` still reach the injected runner."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url, state="open")
+    fake = FakeRunner(results={
+        ("gh", "pr", "view", url, "--json", "state,mergeStateStatus"): CommandResult(
+            0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), ""
+        ),
+    })
+    status = poll_pr(paths, task, fake)
+    assert status.available is True
+    assert fake.subcommands("gh", "view") == [["gh", "pr", "view", url, "--json", "state,mergeStateStatus"]]
+    # The same positional shape works for merge.
+    merged = merge_pr(
+        paths, task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=url),
+        fake,
+    )
+    assert merged.ok is True
+    assert merged.reason == "merged"
+
+
+def test_open_pr_with_empty_output_records_nothing(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    policy = ShipPolicy(mode="direct-pr")
+    fake = FakeRunner(results={
+        ("git", "push", "-u", "origin", task.branch): CommandResult(0, "", ""),
+        ("git", "rev-parse", "--abbrev-ref", "HEAD"): CommandResult(0, task.branch + "\n", ""),
+        ("git", "rev-list", "--left-right", "--count", f"origin/{task.branch}...HEAD"): CommandResult(
+            0, "0\t1\n", ""
+        ),
+        ("gh", "pr", "create", "--head", task.branch, "--title", "[crew] slice1: Add thing",
+         "--body", "Crew slice `slice1` on `clk/slice1`."): CommandResult(0, "", ""),
+    })
+    result = open_pr(paths, task, policy, runner=fake)
+    assert result.ok is False
+    assert "no PR url" in result.reason
+    meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
+    assert "pr_url" not in meta and "pr_state" not in meta
