@@ -528,3 +528,24 @@ SSE event format, and more examples.
 | `POST` | `/api/workspaces/{workspace_id}/overnight` | Start an overnight run in the background through `sandbox_launcher` (or the in-container loop on a daemon thread) and emit `overnight_started` to `activity.jsonl`. Rejects `worktree`/`push` with 400. Returns a `run_id` that identifies this run in its `end-state.json` (a run name is reused). |
 | `GET` | `/api/workspaces/{workspace_id}/overnight` | Read status from `.clk/state/overnight/<run>/end-state.json` and list runs. |
 | `POST` | `/api/workspaces/{workspace_id}/overnight/stop` | Write `.clk/state/overnight/<run>/STOP` and emit `overnight_stop_requested` to `activity.jsonl`. `force: true` writes a force marker the run honours at once; otherwise the stop is graceful. |
+
+### Crew endpoints
+
+The crew registry lives under `.clk/state/crew/` (one folder per task,
+with `meta.json` and an append-only `status.log`). These endpoints fold it
+into JSON for the Web UI Crew tab. Cancel writes a `CANCELLED` marker to
+the task's `status.log`; it never deletes the branch or worktree.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/workspaces/{workspace_id}/crew` | List every crew task with its folded state, open decisions, heartbeat age and PR link. |
+| `GET` | `/api/workspaces/{workspace_id}/crew/{task_id}` | One task. 404 when the id is unknown or not a valid task id. |
+| `GET` | `/api/workspaces/{workspace_id}/crew/{task_id}/report` | The task's `report.md` text. 404 when the task or report is missing. |
+| `POST` | `/api/workspaces/{workspace_id}/crew/{task_id}/cancel` | Append `CANCELLED` to `status.log` and emit `crew_task_cancelled` to `activity.jsonl`. Returns the updated task. 409 when the task's folded state is terminal (`DONE`, `DEAD`, `CANCELLED`, `MERGED`, `FAILED`), or when another writer moved it on before the locked append (`task_busy`, retryable). |
+| `GET` | `/api/workspaces/{workspace_id}/crew/bearings` | The four bearings sections (Fleet, Needs you, Recently done, Next) as JSON plus text. |
+| `GET` | `/api/workspaces/{workspace_id}/crew/ahoy?since=<iso>` | Activity recap since `since` plus the open decisions ordered by impact. Without `since`, the full bearings digest. |
+| `GET` | `/api/workspaces/{workspace_id}/crew/mode` | The crew chat mode flags (`quiet`, `afk`). |
+| `PUT` | `/api/workspaces/{workspace_id}/crew/mode` | Body `{"quiet": true, "afk": false}`; only the flags present change. Emits `crew_mode_changed`. |
+
+Mutations emit a `crew_task_*` or `crew_mode_changed` event, so the
+existing SSE activity stream shows them without extra plumbing.

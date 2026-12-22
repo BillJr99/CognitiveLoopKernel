@@ -251,3 +251,36 @@ export interface StopWhenResponse {
   ok: boolean;
   condition: string | null;
 }
+
+export interface CrewTask {
+  id: string;
+  title: string;
+  shape: string;
+  mode: string;
+  branch: string;
+  backend: string;
+  profile: string;
+  created: string;
+  status: string;
+  state: string;
+  open_decisions: string[];
+  heartbeat_age: number | null;
+  pr: string;
+}
+
+export interface CrewListResponse {
+  ok: boolean;
+  tasks: CrewTask[];
+  count: number;
+}
+
+export interface CrewModeResponse {
+  ok: boolean;
+  mode: { quiet: boolean; afk: boolean };
+}
+
+export interface CrewBearingsResponse {
+  ok: boolean;
+  bearings: Record<string, unknown>;
+  text: string;
+}
