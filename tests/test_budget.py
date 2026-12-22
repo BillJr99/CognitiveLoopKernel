@@ -223,3 +223,52 @@ def test_workflow_runner_respects_budget(tmp_path: Path) -> None:
     results = wr.run(Workflow(name="empty", description="", stages=[]))
     assert results == []
     assert cycles == []
+
+
+@pytest.mark.parametrize("state", [
+    '{"used":',
+    '{"used": [1]}',
+    '{"limits": []}',
+    '{"used": {"usd": "lots"}}',
+    '{"limits": {"max_iterations": {}}}',
+    '{"used": {"tokens": null}}',
+    '{"limits": {"max_usd": "NaN"}}',
+])
+def test_workflow_refuses_corrupt_budget(tmp_path: Path, state: str, monkeypatch) -> None:
+    from clk_harness.budget import budget_path
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    target = budget_path(paths.root)
+    target.write_text(state, encoding="utf-8")
+    runner = FakeRunner()
+    workflow = Workflow(name="w", description="", stages=[WorkflowStage(id="s", agent="engineer", objective="x")])
+    wr = WorkflowRunner(paths, runner)  # type: ignore[arg-type]
+    monkeypatch.setattr(wr, "_run_once", lambda *a, **kw: pytest.fail("unexpected workflow cycle"))
+    assert wr.budget_error is not None
+    assert wr.run(workflow) == []
+    assert runner.calls == []
+    assert target.read_text(encoding="utf-8") == state
+
+
+@pytest.mark.parametrize("block", ["{max_usd: lots}", "[1]"])
+def test_bad_project_budget_stops_all_loops(tmp_path: Path, block: str) -> None:
+    from clk_harness.budget import budget_path
+    from clk_harness.orchestration.autoresearch_loop import AutoresearchLoop
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow
+    from clk_harness.user_config import project_config_path
+
+    paths = _paths(tmp_path)
+    project_config_path(paths.root).write_text(f"budget: {block}\n", encoding="utf-8")
+    runner = FakeRunner()
+    for loop in (RalphLoop, AutoresearchLoop):
+        instance = loop(paths, runner, FakeEvaluator(), objective="cache")
+        assert instance.budget_error is not None
+        assert instance.run(dry_run=True) == []
+    wr = WorkflowRunner(paths, runner)  # type: ignore[arg-type]
+    assert wr.budget_error is not None
+    assert wr.run(Workflow(name="w", description="", stages=[])) == []
+    assert runner.calls == []
+    assert not budget_path(paths.root).exists()
