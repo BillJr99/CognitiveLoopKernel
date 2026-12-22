@@ -162,3 +162,45 @@ def test_a_restart_does_not_repush_the_backlog(tmp_path: Path, monkeypatch) -> N
 
     assert len(first) == 1, first
     assert second == [], second
+
+
+def test_a_failed_send_is_retried_on_the_next_start(tmp_path: Path, monkeypatch) -> None:
+    """A send failure must leave the wake unseen, so a restart can deliver it."""
+    import asyncio
+
+    from clk_harness.integrations.telegram import bot as bot_mod
+
+    base = tmp_path / "workspaces"
+    ws = base / "ws1"
+    ws.mkdir(parents=True)
+    monkeypatch.setenv("CLK_WORKSPACES_DIR", str(base))
+    queue = ws / ".clk" / "state" / "crew"
+    queue.mkdir(parents=True)
+    (queue / "wake_queue.jsonl").write_text(
+        json.dumps({"id": "e1", "kind": "WEDGE", "task": "t1", "from_state": "RUNNING"}) + "\n",
+        encoding="utf-8",
+    )
+    from clk_harness.orchestration.crew.digest import set_mode
+
+    set_mode(Paths(root=ws), afk=True, quiet=False)
+    state = bot_mod.BotState(None, {1}, workspace=None, activity_log=None, token="t")
+    state.subscribers = {1}
+    state.chat_workspace = {1: "ws1"}
+
+    calls = 0
+
+    class FlakyBot:
+        async def send_message(self, chat_id, text):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("telegram down")
+
+    class FlakyApp:
+        bot = FlakyBot()
+
+    asyncio.run(_drive_pushes(bot_mod, state, FlakyApp(), 3, 0.05))
+    assert calls == 1, "the first attempt should have been made"
+    sent = []
+    asyncio.run(_drive_pushes(bot_mod, state, _stub_app(sent), 3, 0.05))
+    assert len(sent) == 1, f"the failed wake was not retried: {sent}"
