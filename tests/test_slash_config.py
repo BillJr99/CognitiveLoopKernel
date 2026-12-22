@@ -313,3 +313,55 @@ def test_headless_stdin_runs_slash_commands(tmp_path: Path) -> None:
 
 def _cfg_paths(paths: Paths) -> dict:
     return yaml.safe_load((paths.root / ".clk" / "config.yaml").read_text(encoding="utf-8"))
+
+
+def test_slash_writes_only_project_overrides(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = worker.paths.root / "user.yaml"
+    inherited = {
+        "providers": {"personal": {"type": "shell"}},
+        "models": {"shared": {"provider": "personal"}},
+        "budget": {"hours": 4},
+        "mcp": {"mcpServers": {"private": {"command": "local"}}},
+    }
+    user.write_text(yaml.safe_dump(inherited), encoding="utf-8")
+    monkeypatch.setenv("CLK_CONFIG", str(user))
+    for cmd in ("provider list", "mcp list", "model use shared", "provider add team cli",
+                "model add new team", "budget tokens=50", "mcp add project command=echo"):
+        worker._do_slash(cmd)
+    assert "personal" in _conversation(worker)
+    assert "private" in _conversation(worker)
+    assert _cfg(worker) == {
+        "default_model": "shared",
+        "providers": {"team": {"type": "cli"}},
+        "models": {"new": {"provider": "team"}},
+        "budget": {"tokens": 50},
+        "mcp": {"mcpServers": {"project": {"command": "echo"}}},
+    }
+    assert yaml.safe_load(user.read_text(encoding="utf-8")) == inherited
+
+
+@pytest.mark.parametrize("line", ["not a command", "/unknown", "/", "/model use absent", "/provider add"])
+def test_headless_batch_remembers_a_failure(tmp_path: Path, line: str) -> None:
+    out: list[str] = []
+    result = commands_mod.run_headless_slash(tmp_path, [line, "/pause"], emit=out.append)
+    assert result != 0
+    assert any("paused" in text for text in out)
+    assert any("paused" not in text for text in out)
+
+
+def test_headless_valid_batch_succeeds(tmp_path: Path) -> None:
+    assert commands_mod.run_headless_slash(tmp_path, ["# comment", "", "/pause", "/resume"]) == 0
+
+
+def test_inherited_nested_servers_stay_visible_but_local_edits_stay_local(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = worker.paths.root / "user.yaml"
+    user.write_text("mcp: {config: {mcpServers: {shared: {command: echo}}}}\n", encoding="utf-8")
+    monkeypatch.setenv("CLK_CONFIG", str(user))
+    worker._do_slash("mcp add local command=cat")
+    assert _cfg(worker) == {"mcp": {"config": {"mcpServers": {"local": {"command": "cat"}}}}}
+    worker.state.conversation.clear()
+    worker._do_slash("mcp list")
+    assert "shared" in _conversation(worker)
+    assert "local" in _conversation(worker)
