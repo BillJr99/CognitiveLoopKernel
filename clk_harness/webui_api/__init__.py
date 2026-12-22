@@ -9,7 +9,7 @@ Importing this package registers every endpoint module on the shared
   the SSE activity stream.
 * :mod:`.files` — workspace file listing/read/write/download and the
   git-history endpoints.
-* :mod:`.crew` — the crew task list/detail/report/cancel, bearings,
+* :mod:`.crew`: the crew task list/detail/report/cancel, bearings,
   ahoy and quiet/afk mode endpoints.
 
 The provider probe/discovery endpoints stay in the legacy
