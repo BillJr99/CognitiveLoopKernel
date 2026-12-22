@@ -447,7 +447,7 @@ def register_overnight_crew_task(
     from .crew.state import create_task
     from .crew.state import task_dir as crew_task_dir
     from .crew.worktrees import max_parallel as crew_max_parallel
-    from .crew.worktrees import release_slot, reserve_slot
+    from .crew.worktrees import reserve_slot
 
     task_id = f"overnight-{run_name}"
     if crew_task_dir(paths, task_id).is_dir():
