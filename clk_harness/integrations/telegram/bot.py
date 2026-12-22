@@ -516,12 +516,53 @@ def _format_wake(item: Dict[str, Any]) -> str:
     return f"{head}\n{message}" if message else head
 
 
+def _seen_path(root: Path) -> Path:
+    """The pushed-event log for one workspace, so a restart does not replay old wakes."""
+    return root / ".clk" / "state" / "crew" / "wake_seen.jsonl"
+
+
+def _load_seen(path: Path) -> Dict[int, Set[str]]:
+    """Event ids already pushed, per chat. Malformed lines are ignored."""
+    seen: Dict[int, Set[str]] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return seen
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        chat_id, event_id = item.get("chat"), item.get("id")
+        if isinstance(chat_id, int) and isinstance(event_id, str) and event_id:
+            seen.setdefault(chat_id, set()).add(event_id)
+    return seen
+
+
+def _record_seen(path: Path, chat_id: int, event_id: str) -> None:
+    """Remember one pushed event durably; a failed write only risks a repeat."""
+    try:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"chat": chat_id, "id": event_id}) + "\n")
+            handle.flush()
+    except OSError as exc:
+        log.warning("crew wake seen-log write failed for %s: %s", path, exc)
+
+
 async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no cover
-    """Push each chat's crew wakes (including wedge alarms) while it is afk."""
-    seen: Dict[Path, Set[str]] = {}
+    """Push each chat's crew wakes (including wedge alarms) while it is afk.
+
+    The seen log is per chat, so two chats sharing one workspace each get the
+    wake, and it is read back on a restart so the existing backlog is not
+    replayed. The loop polls once before its first sleep, then every two seconds.
+    """
+    seen_by_root: Dict[Path, Dict[int, Set[str]]] = {}
     while True:
-        await asyncio.sleep(2.0)
-        for chat_id, root in _wake_targets(state).items():
+        for chat_id, root in sorted(_wake_targets(state).items()):
             if root is None:
                 continue
             try:
@@ -533,7 +574,11 @@ async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no 
             except Exception as exc:  # noqa: BLE001 - a bad read must not kill the pusher
                 log.warning("crew wake push read failed for %s: %s", root, exc)
                 continue
-            seen_for_root = seen.setdefault(root, set())
+            root_seen = seen_by_root.get(root)
+            if root_seen is None:
+                root_seen = _load_seen(_seen_path(root))
+                seen_by_root[root] = root_seen
+            seen_for_chat = root_seen.setdefault(chat_id, set())
             for line in lines:
                 if not line.strip():
                     continue
@@ -544,14 +589,16 @@ async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no 
                 if not isinstance(item, dict):
                     continue
                 event_id = str(item.get("id") or item.get("event_id") or "")
-                if not event_id or event_id in seen_for_root:
+                if not event_id or event_id in seen_for_chat:
                     continue
-                seen_for_root.add(event_id)
+                seen_for_chat.add(event_id)
+                _record_seen(_seen_path(root), chat_id, event_id)
                 body = redact_token(_format_wake(item), state.token)
                 try:
                     await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
                 except Exception as exc:
                     log.warning("send_message to %s failed: %s", chat_id, exc)
+        await asyncio.sleep(2.0)
 
 
 # ---------------------------------------------------------------------------

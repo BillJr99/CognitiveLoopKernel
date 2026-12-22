@@ -163,7 +163,8 @@ class DashboardState:
         # Count of local commits ahead of origin (refreshed lazily by
         # the worker after each successful agent commit).
         self.github_ahead: int = 0
-        # Crew wakes from the wake queue, shown as the dashboard Crew line.
+        # Crew counts from the crew registry (dead, done, merged and failed tasks
+        # excluded), shown as the dashboard Crew line.
         self.crew_running: int = 0
         self.crew_blocked: int = 0
         self.crew_quiet: bool = False

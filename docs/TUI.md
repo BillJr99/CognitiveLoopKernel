@@ -28,7 +28,8 @@ design.
 ## Crew commands
 
 The parallel crew is visible from the dashboard. The Crew line under the
-title shows the running and blocked wake counts from the wake queue.
+title shows the running and blocked crew counts from the crew registry (dead, done,
+merged and failed tasks excluded).
 
 | Command | Effect |
 |---|---|
