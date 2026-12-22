@@ -107,8 +107,8 @@ def _read_override(path: Path, default: str) -> str:
     return text or default
 
 
-def _record_pr(paths: Paths, task: Any, url: str) -> None:
-    """Store the PR url on the task's ``meta.json`` so a later tick can find it."""
+def _record_pr(paths: Paths, task: Any, url: str, *, state: str = "open") -> None:
+    """Store the PR url/state on the task's ``meta.json`` so a later tick can find it."""
     path = task_dir(paths, task.id) / META_FILE
     try:
         raw: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
@@ -117,7 +117,7 @@ def _record_pr(paths: Paths, task: Any, url: str) -> None:
     if not isinstance(raw, dict):
         raw = {}
     raw["pr_url"] = url
-    raw["pr_state"] = "open"
+    raw["pr_state"] = state
     save_json(path, raw)
     logger.info("crew: recorded PR url for %s: %s", task.id, url)
 
@@ -158,7 +158,7 @@ def open_pr(
         )
 
     try:
-        pushed = runner(["git", "push", "-u", "origin", branch], cwd=worktree)
+        pushed = runner(["git", "push", "-u", "origin", f"HEAD:{branch}"], cwd=worktree)
     except (FileNotFoundError, OSError) as exc:
         return PrResult(ok=False, degraded=True, reason=f"push failed: {exc}")
     if pushed.returncode != 0:
@@ -169,7 +169,10 @@ def open_pr(
 
     title, body = _pr_text(paths, task, policy)
     try:
-        created = runner(["gh", "pr", "create", "--title", title, "--body", body], cwd=worktree)
+        created = runner(
+            ["gh", "pr", "create", "--head", branch, "--title", title, "--body", body],
+            cwd=worktree,
+        )
     except (FileNotFoundError, OSError) as exc:
         return PrResult(ok=False, degraded=True, reason=f"gh pr create failed: {exc}")
     if created.returncode != 0:
@@ -178,15 +181,31 @@ def open_pr(
             reason=f"gh pr create failed: {created.stderr.strip() or created.stdout.strip()}",
         )
     url = created.stdout.strip().splitlines()[-1].strip() if created.stdout.strip() else ""
-    _record_pr(paths, task, url)
+    _record_pr(paths, task, url, state="open")
     return PrResult(ok=True, degraded=False, url=url, reason="opened")
+
+
+def _recorded_pr_url(paths: Paths, task: Any) -> str:
+    path = task_dir(paths, task.id) / META_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    return str(raw.get("pr_url") or "")
 
 
 def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
     """Read a PR's state and merge status; ``available`` is False when gh cannot answer."""
     worktree = Path(task.worktree)
+    url = _recorded_pr_url(paths, task)
+    argv = ["gh", "pr", "view"]
+    if url:
+        argv.append(url)
+    argv.extend(["--json", "state,mergeStateStatus"])
     try:
-        result = runner(["gh", "pr", "view", "--json", "state,mergeStateStatus"], cwd=worktree)
+        result = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError):
         return PrStatus(available=False)
     if result.returncode != 0:
@@ -219,6 +238,7 @@ def merge_pr(
     green and left alone, so the caller can wait for the checks.
     """
     if status.merged or status.state == "MERGED":
+        _record_pr(paths, task, _recorded_pr_url(paths, task), state="merged")
         return PrResult(ok=True, degraded=False, reason="already merged")
     if status.state != "OPEN" or status.merge_state != "CLEAN":
         return PrResult(
@@ -226,8 +246,13 @@ def merge_pr(
             reason=f"PR not green: state={status.state} merge_state={status.merge_state}",
         )
     worktree = Path(task.worktree)
+    url = _recorded_pr_url(paths, task)
+    argv = ["gh", "pr", "merge"]
+    if url:
+        argv.append(url)
+    argv.append("--merge")
     try:
-        merged = runner(["gh", "pr", "merge", "--merge"], cwd=worktree)
+        merged = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError) as exc:
         return PrResult(ok=False, degraded=True, reason=f"gh pr merge failed: {exc}")
     if merged.returncode != 0:
@@ -235,4 +260,5 @@ def merge_pr(
             ok=False, degraded=False,
             reason=f"gh pr merge failed: {merged.stderr.strip() or merged.stdout.strip()}",
         )
+    _record_pr(paths, task, url, state="merged")
     return PrResult(ok=True, degraded=False, reason="merged")

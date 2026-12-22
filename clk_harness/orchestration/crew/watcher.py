@@ -25,10 +25,13 @@ from ...config import Paths, load_clk_config
 from ...log import get_logger
 from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
+from .prmode import MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, poll_pr, run_command
 from .state import (
     STATUS_DEAD,
     CrewTask,
+    append_status,
     crew_dir,
+    fold_status,
     list_tasks,
     task_dir,
 )
@@ -224,6 +227,8 @@ class Watcher:
         heartbeat_s: Optional[float] = None,
         stale_s: Optional[float] = None,
         config: Optional[Dict[str, Any]] = None,
+        pr_runner: Any = None,
+        pr_yolo: bool = False,
     ) -> None:
         self.paths = paths
         self.backend = backend
@@ -237,6 +242,8 @@ class Watcher:
         )
         stale_value = stale_s if stale_s is not None else crew.get("stale_s", self.heartbeat_s)
         self.stale_s = _positive(stale_value, self.heartbeat_s)
+        self.pr_runner = pr_runner if pr_runner is not None else run_command
+        self.pr_yolo = bool(pr_yolo)
         self._started = False
         self._event_seq = 0
         self._run_id = uuid.uuid4().hex[:8]
@@ -378,6 +385,45 @@ class Watcher:
         logger.info("watcher: wake %s %s", task.id, classification)
         return event
 
+    def _cleanup_pr_worktree(self, task: CrewTask) -> None:
+        worktree = str(getattr(task, "worktree", "") or "")
+        if not worktree:
+            return
+        wt = Path(worktree)
+        if not wt.exists():
+            return
+        try:
+            import subprocess
+            res = subprocess.run(
+                ["git", "worktree", "remove", worktree],
+                cwd=str(self.paths.root), capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                logger.debug("watcher: could not remove worktree %s: %s", worktree, res.stderr.strip())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("watcher: worktree cleanup failed for %s: %s", task.id, exc)
+
+    def _poll_pr_task(self, task: CrewTask) -> None:
+        folded = fold_status(self.paths, task.id)
+        status = str(folded.get("status") or "")
+        if status not in {MARK_PR_OPENED, "PR_WAITING"}:
+            return
+        pr_status = poll_pr(self.paths, task, runner=self.pr_runner)
+        if pr_status.merged or pr_status.state == "MERGED":
+            merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
+            append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
+            self._cleanup_pr_worktree(task)
+            return
+        if self.pr_yolo:
+            merged = merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
+            if merged.ok:
+                append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
+                self._cleanup_pr_worktree(task)
+            else:
+                append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+        # non-yolo: poll for visibility but keep PR_OPENED/PR_WAITING as the last marker
+        # so future ticks continue to poll.
+
     def tick(self) -> List[Dict[str, Any]]:
         """One poll: classify every task, log benign ticks and queue wakes."""
         self.start()
@@ -387,6 +433,10 @@ class Watcher:
             if self._pending[task_id]["event_id"] not in queue_ids:
                 self._pending.pop(task_id, None)
         for task in list_tasks(self.paths):
+            try:
+                self._poll_pr_task(task)
+            except Exception as exc:  # noqa: BLE001 - one bad task must not stop the sweep
+                logger.warning("watcher: PR poll failed for %s: %s", task.id, exc)
             try:
                 marker = read_marker(self.paths, task.id)
                 alive = self._alive(task)
