@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Moon, Plane, RefreshCw, Users, XCircle } from "lucide-react";
 import {
   useCancelCrewTask,
+  useCrewBearings,
   useCrewMode,
   useCrewTasks,
   useSetCrewMode,
@@ -24,6 +25,11 @@ function stateTone(state: string): "good" | "warn" | "bad" | "brand" | "muted" {
   if (value === "NEEDS_DECISION") return "warn";
   if (value === "CREATED") return "muted";
   return "brand";
+}
+
+function isTerminal(state: string): boolean {
+  const value = String(state || "").toUpperCase();
+  return value === "DONE" || value === "DEAD" || value === "CANCELLED" || value === "MERGED" || value === "FAILED";
 }
 
 function CrewCard({
@@ -73,7 +79,7 @@ function CrewCard({
       <div className="flex justify-end">
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || isTerminal(task.state)}
           onClick={() => onCancel(task.id)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] px-2.5 py-1 text-[11px] text-[var(--color-mist)] transition-colors hover:border-[var(--color-bad)] hover:text-[var(--color-bad)] disabled:opacity-50"
         >
@@ -89,6 +95,7 @@ export function CrewTab() {
   const { activeId } = useActiveWorkspace();
   const { data, isLoading, refetch, isRefetching } = useCrewTasks(activeId);
   const modeQuery = useCrewMode(activeId);
+  const bearingsQuery = useCrewBearings(activeId);
   const cancel = useCancelCrewTask(activeId);
   const setMode = useSetCrewMode(activeId);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -184,6 +191,13 @@ export function CrewTab() {
           ))}
         </div>
       )}
+
+      <details className="rounded-lg border border-[var(--color-line)] px-3 py-2 text-[11px] text-[var(--color-mist)]">
+        <summary className="cursor-pointer font-medium text-[var(--color-frost)]">Bearings</summary>
+        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed">
+          {bearingsQuery.data?.text ?? "No bearings yet."}
+        </pre>
+      </details>
     </div>
   );
 }

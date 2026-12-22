@@ -259,5 +259,10 @@ card has a Cancel button, which appends a `CANCELLED` marker to the task's
 `status.log` through `POST /api/workspaces/{id}/crew/{task}/cancel`.
 
 The header toggles the crew chat mode (`quiet` and `afk`) through
-`PUT /api/workspaces/{id}/crew/mode`. The same data is available raw from
-`GET .../crew/bearings` and `GET .../crew/ahoy`.
+`PUT /api/workspaces/{id}/crew/mode`. A collapsible **Bearings** section at
+the bottom shows the same four-section digest as `GET .../crew/bearings`.
+Cancel is refused (HTTP 409) for a task whose folded state is terminal
+(`DONE`, `DEAD`, `CANCELLED`, `MERGED`, `FAILED`), and the card's Cancel
+button is disabled there, so a finished task cannot flip to `CANCELLED`. The
+same data is available raw from `GET .../crew/bearings` and
+`GET .../crew/ahoy`.

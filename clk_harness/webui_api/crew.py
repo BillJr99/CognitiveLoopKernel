@@ -36,6 +36,10 @@ logger = get_logger(__name__)
 #: the watcher marks it dead later if it never stops.
 CANCELLED = "CANCELLED"
 
+#: Statuses that are over. Cancel refuses these instead of appending a CANCELLED marker
+#: that would flip a finished task's folded state.
+_TERMINAL = {"DONE", "DEAD", "CANCELLED", "MERGED", "FAILED"}
+
 
 class ModeUpdate(BaseModel):
     """PUT body: only the flags present change."""
@@ -62,10 +66,19 @@ def _task_json(paths: Any, task: Any) -> Dict[str, Any]:
             "state": folded.get("status") or data.get("status"),
             "open_decisions": folded.get("open_decisions") or [],
             "heartbeat_age": _heartbeat_age(paths, task.id),
-            "pr": raw.get("pr") or "",
+            # s10's prmode writes pr_url; the bare pr key is kept for an older record.
+            "pr": raw.get("pr_url") or raw.get("pr") or "",
         }
     )
     return data
+
+
+def _load_task(paths: Any, task_id: str) -> Optional[Any]:
+    """Load a task, treating an invalid id as missing so the route answers 404, not 500."""
+    try:
+        return load_task(paths, task_id)
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +130,7 @@ async def crew_list(workspace_id: str) -> Dict[str, Any]:
 @router.get("/api/workspaces/{workspace_id}/crew/{task_id}")
 async def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
-    task = load_task(paths, task_id)
+    task = _load_task(paths, task_id)
     if task is None:
         raise _api()._err("task_not_found", f"Task {task_id!r} not found.", 404)
     return {"ok": True, "task": _task_json(paths, task)}
@@ -126,7 +139,7 @@ async def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
 @router.get("/api/workspaces/{workspace_id}/crew/{task_id}/report")
 async def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
-    task = load_task(paths, task_id)
+    task = _load_task(paths, task_id)
     if task is None:
         raise _api()._err("task_not_found", f"Task {task_id!r} not found.", 404)
     report = task_dir(paths, task_id) / digest.REPORT_FILE
@@ -138,9 +151,12 @@ async def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
 @router.post("/api/workspaces/{workspace_id}/crew/{task_id}/cancel")
 async def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
-    task = load_task(paths, task_id)
+    task = _load_task(paths, task_id)
     if task is None:
         raise _api()._err("task_not_found", f"Task {task_id!r} not found.", 404)
+    state = str(fold_status(paths, task_id).get("status") or "")
+    if state in _TERMINAL:
+        raise _api()._err("task_finished", f"Task {task_id!r} is {state}; cancel is a no-op.", 409)
     append_status(paths, task_id, CANCELLED, "cancelled from the web console")
     log_event(paths, "crew_task_cancelled", task_id=task_id, title=task.title)
     logger.info("crew: %s cancelled from the web console", task_id)
