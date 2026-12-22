@@ -1,0 +1,149 @@
+"""In-process ASGI tests for the crew REST surface (webui_api/crew.py).
+
+Drives ``clk_harness.api.app`` through httpx ASGITransport, like
+tests/test_webui_api.py: no server, no subprocess, no network, no model.
+Crew tasks are created directly through the durable registry
+(:mod:`clk_harness.orchestration.crew.state`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from typing import AsyncIterator
+
+import pytest_asyncio
+
+os.environ.setdefault("CLK_WORKSPACES_DIR", "/tmp/clk-workspaces-crew-rest-test")
+
+from httpx import ASGITransport, AsyncClient  # noqa: E402
+
+from clk_harness import api  # noqa: E402
+from clk_harness.api import app  # noqa: E402
+from clk_harness.config import Paths  # noqa: E402
+from clk_harness.orchestration.crew import state as crew_state  # noqa: E402
+
+
+@pytest_asyncio.fixture
+async def client() -> AsyncIterator[AsyncClient]:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+async def _make_workspace(client: AsyncClient) -> str:
+    r = await client.post("/api/workspaces", json={"name": f"crew-{uuid.uuid4().hex[:8]}"})
+    assert r.status_code == 201, r.text
+    return r.json()["workspace_id"]
+
+
+def _paths(workspace_id: str) -> Paths:
+    paths = Paths(root=api._workspace_path(workspace_id))
+    paths.ensure()
+    return paths
+
+
+async def test_list_empty_then_one_task(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+
+    r = await client.get(base)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True
+    assert body["tasks"] == []
+
+    paths = _paths(wid)
+    crew_state.create_task(
+        paths,
+        "task-1",
+        title="Ship the parser",
+        shape="ship",
+        backend="claude",
+        branch="feat/parser",
+    )
+    r = await client.get(base)
+    assert r.status_code == 200
+    tasks = r.json()["tasks"]
+    assert [t["id"] for t in tasks] == ["task-1"]
+    assert tasks[0]["title"] == "Ship the parser"
+    assert tasks[0]["branch"] == "feat/parser"
+
+
+async def test_get_task_and_report_404_for_missing(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+
+    r = await client.get(f"{base}/task-1")
+    assert r.status_code == 200
+    assert r.json()["task"]["id"] == "task-1"
+
+    # No report written yet, and no such task at all: both 404.
+    r = await client.get(f"{base}/task-1/report")
+    assert r.status_code == 404
+    r = await client.get(f"{base}/nope/report")
+    assert r.status_code == 404
+
+
+async def test_report_returns_text_when_present(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "scout-1", title="Survey", shape="scout")
+    (crew_state.task_dir(paths, "scout-1") / "report.md").write_text(
+        "# Report\n\n## Decisions\n- pick A\n", encoding="utf-8"
+    )
+
+    r = await client.get(f"{base}/scout-1/report")
+    assert r.status_code == 200
+    assert "pick A" in r.json()["report"]
+
+
+async def test_cancel_marks_status(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+
+    r = await client.post(f"{base}/task-1/cancel")
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True
+    folded = crew_state.fold_status(paths, "task-1")
+    assert folded["status"] == "CANCELLED"
+    assert r.json()["task"]["state"] == "CANCELLED"
+
+
+async def test_mode_roundtrip(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew/mode"
+
+    r = await client.put(base, json={"quiet": True})
+    assert r.status_code == 200
+    assert r.json()["mode"]["quiet"] is True
+    assert r.json()["mode"]["afk"] is False
+
+    r = await client.get(base)
+    assert r.status_code == 200
+    assert r.json()["mode"] == {"quiet": True, "afk": False}
+
+    r = await client.put(base, json={"afk": True})
+    assert r.json()["mode"] == {"quiet": True, "afk": True}
+
+
+async def test_events_visible_in_activity(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+
+    await client.post(f"{base}/task-1/cancel")
+    await client.put(f"{base}/mode", json={"quiet": True})
+
+    lines = (paths.logs / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+    events = [json.loads(line) for line in lines if line.strip()]
+    kinds = {event.get("event") for event in events}
+    assert any(str(kind).startswith("crew_task_") for kind in kinds)
+    assert "crew_mode_changed" in kinds
