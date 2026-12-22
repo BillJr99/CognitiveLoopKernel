@@ -262,10 +262,12 @@ def _default_start(paths: Paths) -> Optional[int]:
     except OSError as exc:
         logger.warning("guard: could not start watcher: %s", exc)
         return None
-    time.sleep(0.5)
-    if proc.poll() is not None:
-        logger.warning("guard: watcher exited immediately with code %s", proc.returncode)
-        return None
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            logger.warning("guard: watcher exited immediately with code %s", proc.returncode)
+            return None
+        time.sleep(0.1)
     try:
         watcher_pid_path(paths).write_text(str(proc.pid), encoding="utf-8")
     except OSError as exc:
