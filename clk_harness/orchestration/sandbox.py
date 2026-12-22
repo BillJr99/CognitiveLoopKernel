@@ -16,8 +16,10 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Tuple
 
 from ..log import get_logger
 
@@ -31,6 +33,37 @@ MARKER_FILE = "/.dockerenv"
 OVERRIDE_ENV = "CLK_OVERNIGHT_UNSANDBOXED"
 #: CLI spelling of the same opt-out (wired by the surfaces slice).
 OVERRIDE_FLAG = "--i-know-this-is-unsandboxed"
+#: Printed when a run wants Docker but Docker is not usable on this host.
+DOCKER_MISSING_WARNING = "Docker not found; running commands locally"
+
+
+def _probe_docker() -> bool:
+    """True when ``docker info`` answers successfully."""
+    try:
+        result = subprocess.run(
+            ["docker", "info"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def docker_available(
+    *,
+    which: Optional[Callable[[str], Optional[str]]] = None,
+    probe: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """True when a docker binary is on PATH and ``docker info`` works."""
+    finder = shutil.which if which is None else which
+    if finder("docker") is None:
+        return False
+    checker = _probe_docker if probe is None else probe
+    return bool(checker())
 
 
 class SandboxRefused(Exception):
@@ -50,6 +83,54 @@ def in_container(
         return Path(dockerenv_path if dockerenv_path is not None else MARKER_FILE).exists()
     except OSError:
         return False
+
+
+def resolve_sandbox_mode(
+    cfg: Mapping[str, Any],
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    dockerenv_path: Optional[str] = None,
+    which: Optional[Callable[[str], Optional[str]]] = None,
+    probe: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, Optional[str]]:
+    """Resolve ``sandbox: docker|none|auto`` to the mode a run should use.
+
+    Returns ``(mode, warning)``. Inside CLK's own container the answer is
+    always ``none`` (no nested Docker). ``auto`` picks Docker when it is
+    usable and otherwise falls back to ``none`` with
+    :data:`DOCKER_MISSING_WARNING`. An explicit ``docker`` falls back the
+    same way when Docker is missing.
+    """
+    if in_container(environ=environ, dockerenv_path=dockerenv_path):
+        return "none", None
+    raw = str((cfg or {}).get("sandbox") or "auto").strip().lower()
+    available = docker_available(which=which, probe=probe)
+    if raw == "none":
+        return "none", None
+    if available:
+        return "docker", None
+    return "none", DOCKER_MISSING_WARNING
+
+
+def project_sandbox_mode(
+    root: Path,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    dockerenv_path: Optional[str] = None,
+    which: Optional[Callable[[str], Optional[str]]] = None,
+    probe: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, Optional[str]]:
+    """Resolve the sandbox mode from the project's YAML config."""
+    from ..user_config import load_config
+
+    cfg = load_config(Path(root))
+    return resolve_sandbox_mode(
+        cfg,
+        environ=environ,
+        dockerenv_path=dockerenv_path,
+        which=which,
+        probe=probe,
+    )
 
 
 def require_container(
