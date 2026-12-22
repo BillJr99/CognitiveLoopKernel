@@ -703,7 +703,7 @@ class OvernightRun:
 
     def _publish_crew_marker(self, status: str, reason: str) -> None:
         """Report the finished run to its crew task, when one is assigned."""
-        assigned = assigned_crew_task(self.paths)
+        assigned = assigned_crew_task(self.paths, self.config.run_name)
         if assigned is None:
             return
         task_id, _ = assigned
