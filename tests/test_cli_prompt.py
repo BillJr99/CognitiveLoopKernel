@@ -333,3 +333,11 @@ def test_explicit_prompt_command_uses_the_supplied_goal(workdir: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert (workdir / "build-a-budget-app" / "PROMPT.md").is_file()
     assert not (workdir / "prompt").exists()
+
+
+def test_json_without_headless_is_refused(workdir: Path) -> None:
+    """`--json` is only valid together with `--headless`; mixing prose and JSON breaks callers."""
+    proc = _run_clk("--json", "--name", "demo", "build a budget app", cwd=workdir)
+    assert proc.returncode == 2, proc.stderr
+    assert "--headless" in proc.stderr
+    assert not list(workdir.glob("*/PROMPT.md"))
