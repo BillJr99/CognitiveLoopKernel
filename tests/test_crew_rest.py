@@ -13,16 +13,19 @@ import os
 import uuid
 from typing import AsyncIterator
 
+import pytest
 import pytest_asyncio
 
 os.environ.setdefault("CLK_WORKSPACES_DIR", "/tmp/clk-workspaces-crew-rest-test")
 
+from fastapi import HTTPException  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 
 from clk_harness import api  # noqa: E402
 from clk_harness.api import app  # noqa: E402
 from clk_harness.config import Paths  # noqa: E402
 from clk_harness.orchestration.crew import state as crew_state  # noqa: E402
+from clk_harness.webui_api import crew as crew_api  # noqa: E402
 
 
 @pytest_asyncio.fixture
@@ -147,3 +150,36 @@ async def test_events_visible_in_activity(client: AsyncClient) -> None:
     kinds = {event.get("event") for event in events}
     assert any(str(kind).startswith("crew_task_") for kind in kinds)
     assert "crew_mode_changed" in kinds
+
+
+async def test_task_pr_field_reads_pr_url(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+    (crew_state.task_dir(paths, "task-1") / "meta.json").write_text(
+        json.dumps({"id": "task-1", "pr_url": "https://example.invalid/pr/7"}),
+        encoding="utf-8",
+    )
+    r = await client.get(f"{base}/task-1")
+    assert r.status_code == 200
+    assert r.json()["task"]["pr"] == "https://example.invalid/pr/7"
+
+
+async def test_task_id_that_fails_validation_is_404(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    with pytest.raises(HTTPException) as exc:
+        await crew_api.crew_get(wid, "..")
+    assert exc.value.status_code == 404
+
+
+async def test_cancel_on_a_finished_task_is_refused(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    base = f"/api/workspaces/{wid}/crew"
+    paths = _paths(wid)
+    crew_state.create_task(paths, "task-1", title="Ship it")
+    crew_state.append_status(paths, "task-1", "DONE", "committed")
+
+    r = await client.post(f"{base}/task-1/cancel")
+    assert r.status_code == 409
+    assert crew_state.fold_status(paths, "task-1")["status"] == "DONE"
