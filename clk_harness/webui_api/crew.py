@@ -21,7 +21,6 @@ from ..config import load_json
 from ..log import get_logger
 from ..orchestration.crew import digest
 from ..orchestration.crew.state import (
-    append_status,
     append_status_if,
     fold_status,
     list_tasks,
