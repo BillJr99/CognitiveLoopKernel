@@ -85,14 +85,12 @@ def test_quiet_and_afk_persist(worker: Worker) -> None:
     assert mode.afk is True
 
 
-def test_crew_counts_from_wake_queue(worker: Worker) -> None:
+def test_crew_counts_from_registry(worker: Worker) -> None:
     from clk_harness.tui.commands import _crew_counts
 
-    queue = worker.paths.state / "crew" / "wake_queue.jsonl"
-    queue.parent.mkdir(parents=True, exist_ok=True)
-    queue.write_text(
-        '{"id":"a","kind":"blocked","task_id":"t1"}\n'
-        '{"id":"b","kind":"done","task_id":"t2"}\n',
-        encoding="utf-8",
-    )
+    create_task(worker.paths, "running", title="running")
+    blocked = create_task(worker.paths, "blocked", title="blocked")
+    append_status(worker.paths, blocked.id, "BLOCKED", "needs help")
+    done = create_task(worker.paths, "done", title="done")
+    append_status(worker.paths, done.id, "DONE", "finished")
     assert _crew_counts(worker.paths) == (1, 1)
