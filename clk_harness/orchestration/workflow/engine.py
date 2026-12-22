@@ -47,7 +47,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
             self.budget: Budget = load_budget(paths.root)
         except BudgetError as exc:
             logger.warning("workflow: %s; refusing to run on an unusable budget store", exc)
-            self.budget = Budget.create(paths.root)
+            self.budget = Budget.create(paths.root, config={})
             self.budget.persist = False
             self.budget_error = str(exc)
 

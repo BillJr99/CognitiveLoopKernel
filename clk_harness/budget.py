@@ -6,8 +6,10 @@ limits, what a run has spent so far, and when the run started. A later
 count, so a resumed run does not get a fresh budget.
 
 The caps are on by default: ``max_usd``, ``max_iterations``, ``max_hours``
-and ``max_tokens``. ``0`` (or a missing key) means unlimited for that cap,
-matching the repo's other budget conventions. Cost is estimated with
+and ``max_tokens``. Missing limits use the defaults. Zero disables a cap.
+Each budget section must be a mapping with finite numeric values for known
+fields. Invalid data stops the run before dispatch and preserves the saved
+file for recovery. Cost is estimated with
 :mod:`clk_harness.pricing`; token counts come from provider usage.
 
 No third-party dependency: the persistence layer is a plain JSON file.
@@ -16,6 +18,7 @@ No third-party dependency: the persistence layer is a plain JSON file.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -29,16 +32,16 @@ logger = get_logger(__name__)
 #: Caps on by default when the config's ``budget:`` block omits them.
 DEFAULT_LIMITS: Dict[str, float] = {
     "max_usd": 5.0,
-    "max_iterations": 30,
+    "max_iterations": 30.0,
     "max_hours": 8.0,
-    "max_tokens": 1_000_000,
+    "max_tokens": 1_000_000.0,
 }
 
 _USED_KEYS = ("usd", "iterations", "tokens")
 
 
 class BudgetError(RuntimeError):
-    """The saved budget state exists but cannot be parsed."""
+    """The configured or saved budget cannot be used."""
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -62,14 +65,23 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _limits_from(config: Optional[Dict[str, Any]]) -> Dict[str, float]:
-    limits = {key: float(value) for key, value in DEFAULT_LIMITS.items()}
-    block = (config or {}).get("budget") or {}
-    if isinstance(block, dict):
-        for key in limits:
-            if block.get(key) is not None:
-                limits[key] = float(block[key])
-    return limits
+def _budget_values(section: str, block: Any, defaults: Dict[str, float]) -> Dict[str, float]:
+    """Apply known numeric fields without silently resetting malformed values."""
+    if not isinstance(block, dict):
+        raise BudgetError(f"{section} must be a mapping")
+    values = defaults.copy()
+    for key in defaults:
+        if key not in block:
+            continue
+        value = block[key]
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise BudgetError(f"{section}.{key} must be a number") from exc
+        if isinstance(value, bool) or not math.isfinite(number):
+            raise BudgetError(f"{section}.{key} must be a finite number")
+        values[key] = number
+    return values
 
 
 @dataclass
@@ -95,11 +107,11 @@ class Budget:
         limits: Optional[Dict[str, float]] = None,
     ) -> "Budget":
         """A fresh budget from the project's YAML ``budget:`` block."""
-        merged = _limits_from(config if config is not None else load_config(Path(root)))
-        if limits:
-            for key in merged:
-                if limits.get(key) is not None:
-                    merged[key] = float(limits[key])
+        if config is None:
+            config = load_config(Path(root))
+        merged = _budget_values("budget", config.get("budget", {}), DEFAULT_LIMITS)
+        if limits is not None:
+            merged = _budget_values("limits", limits, merged)
         return cls(limits=merged, root=Path(root))
 
     @classmethod
@@ -119,21 +131,16 @@ class Budget:
         path = budget_path(root)
         if not path.is_file():
             return cls.create(root, config=config, limits=limits)
-        raw = path.read_text(encoding="utf-8")
         try:
-            data = json.loads(raw)
+            data = json.loads(path.read_text(encoding="utf-8"))
         except ValueError as exc:
             # An existing but unreadable file is never replaced by a fresh
             # zeroed budget: that would silently drop the spend it recorded.
             raise BudgetError(f"{path}: cannot parse saved budget state: {exc}") from exc
         if not isinstance(data, dict):
             raise BudgetError(f"{path}: saved budget state is not a mapping")
-        saved_limits = _limits_from(None)
-        for key in saved_limits:
-            value = (data.get("limits") or {}).get(key)
-            if value is not None:
-                saved_limits[key] = float(value)
-        used = {key: float((data.get("used") or {}).get(key) or 0.0) for key in _USED_KEYS}
+        saved_limits = _budget_values(f"{path}: limits", data.get("limits", {}), DEFAULT_LIMITS)
+        used = _budget_values(f"{path}: used", data.get("used", {}), dict.fromkeys(_USED_KEYS, 0.0))
         started_at = str(data.get("started_at") or _now())
         return cls(limits=saved_limits, used=used, started_at=started_at, root=Path(root))
 
