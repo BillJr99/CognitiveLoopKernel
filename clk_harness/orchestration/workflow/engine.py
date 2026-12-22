@@ -125,7 +125,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         """
         if self.budget_error is not None:
             logger.error(f"workflow {workflow.name}: {self.budget_error}; not running")
-            return all_results
+            return []
         all_results: List[StageResult] = []
         stopped_for_provider_failure = False
         stopped_done = False
