@@ -17,7 +17,6 @@ from clk_harness.orchestration.crew.prmode import (
     PR_BODY_FILE,
     PR_TITLE_FILE,
     CommandResult,
-    PrResult,
     PrStatus,
     _record_pr,
     merge_pr,
