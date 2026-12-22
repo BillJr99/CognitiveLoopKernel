@@ -5,10 +5,10 @@ import {
   useCrewMode,
   useCrewTasks,
   useSetCrewMode,
-} from "../../api/hooks";
-import { useActiveWorkspace } from "../../state/activeWorkspace";
-import type { CrewTask } from "../../api/types";
-import { Badge, EmptyState, Spinner } from "../common/ui";
+} from "../api/hooks";
+import { useActiveWorkspace } from "../state/activeWorkspace";
+import type { CrewTask } from "../api/types";
+import { Badge, EmptyState, Spinner } from "./common/ui";
 
 function heartbeatText(seconds: number | null): string {
   if (seconds === null || seconds === undefined) return "no heartbeat";
