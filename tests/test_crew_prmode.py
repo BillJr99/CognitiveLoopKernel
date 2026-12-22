@@ -396,7 +396,7 @@ def test_the_recorded_merged_state_names_the_inspected_pr(tmp_path: Path) -> Non
     assert meta.get("pr_state") != "merged"
 
 
-def test_runner_stays_positional_and_target_is_keyword_only(tmp_path: Path) -> None:
+def test_runner_stays_positional(tmp_path: Path) -> None:
     """The pre-fix call shapes `poll_pr(p, t, fake)` still reach the injected runner."""
     paths = _paths(tmp_path)
     task = _task(paths, tmp_path)
@@ -438,3 +438,44 @@ def test_open_pr_with_empty_output_records_nothing(tmp_path: Path) -> None:
     assert "no PR url" in result.reason
     meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
     assert "pr_url" not in meta and "pr_state" not in meta
+
+
+def test_poll_and_merge_run_from_the_repo_root(tmp_path: Path) -> None:
+    """gh runs from the repo root, so a removed slice worktree cannot break the poll."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url, state="open")
+    fake = FakeRunner(results={
+        ("gh", "pr", "view", url, "--json", "state,mergeStateStatus"): CommandResult(
+            0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), ""
+        ),
+    })
+
+    status = poll_pr(paths, task, runner=fake)
+    assert status.available is True
+    assert fake.calls[-1][0][:3] == ["gh", "pr", "view"]
+    assert fake.calls[-1][1] == paths.root
+
+    merged = merge_pr(
+        paths, task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=url),
+        runner=fake,
+    )
+    assert merged.ok is True
+    assert fake.calls[-1][0][:3] == ["gh", "pr", "merge"]
+    assert fake.calls[-1][1] == paths.root
+
+
+def test_merged_status_without_a_target_is_not_recorded(tmp_path: Path) -> None:
+    """A merged status that names no PR must not authorize recording one as merged."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7", state="open")
+
+    result = merge_pr(paths, task, PrStatus(state="MERGED", merged=True), runner=FakeRunner())
+
+    assert result.ok is False
+    assert "target" in result.reason
+    meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
+    assert meta.get("pr_state") == "open"

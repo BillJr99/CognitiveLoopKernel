@@ -333,3 +333,92 @@ def test_crew_block_policy_governs_a_task_without_its_own_mode(tmp_path: Path) -
     watcher.tick()
 
     assert any(cmd[:3] == ["gh", "pr", "merge"] for cmd in calls)
+
+
+def test_manual_pr_is_polled_once(tmp_path: Path) -> None:
+    """A non-yolo PR is reported once; later ticks do not run gh again."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "manual", title="manual", shape="ship", mode="direct-pr",
+        branch="clk/manual", worktree=str(wt),
+    )
+    _record_pr(paths, "manual", "https://github.com/acme/repo/pull/8")
+    append_status(paths, "manual", "PR_OPENED", "https://github.com/acme/repo/pull/8")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=True)
+    watcher.tick()
+    watcher.tick()
+
+    views = [cmd for cmd in calls if cmd[:3] == ["gh", "pr", "view"]]
+    assert len(views) == 1
+    log = (paths.state / "crew" / "manual" / "status.log").read_text(encoding="utf-8")
+    assert "PR_POLLED" in log
+    assert "PR_MERGED" not in log
+
+
+def test_poll_without_a_recorded_url_stops(tmp_path: Path) -> None:
+    """A PR_WAITING task whose url vanished is reported once, not polled forever."""
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "lost", title="lost", shape="ship", mode="direct-pr+yolo",
+        branch="clk/lost", worktree=str(wt),
+    )
+    append_status(paths, "lost", "PR_WAITING", "waiting")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(list(argv))
+        return None
+
+    watcher = _pr_watcher(paths, runner)
+    watcher.tick()
+    watcher.tick()
+
+    assert calls == []
+    log = (paths.state / "crew" / "lost" / "status.log").read_text(encoding="utf-8")
+    assert "PR_LOST" in log
+
+
+def test_dead_task_pr_is_not_polled(tmp_path: Path) -> None:
+    """A dead backend's PR is not polled on every tick."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "dead", title="dead", shape="ship", mode="direct-pr",
+        branch="clk/dead", worktree=str(wt),
+    )
+    _record_pr(paths, "dead", "https://github.com/acme/repo/pull/9")
+    append_status(paths, "dead", "PR_OPENED", "https://github.com/acme/repo/pull/9")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(list(argv))
+        return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+
+    alive = {"ok": True}
+    watcher = Watcher(paths, alive_fn=lambda task: alive["ok"], now=lambda: 100.0, pr_runner=runner, pr_yolo=False)
+    watcher.start()
+    alive["ok"] = False
+    watcher.tick()
+
+    assert calls == []
