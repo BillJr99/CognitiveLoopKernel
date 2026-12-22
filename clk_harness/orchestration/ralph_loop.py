@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from ..budget import Budget, load_budget
+from ..budget import Budget, BudgetError, load_budget
 from ..config import Paths
 from ..experiments import ExperimentsAPI
 from ..git_ops import add_all, has_changes, head_sha
@@ -86,7 +86,12 @@ class RalphLoop:
         self.experiments._objective = objective
         # Slice 7: caps on by default; the file-backed store resumes with the
         # project so a restarted `clk` keeps the spend it already used.
-        self.budget: Budget = load_budget(paths.root)
+        try:
+            self.budget: Budget = load_budget(paths.root)
+        except BudgetError as exc:
+            logger.warning("ralph: %s; using default caps without saving", exc)
+            self.budget = Budget.create(paths.root)
+            self.budget.persist = False
         # Optional wrapper hooks (the overnight loop uses both; default runs
         # behave exactly as before). ``on_outcome`` sees every recorded
         # outcome and may return ``"stop"`` to end the loop after it.

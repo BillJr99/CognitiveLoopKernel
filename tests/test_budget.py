@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict
 
+import pytest
+
 from clk_harness.budget import load_budget
 from clk_harness.config import Paths
 from clk_harness.orchestration.ralph_loop import RalphLoop
@@ -109,8 +111,6 @@ def test_budget_usd(tmp_path: Path) -> None:
 
 
 def test_resume_continues(tmp_path: Path) -> None:
-    from clk_harness.budget import BudgetError
-
     paths = _paths(tmp_path)
     first = load_budget(paths.root, limits=_huge_limits(max_iterations=3))
     first.charge(iterations=2, usd=1.5, tokens=500)

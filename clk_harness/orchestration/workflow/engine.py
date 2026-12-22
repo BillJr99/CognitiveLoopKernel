@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ...budget import Budget, BudgetError, load_budget
 from ...config import Paths
 from ...git_ops import head_sha, revert_to, snapshot_rollback
 from ...log import get_logger, log_exception
@@ -39,6 +40,13 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         # When the MissionRunner drives phases, it owns the outer loop, so it
         # sets this to 1 to make each WorkflowRunner.run() a single pass.
         self.supervise_cycles_override: Optional[int] = None
+        # Slice 7: the same default caps as the loops, resumed from state.
+        try:
+            self.budget: Budget = load_budget(paths.root)
+        except BudgetError as exc:
+            logger.warning("workflow: %s; using default caps without saving", exc)
+            self.budget = Budget.create(paths.root)
+            self.budget.persist = False
 
     # Per-stage retry cap for provider errors (separate from recovery_count
     # which handles unmet deps). Uses exponential backoff starting at
@@ -73,6 +81,23 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
     def _telemetry_stdout(self) -> bool:
         cfg = (self.runner.clk_cfg.get("mission") or {})
         return bool(cfg.get("telemetry_stdout", True))
+
+    # -- budget helpers --------------------------------------------------
+
+    def _session_totals(self) -> tuple:
+        """Runner's session cost/token counters (0 when a fake omits them)."""
+        usd = float(getattr(self.runner, "session_usd", 0.0) or 0.0)
+        tokens = int(getattr(self.runner, "session_tokens", 0) or 0)
+        return usd, tokens
+
+    def _charge_budget(self, before: tuple) -> None:
+        usd, tokens = self._session_totals()
+        self.budget.charge(
+            iterations=1,
+            usd=max(0.0, usd - float(before[0])),
+            tokens=max(0, tokens - int(before[1])),
+        )
+        self.budget.save()
 
     def run(self, workflow: Workflow, *, dry_run: Optional[bool] = None) -> List[StageResult]:
         """Execute the workflow, looping it under chief supervision.
@@ -115,6 +140,12 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 logger.info(f"workflow {workflow.name}: graceful cancel requested; stopping after cycle {cycle - 1}")
                 break
 
+            reason = self.budget.exhausted()
+            if reason:
+                logger.warning(f"workflow {workflow.name}: budget exhausted ({reason}); stopping")
+                break
+            before = self._session_totals()
+
             if cycle > 1:
                 logger.info(f"workflow {workflow.name}: supervise cycle {cycle}/{self.max_supervise_cycles}")
             # Per-cycle telemetry: when the MissionRunner owns one it is set on
@@ -130,6 +161,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
             except Exception:
                 refreshed = workflow
             cycle_results = self._run_once(refreshed, dry_run=dry_run, cycle=cycle)
+            self._charge_budget(before)
             all_results.extend(cycle_results)
 
             # Check for no-progress. Two signals combine:

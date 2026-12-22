@@ -21,7 +21,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from .log import get_logger
 from .user_config import load_config
+
+logger = get_logger(__name__)
 
 #: Caps on by default when the config's ``budget:`` block omits them.
 DEFAULT_LIMITS: Dict[str, float] = {
@@ -32,6 +35,22 @@ DEFAULT_LIMITS: Dict[str, float] = {
 }
 
 _USED_KEYS = ("usd", "iterations", "tokens")
+
+
+class BudgetError(RuntimeError):
+    """The saved budget state exists but cannot be parsed."""
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write through a sibling temp file so a crash cannot tear the store."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        import os
+
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
 
 
 def budget_path(root: Path) -> Path:
@@ -63,6 +82,9 @@ class Budget:
     )
     started_at: str = field(default_factory=_now)
     root: Optional[Path] = None
+    #: False when the saved file is unreadable: keep the caps for this run
+    #: but never overwrite the corrupt state.
+    persist: bool = True
 
     @classmethod
     def create(
@@ -97,12 +119,15 @@ class Budget:
         path = budget_path(root)
         if not path.is_file():
             return cls.create(root, config=config, limits=limits)
+        raw = path.read_text(encoding="utf-8")
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return cls.create(root, config=config, limits=limits)
+            data = json.loads(raw)
+        except ValueError as exc:
+            # An existing but unreadable file is never replaced by a fresh
+            # zeroed budget: that would silently drop the spend it recorded.
+            raise BudgetError(f"{path}: cannot parse saved budget state: {exc}") from exc
         if not isinstance(data, dict):
-            return cls.create(root, config=config, limits=limits)
+            raise BudgetError(f"{path}: saved budget state is not a mapping")
         saved_limits = _limits_from(None)
         for key in saved_limits:
             value = (data.get("limits") or {}).get(key)
@@ -144,13 +169,16 @@ class Budget:
 
     def save(self, root: Optional[Path] = None) -> Path:
         target = budget_path(root or self.root or Path.cwd())
+        if not self.persist:
+            logger.debug("budget: saved state unreadable; not overwriting it")
+            return target
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "limits": self.limits,
             "used": self.used,
             "started_at": self.started_at,
         }
-        target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _atomic_write(target, json.dumps(payload, indent=2, sort_keys=True) + "\n")
         return target
 
 
@@ -167,6 +195,7 @@ def load_budget(
 __all__ = [
     "DEFAULT_LIMITS",
     "Budget",
+    "BudgetError",
     "budget_path",
     "load_budget",
 ]

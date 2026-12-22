@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..budget import Budget, load_budget
+from ..budget import Budget, BudgetError, load_budget
 from ..config import Paths
 from ..experiments import ExperimentsAPI
 from ..git_ops import add_all
@@ -74,7 +74,12 @@ class AutoresearchLoop:
         self.experiments = ExperimentsAPI(paths.root)
         self.experiments._objective = objective
         # Slice 7: caps on by default; resumed from .clk/state/budget.json.
-        self.budget: Budget = load_budget(paths.root)
+        try:
+            self.budget: Budget = load_budget(paths.root)
+        except BudgetError as exc:
+            logger.warning("autoresearch: %s; using default caps without saving", exc)
+            self.budget = Budget.create(paths.root)
+            self.budget.persist = False
 
     def run(self, *, dry_run: bool = False) -> List[Experiment]:
         out: List[Experiment] = []
