@@ -66,3 +66,28 @@ def test_hook_script_exit_zero_without_state(tmp_path: Path) -> None:
         text=True,
     )
     assert result.returncode == 0
+
+
+def test_mission_guard_blocks_before_done(tmp_path: Path, monkeypatch) -> None:
+    """The mission guard reports a block instead of silently rewriting done."""
+    from clk_harness.orchestration import mission as mission_mod
+
+    runner = mission_mod.MissionRunner.__new__(mission_mod.MissionRunner)
+    runner.paths = Paths(tmp_path)
+    plan = mission_mod.MissionPlan()
+    monkeypatch.setattr(mission_mod._crew_guard, "ensure_watcher", lambda paths: False)
+    monkeypatch.setattr(
+        mission_mod._crew_guard,
+        "should_block_stop",
+        lambda paths: mission_mod._crew_guard.GuardVerdict(blocked=True, reason="in flight"),
+    )
+    assert runner._turn_end_guard(plan) is False
+    # The caller decides what to persist; the guard only reports the block.
+    assert plan.status != "stalled"
+
+    monkeypatch.setattr(
+        mission_mod._crew_guard,
+        "should_block_stop",
+        lambda paths: mission_mod._crew_guard.GuardVerdict(blocked=False),
+    )
+    assert runner._turn_end_guard(plan) is True

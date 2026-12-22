@@ -22,8 +22,12 @@ import json
 import sys
 from pathlib import Path
 
-from clk_harness.config import project_paths
-from clk_harness.orchestration.crew import guard
+try:
+    from clk_harness.config import project_paths
+    from clk_harness.orchestration.crew import guard
+except Exception as exc:  # noqa: BLE001 - a broken install must be a clear block
+    print(f"guard hook: clk_harness unavailable: {exc}", file=sys.stderr)
+    sys.exit(2)
 
 paths = project_paths(Path(sys.argv[1]))
 guard.ensure_watcher(paths)
