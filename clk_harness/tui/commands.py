@@ -894,7 +894,12 @@ class Worker(threading.Thread):
         return "yaml", self._config_path(), servers, cfg
 
     def _mutate_mcp(self, note: str, mutate: Any) -> bool:
-        """Apply ``mutate(servers)`` to the live MCP store and show the diff, or refuse."""
+        """Apply ``mutate(servers)`` to the live MCP store and show the diff, or refuse.
+
+        Not atomic: the store is read here and written a moment later, so another
+        writer in that window would be lost. The config is only edited through this
+        command today, but a future caller should not rely on the pair.
+        """
         loaded = self._mcp_load()
         if loaded is None:
             return False
@@ -913,6 +918,9 @@ class Worker(threading.Thread):
             else:
                 cfg = payload
                 block = cfg.setdefault("mcp", {})
+                # The YAML store nests under `mcp:` (and under `mcp.config` when that block
+                # exists); the flat `.mcp.json` store uses its top level. `load_servers`
+                # accepts both, so the two stores may differ in shape.
                 inner = block.get("config") if isinstance(block, dict) else None
                 target = inner if inner is not None else block
                 target["mcpServers"] = servers

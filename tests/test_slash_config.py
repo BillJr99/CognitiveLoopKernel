@@ -148,13 +148,12 @@ def test_new_loop_clears_stop_but_keeps_pause(worker: Worker) -> None:
     assert worker.state.is_paused()
 
 
-def test_pause_landing_between_the_check_and_the_clear_is_not_lost(worker: Worker) -> None:
-    # The UI thread pauses while the worker is between its old is_paused check and clear_stop:
-    # paused true with no stop requested. The atomic clear must leave both alone.
+def test_a_deliberate_pause_keeps_the_pending_stop(worker: Worker) -> None:
+    """A paused loop keeps a pending /stop instead of dropping it with the clear."""
+    worker.state.request_stop()
     worker.state.pause()
-    worker.state.clear_stop()
     worker.state.stop_for_new_loop()
-    assert worker.state.is_stop_requested() is False
+    assert worker.state.is_stop_requested() is True
     assert worker.state.is_paused() is True
 
 

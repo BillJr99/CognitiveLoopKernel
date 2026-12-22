@@ -558,10 +558,6 @@ class DashboardState:
             self.stop_requested = True
         self.add_log("stop requested by user", level="WARN")
 
-    def clear_stop(self) -> None:
-        with self.lock:
-            self.stop_requested = False
-
     def stop_for_new_loop(self) -> None:
         """Clear a pending /stop unless a deliberate pause holds it.
 
