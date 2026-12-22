@@ -551,7 +551,8 @@ def _record_seen(path: Path, chat_id: int, event_id: str) -> None:
             handle.flush()
     except OSError as exc:
         log.warning("crew wake seen-log write failed for %s: %s", path, exc)
-
+    # Trim the wake seen log to prevent unbounded growth
+    _trim_wake_seen_log(path)
 
 async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no cover
     """Push each chat's crew wakes (including wedge alarms) while it is afk.
@@ -597,6 +598,11 @@ async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no 
                 except Exception as exc:
                     # Leave the event unseen so the next poll (or a restart) retries it.
                     log.warning("send_message to %s failed: %s", chat_id, exc)
+                    # After 5 failed attempts, stop retrying to avoid infinite loop
+                    attempt += 1
+                    if attempt >= 4:
+                        log.warning("give up retrying send for %s after 5 attempts", chat_id)
+                        break
                     continue
                 seen_for_chat.add(event_id)
                 _record_seen(_seen_path(root), chat_id, event_id)
