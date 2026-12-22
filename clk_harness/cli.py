@@ -891,8 +891,26 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         if existing_run_id:
             require_reservation(paths, run_name, run_id)
         else:
+            def prepare_direct_run(worker: Paths) -> Paths:
+                """Record the checkout selected for this start after admission succeeds."""
+                from .orchestration.crew.state import META_FILE, load_task, task_dir
+
+                task_id = f"overnight-{run_name}"
+                task = load_task(worker, task_id)
+                if task is None:
+                    raise OvernightError(f"cannot read crew task {task_id}")
+                branch = overnight_branch(worker, run_name, resume)
+                worktree = str(worker.root) if isolated else ""
+                if (task.branch, task.worktree) != (branch, worktree):
+                    task.branch, task.worktree = branch, worktree
+                    try:
+                        save_json(task_dir(worker, task_id) / META_FILE, task.to_dict(), raise_on_error=True)
+                    except OSError as exc:
+                        raise OvernightError(f"cannot update crew task {task_id}: {exc}") from exc
+                return worker
+
             paths = start_overnight_task(
-                paths, run_name, run_id, objective, resume, isolated, lambda worker: worker,
+                paths, run_name, run_id, objective, resume, isolated, prepare_direct_run,
             )
     except OvernightError as exc:
         log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
