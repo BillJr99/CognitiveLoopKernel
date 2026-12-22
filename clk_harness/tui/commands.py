@@ -100,9 +100,9 @@ def _crew_counts(paths: Paths) -> Tuple[int, int]:
         if task.status == STATUS_DEAD:
             continue
         status = str(fold_status(paths, task.id).get("status") or "")
-        if status in ("BLOCKED", "NEEDS_DECISION", "DEAD"):
+        if status in ("BLOCKED", "NEEDS_DECISION"):
             blocked += 1
-        elif status in ("DONE", "MERGED", "FAILED"):
+        elif status in ("DONE", "MERGED", "FAILED", "DEAD"):
             continue
         else:
             running += 1

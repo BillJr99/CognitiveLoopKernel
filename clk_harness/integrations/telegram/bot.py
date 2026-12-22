@@ -544,7 +544,7 @@ def _load_seen(path: Path) -> Dict[int, Set[str]]:
 
 
 def _record_seen(path: Path, chat_id: int, event_id: str) -> None:
-    """Remember one pushed event durably; a failed write only risks a repeat."""
+    """Remember one delivered event durably; a failed write only risks a repeat."""
     try:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"chat": chat_id, "id": event_id}) + "\n")
@@ -591,13 +591,15 @@ async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no 
                 event_id = str(item.get("id") or item.get("event_id") or "")
                 if not event_id or event_id in seen_for_chat:
                     continue
-                seen_for_chat.add(event_id)
-                _record_seen(_seen_path(root), chat_id, event_id)
                 body = redact_token(_format_wake(item), state.token)
                 try:
                     await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
                 except Exception as exc:
+                    # Leave the event unseen so the next poll (or a restart) retries it.
                     log.warning("send_message to %s failed: %s", chat_id, exc)
+                    continue
+                seen_for_chat.add(event_id)
+                _record_seen(_seen_path(root), chat_id, event_id)
         await asyncio.sleep(2.0)
 
 
