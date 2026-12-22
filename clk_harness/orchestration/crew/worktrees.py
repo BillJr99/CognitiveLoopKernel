@@ -14,11 +14,17 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
+
+try:  # fcntl is unavailable on some platforms; the slot gate is Linux-only.
+    import fcntl
+except ImportError:  # pragma: no cover - platform guard
+    fcntl = None  # type: ignore[assignment]
 
 from ...config import Paths
 from ...log import get_logger
@@ -137,18 +143,22 @@ def _slots_dir(paths: Paths) -> Path:
     return d
 
 
+#: A slot file older than this is reclaimable even when its run is not live,
+#: so a crashed run cannot pin the cap forever.
+STALE_SLOT_S = 24 * 3600
+
+
 def reserve_slot(paths: Paths, name: str, *, max_parallel: int = DEFAULT_MAX_PARALLEL) -> bool:
     """Atomically reserve one concurrent slot across processes.
 
     Uses marker files under ``.clk/state/crew/slots/`` guarded by one flock so
-    independent callers cannot take the same last slot.
+    independent callers cannot take the same last slot. Slot files older than
+    ``STALE_SLOT_S`` are reclaimed first, so a crashed run does not pin a slot.
     """
     slots = _slots_dir(paths)
     limit = max(1, int(max_parallel))
     lock_path = slots / ".lock"
     lock_path.touch(exist_ok=True)
-    import fcntl
-    import os as _os
 
     with lock_path.open("a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -157,14 +167,29 @@ def reserve_slot(paths: Paths, name: str, *, max_parallel: int = DEFAULT_MAX_PAR
             mine = slots / name
             if mine.exists():
                 return True
+            _reclaim_stale_slots(slots, existing)
+            existing = sorted(p for p in slots.iterdir() if p.is_file() and p.name != ".lock")
             if len(existing) >= limit:
                 return False
-            fd = _os.open(str(mine), _os.O_CREAT | _os.O_EXCL | _os.O_WRONLY)
-            with _os.fdopen(fd, "w", encoding="utf-8") as out:
+            fd = os.open(str(mine), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
                 out.write(name)
             return True
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _reclaim_stale_slots(slots: Path, existing: List[Path], *, now: Optional[float] = None) -> None:
+    """Drop slot files whose mtime is older than ``STALE_SLOT_S``."""
+    import time as _time
+
+    stamp = _time.time() if now is None else now
+    for path in existing:
+        try:
+            if stamp - path.stat().st_mtime > STALE_SLOT_S:
+                path.unlink()
+        except OSError:
+            continue
 
 
 def release_slot(paths: Paths, name: str) -> None:
@@ -174,7 +199,6 @@ def release_slot(paths: Paths, name: str) -> None:
         return
     lock_path = slots / ".lock"
     lock_path.touch(exist_ok=True)
-    import fcntl
 
     with lock_path.open("a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)

@@ -301,6 +301,7 @@ class CrewRunner:
         if result.degraded:
             append_status(self.paths, task.id, MARK_PR_DEGRADED, result.reason)
             logger.warning("crew: %s degrades to local-only: %s", task.id, result.reason)
+            append_status(self.paths, task.id, "PR_LOCAL_MERGE", "local merge in place of PR")
             return self._merge_local(task)
         if not result.ok:
             append_status(self.paths, task.id, "FAILED", result.reason)

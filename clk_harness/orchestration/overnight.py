@@ -711,9 +711,9 @@ class OvernightRun:
             marker, text = "DONE", str(self._dir / END_STATE_FILE)
         else:
             marker = "BLOCKED"
+            # Never echo the abort reason: a provider message can carry a host
+            # or token (review finding on _publish_crew_marker).
             text = "overnight aborted"
-            if not reason.lower().startswith(("provider error", "permanent provider error")):
-                text = f"{text}: {self._short(reason)}"
         try:
             write_marker(self.paths, task_id, marker, text)
         except (OSError, ValueError) as exc:
@@ -725,6 +725,13 @@ class OvernightRun:
             return self._run_body(dry_run=dry_run)
         finally:
             clear_active_run(self.paths, self.config.run_name, self._run_id)
+            # The slot is released here, not only in _write_end_state: a run
+            # that dies before the loop (bad config, a refused start) must not
+            # keep its reserved slot and fill the cap with dead runs.
+            try:
+                release_overnight_crew_task(self.paths, self.config.run_name)
+            except Exception:  # noqa: BLE001 - cleanup must never mask the real result
+                pass
 
     def _run_body(self, *, dry_run: bool = False) -> OvernightResult:
         if not self.git.is_repo():

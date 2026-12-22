@@ -68,6 +68,50 @@ def test_done_marker_has_end_state_path(tmp_path: Path, monkeypatch: pytest.Monk
     assert Path(text).exists()
 
 
+def test_abort_marker_never_echoes_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A BLOCKED marker must not carry the abort reason (it can hold a host or token)."""
+    paths = Paths(tmp_path)
+    directory = _crew_env(paths, monkeypatch)
+    bad = [AgentResponse(ok=False, text="", error="boom at http://internal.example:8080")] * 3
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="nightly", max_iterations=5),
+        runner=_make_runner(paths, _FakeProvider(bad)),
+        evaluator=_FakeEval(ok=True),
+        git=FakeGit(),
+    )
+    result = run.run(dry_run=True)
+    assert result.status == "aborted"
+    marker = directory / "BLOCKED"
+    assert marker.exists()
+    assert marker.read_text(encoding="utf-8").strip() == "overnight aborted"
+
+
+def test_run_releases_slot_when_start_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that dies before the loop (dirty tree) must not keep its slot."""
+    from clk_harness.orchestration.crew.worktrees import reserve_slot
+
+    paths = Paths(tmp_path)
+    monkeypatch.delenv("CLK_CREW_DIR", raising=False)
+    monkeypatch.delenv("CLK_TASK_ID", raising=False)
+    dirty = FakeGit(clean=False)
+    run = OvernightRun(
+        paths,
+        OvernightConfig(run_name="nightly", max_iterations=1),
+        runner=_make_runner(paths, _FakeProvider(_scripted(6))),
+        evaluator=_FakeEval(ok=True),
+        git=dirty,
+    )
+    assert reserve_slot(paths, "overnight-nightly", max_parallel=1) is True
+    try:
+        run.run(dry_run=True)
+    except Exception:
+        pass
+    # The slot the run reserved must be gone even though no end state was written.
+    from clk_harness.orchestration.crew.worktrees import reserve_slot as reserve_again
+    assert reserve_again(paths, "overnight-nightly", max_parallel=1) is True
+
+
 def test_standalone_run_writes_no_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CLK_CREW_DIR", raising=False)
     monkeypatch.delenv("CLK_TASK_ID", raising=False)

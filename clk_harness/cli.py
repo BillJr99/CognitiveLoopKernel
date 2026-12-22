@@ -876,6 +876,12 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             print(f"overnight started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}", file=sys.stderr)
         except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            # A refused start may still have registered the crew task before
+            # the launch failed; remove it so no orphan task is left behind.
+            try:
+                release_overnight_crew_task(paths, run_name)
+            except Exception:  # noqa: BLE001 - cleanup must not mask the refusal
+                pass
             print(
                 f"overnight refused outside container: {exc} "
                 f"(pass {sandbox.OVERRIDE_FLAG} to override)",

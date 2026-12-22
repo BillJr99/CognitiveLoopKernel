@@ -25,6 +25,7 @@ from ...config import Paths, load_clk_config
 from ...log import get_logger
 from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
+from .modes import effective_policy
 from .prmode import MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, poll_pr, run_command
 from .state import (
     STATUS_DEAD,
@@ -234,6 +235,10 @@ class Watcher:
         self.backend = backend
         self.alive_fn = alive_fn
         self.now = now
+        try:
+            self.clk_cfg: Dict[str, Any] = dict(config if config is not None else load_clk_config(paths))
+        except Exception:  # noqa: BLE001 - watcher must not fail on a bad config
+            self.clk_cfg = {}
         crew = _crew_config(paths, config)
         self.poll_s = _positive(poll_s if poll_s is not None else crew.get("poll_s", DEFAULT_POLL_S), DEFAULT_POLL_S)
         self.heartbeat_s = _positive(
@@ -404,25 +409,40 @@ class Watcher:
             logger.debug("watcher: worktree cleanup failed for %s: %s", task.id, exc)
 
     def _poll_pr_task(self, task: CrewTask) -> None:
+        """Poll one PR task; merged PRs are recorded, yolo policies merge green PRs.
+
+        Yolo comes from the task's ship policy (``effective_policy``), as the
+        runner reads it, or from the explicit ``pr_yolo`` override. Without
+        yolo an open PR is polled once for visibility and the task is dropped
+        from the poll set with a ``PR_POLLED`` line, so ticks stop re-running
+        ``gh pr view`` for a PR the watcher will never merge itself.
+        """
         folded = fold_status(self.paths, task.id)
         status = str(folded.get("status") or "")
         if status not in {MARK_PR_OPENED, "PR_WAITING"}:
             return
+        try:
+            yolo = self.pr_yolo or effective_policy(self.clk_cfg, task).yolo
+        except Exception:  # noqa: BLE001 - a bad policy must not stop the sweep
+            yolo = self.pr_yolo
         pr_status = poll_pr(self.paths, task, runner=self.pr_runner)
         if pr_status.merged or pr_status.state == "MERGED":
             merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
-            append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
+            if status != MARK_PR_MERGED:
+                append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
             self._cleanup_pr_worktree(task)
             return
-        if self.pr_yolo:
+        if yolo:
             merged = merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
             if merged.ok:
                 append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
                 self._cleanup_pr_worktree(task)
             else:
                 append_status(self.paths, task.id, "PR_WAITING", merged.reason)
-        # non-yolo: poll for visibility but keep PR_OPENED/PR_WAITING as the last marker
-        # so future ticks continue to poll.
+            return
+        if status == MARK_PR_OPENED:
+            # Non-yolo: one poll for visibility, then leave the poll set.
+            append_status(self.paths, task.id, "PR_POLLED", pr_status.state or "unavailable")
 
     def tick(self) -> List[Dict[str, Any]]:
         """One poll: classify every task, log benign ticks and queue wakes."""

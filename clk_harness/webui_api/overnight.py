@@ -59,6 +59,16 @@ class OvernightStopRequest(BaseModel):
     force: bool = False
 
 
+def _drop_crew_task(paths: Paths, run_name: str) -> None:
+    """Roll back a crew task registered for a refused start (best effort)."""
+    try:
+        from ..orchestration.overnight import release_overnight_crew_task
+
+        release_overnight_crew_task(paths, run_name)
+    except Exception:  # noqa: BLE001 - cleanup must not mask the refusal
+        pass
+
+
 def _validate_run_name(run_name: str) -> str:
     try:
         return validate_run_name(run_name)
@@ -218,9 +228,11 @@ async def start_overnight(
             )
         except OvernightAlreadyRunningError as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            _drop_crew_task(paths, run_name)
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+            _drop_crew_task(paths, run_name)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "ok": True,

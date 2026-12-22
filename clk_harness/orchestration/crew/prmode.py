@@ -244,6 +244,10 @@ def merge_pr(
     if status.merged or status.state == "MERGED":
         _record_pr(paths, task, _recorded_pr_url(paths, task), state="merged")
         return PrResult(ok=True, degraded=False, reason="already merged")
+    if status.state == "CLOSED":
+        # A closed PR is terminal (rejected or closed unmerged); never poll it again.
+        _record_pr(paths, task, _recorded_pr_url(paths, task), state="closed")
+        return PrResult(ok=False, degraded=False, reason="PR closed without merging")
     if status.state != "OPEN" or status.merge_state != "CLEAN":
         return PrResult(
             ok=False, degraded=False,
