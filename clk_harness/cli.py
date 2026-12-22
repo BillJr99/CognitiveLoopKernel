@@ -879,6 +879,8 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             # A refused start may still have registered the crew task before
             # the launch failed; remove it so no orphan task is left behind.
             try:
+                from .orchestration.overnight import release_overnight_crew_task
+
                 release_overnight_crew_task(paths, run_name)
             except Exception:  # noqa: BLE001 - cleanup must not mask the refusal
                 pass

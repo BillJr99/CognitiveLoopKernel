@@ -168,16 +168,16 @@ def test_assigned_crew_task_fallback_with_run_name(tmp_path: Path) -> None:
     paths = Paths(tmp_path)
     run_name = "nightly"
     task_id = f"overnight-{run_name}"
-    
+
     # Register the task
     create_task(paths, task_id, title=f"overnight {run_name}", shape="overnight", branch=f"overnight/{run_name}")
-    
+
     # Verify fallback works when no env vars are set
     result = assigned_crew_task(paths, run_name=run_name)
     assert result is not None
     assert result[0] == task_id
     assert result[1] == task_dir(paths, task_id)
-    
+
     # Verify fallback doesn't work when run_name is empty
     result_no_name = assigned_crew_task(paths, run_name="")
     assert result_no_name is None
@@ -188,7 +188,7 @@ def test_assigned_crew_task_fails_without_env_or_run_name(tmp_path: Path) -> Non
     from clk_harness.orchestration.overnight import assigned_crew_task
 
     paths = Paths(tmp_path)
-    
+
     # Should return None when no env vars and no run_name
     result = assigned_crew_task(paths, run_name="")
     assert result is None
