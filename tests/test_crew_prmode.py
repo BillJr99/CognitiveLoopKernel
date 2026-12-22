@@ -156,7 +156,12 @@ def test_yolo_merges_only_when_green(tmp_path: Path) -> None:
         '{"id":"slice1","pr_url":"https://github.com/acme/repo/pull/7","pr_state":"open"}',
         encoding="utf-8",
     )
-    green = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake)
+    green = merge_pr(
+        paths, task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True,
+                 target="https://github.com/acme/repo/pull/7"),
+        runner=fake,
+    )
     assert green.ok is True
     assert green.reason == "merged"
     assert fake.subcommands("gh", "merge") == [
@@ -289,7 +294,11 @@ def test_merge_pr_records_merged_state(tmp_path: Path) -> None:
 
     opened = open_pr(paths, task, policy, runner=fake)
     assert opened.ok is True
-    merged = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake)
+    merged = merge_pr(
+        paths, task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=url),
+        runner=fake,
+    )
     assert merged.ok is True
     meta = json.loads((task_dir(paths, "slice1") / "meta.json").read_text(encoding="utf-8"))
     assert meta["pr_url"] == url
@@ -350,10 +359,31 @@ def test_merge_pr_uses_explicit_target(tmp_path: Path) -> None:
         ("gh", "pr", "merge", url, "--merge"): CommandResult(0, "", ""),
     })
 
-    result = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), target=url, runner=fake)
+    result = merge_pr(
+        paths, task,
+        PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=url),
+        target=url, runner=fake,
+    )
 
     assert result.ok is True
     assert fake.subcommands("gh", "merge") == [["gh", "pr", "merge", url, "--merge"]]
+
+
+def test_an_unbound_clean_status_issues_no_merge(tmp_path: Path) -> None:
+    """A status that was never read must not authorize merging the recorded PR."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url, state="open")
+    fake = FakeRunner()
+
+    result = merge_pr(paths, task, PrStatus(state="OPEN", merge_state="CLEAN"), runner=fake)
+
+    assert result.ok is False
+    assert "target" in result.reason
+    assert fake.subcommands("gh", "merge") == []
+    meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
+    assert meta["pr_state"] == "open"
 
 
 def test_a_clean_status_for_one_pr_cannot_authorize_merging_another(tmp_path: Path) -> None:

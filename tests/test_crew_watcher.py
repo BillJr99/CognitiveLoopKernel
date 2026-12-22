@@ -422,3 +422,109 @@ def test_dead_task_pr_is_not_polled(tmp_path: Path) -> None:
     watcher.tick()
 
     assert calls == []
+
+
+def test_watcher_rejects_a_stale_status_when_a_replacement_pr_appears(tmp_path: Path) -> None:
+    """A replacement PR written during the poll must not authorize merging the old one."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "t1", title="stale", shape="ship", mode="direct-pr",
+        branch="clk/t1", worktree=str(wt),
+    )
+    _record_pr(paths, "t1", "https://github.com/acme/repo/pull/7", pr_yolo=False)
+    append_status(paths, "t1", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "view"]:
+            # The replacement PR appears while the old PR is being inspected.
+            _record_pr(paths, "t1", "https://github.com/acme/repo/pull/9", pr_yolo=True)
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=False)
+    watcher.tick()
+
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd in calls)
+    log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
+    assert "PR_MERGED" not in log
+    meta = json.loads((paths.state / "crew" / "t1" / "meta.json").read_text(encoding="utf-8"))
+    assert meta["pr_url"] == "https://github.com/acme/repo/pull/9"
+    assert meta["pr_state"] == "open"
+
+
+def test_watcher_rejects_a_stale_merged_status_when_a_replacement_pr_appears(tmp_path: Path) -> None:
+    """A replacement PR must not let an old PR's merged report overwrite the new url."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "t1", title="stale merged", shape="ship", mode="direct-pr",
+        branch="clk/t1", worktree=str(wt),
+    )
+    _record_pr(paths, "t1", "https://github.com/acme/repo/pull/7", pr_yolo=False)
+    append_status(paths, "t1", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "view"]:
+            _record_pr(paths, "t1", "https://github.com/acme/repo/pull/9", pr_yolo=False)
+            return CommandResult(0, '{"state":"MERGED","mergeStateStatus":"CLEAN"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=False)
+    watcher.tick()
+
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd in calls)
+    log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
+    assert "PR_MERGED" not in log
+    meta = json.loads((paths.state / "crew" / "t1" / "meta.json").read_text(encoding="utf-8"))
+    assert meta["pr_url"] == "https://github.com/acme/repo/pull/9"
+    assert meta["pr_state"] == "open"
+
+
+def test_watcher_retries_a_failed_poll_and_keeps_the_manual_report(tmp_path: Path) -> None:
+    """A failed view is retryable; PR_POLLED is reserved for an actual report."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "t1", title="manual", shape="ship", mode="direct-pr",
+        branch="clk/t1", worktree=str(wt),
+    )
+    _record_pr(paths, "t1", "https://github.com/acme/repo/pull/7", pr_yolo=False)
+    append_status(paths, "t1", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    views = {"n": 0}
+
+    def runner(argv, cwd=None):
+        if argv[:3] == ["gh", "pr", "view"]:
+            views["n"] += 1
+            if views["n"] == 1:
+                return CommandResult(1, "", "gh: not found")
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=False)
+    watcher.tick()
+    assert views["n"] == 1
+    log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
+    assert "PR_POLLED" not in log
+
+    watcher.tick()
+    assert views["n"] == 2
+    log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
+    assert "PR_POLLED" in log
+    assert "state=OPEN merge_state=CLEAN" in log
