@@ -528,3 +528,98 @@ def test_watcher_retries_a_failed_poll_and_keeps_the_manual_report(tmp_path: Pat
     log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
     assert "PR_POLLED" in log
     assert "state=OPEN merge_state=CLEAN" in log
+
+
+def test_a_closed_pr_is_terminal(tmp_path: Path) -> None:
+    """A PR closed without merging stops being polled instead of waiting forever."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "closed", title="closed", shape="ship", mode="direct-pr+yolo",
+        branch="clk/closed", worktree=str(wt),
+    )
+    _record_pr(paths, "closed", "https://github.com/acme/repo/pull/7", pr_yolo=True)
+    append_status(paths, "closed", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    views = {"n": 0}
+
+    def runner(argv, cwd=None):
+        if argv[:3] == ["gh", "pr", "view"]:
+            views["n"] += 1
+            return CommandResult(0, '{"state":"CLOSED","mergeStateStatus":"BLOCKED"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=True)
+    watcher.tick()
+    watcher.tick()
+
+    log = (paths.state / "crew" / "closed" / "status.log").read_text(encoding="utf-8")
+    assert "PR_LOST" in log
+    assert views["n"] == 1
+
+
+def test_a_waiting_pr_writes_its_status_once(tmp_path: Path) -> None:
+    """A red PR is still polled, but its status line is not appended every tick."""
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "wait", title="wait", shape="ship", mode="direct-pr+yolo",
+        branch="clk/wait", worktree=str(wt),
+    )
+    _record_pr(paths, "wait", "https://github.com/acme/repo/pull/7", pr_yolo=True)
+    append_status(paths, "wait", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    views = {"n": 0}
+
+    def runner(argv, cwd=None):
+        if argv[:3] == ["gh", "pr", "view"]:
+            views["n"] += 1
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"BLOCKED"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=True)
+    watcher.tick()
+    watcher.tick()
+
+    log = (paths.state / "crew" / "wait" / "status.log").read_text(encoding="utf-8")
+    assert log.count("PR_WAITING") == 1
+    assert views["n"] == 2
+
+
+def test_an_unconfirmed_merged_pr_is_not_recorded(tmp_path: Path, monkeypatch) -> None:
+    """The already-merged path must honor merge_pr's result, like the yolo path."""
+    from clk_harness.orchestration.crew import watcher as watcher_mod
+    from clk_harness.orchestration.crew.prmode import CommandResult, PrResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    create_task(
+        paths, "merged", title="merged", shape="ship", mode="direct-pr+yolo",
+        branch="clk/merged", worktree=str(wt),
+    )
+    _record_pr(paths, "merged", "https://github.com/acme/repo/pull/7", pr_yolo=True)
+    append_status(paths, "merged", "PR_OPENED", "https://github.com/acme/repo/pull/7")
+    monkeypatch.setattr(
+        watcher_mod, "merge_pr",
+        lambda *args, **kwargs: PrResult(ok=False, degraded=False, reason="confirm failed"),
+    )
+
+    def runner(argv, cwd=None):
+        if argv[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, '{"state":"MERGED","mergeStateStatus":"CLEAN"}', "")
+        return CommandResult(0, "", "")
+
+    watcher = _pr_watcher(paths, runner, yolo=True)
+    watcher.tick()
+
+    log = (paths.state / "crew" / "merged" / "status.log").read_text(encoding="utf-8")
+    assert "PR_MERGED" not in log
+    assert "PR_WAITING" in log

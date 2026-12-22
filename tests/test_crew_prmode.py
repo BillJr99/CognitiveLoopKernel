@@ -509,3 +509,40 @@ def test_merged_status_without_a_target_is_not_recorded(tmp_path: Path) -> None:
     assert "target" in result.reason
     meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
     assert meta.get("pr_state") == "open"
+
+
+def test_a_failed_pr_create_degrades_to_local_only(tmp_path: Path) -> None:
+    """A push that succeeded but a PR that failed must not leave the slice unresolved."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    policy = ShipPolicy(mode="direct-pr")
+    fake = FakeRunner(results={
+        ("gh", "pr", "create", "--head", task.branch, "--title", "[crew] slice1: Add thing",
+         "--body", "Crew slice `slice1` on `clk/slice1`."): CommandResult(1, "", "gh: no repository"),
+    })
+
+    result = open_pr(paths, task, policy, runner=fake)
+
+    assert result.ok is False
+    assert result.degraded is True
+    assert "create" in result.reason.lower()
+
+
+def test_an_unreadable_override_is_reported(tmp_path: Path) -> None:
+    """A PR_TITLE.md that exists but cannot be read writes a status line."""
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    directory = task_dir(paths, "slice1")
+    (directory / PR_TITLE_FILE).mkdir()
+    policy = ShipPolicy(mode="direct-pr", pr_manual=True)
+    url = "https://github.com/acme/repo/pull/9"
+    fake = FakeRunner(results={
+        ("gh", "pr", "create", "--head", task.branch, "--title", "[crew] slice1: Add thing",
+         "--body", "Crew slice `slice1` on `clk/slice1`."): CommandResult(0, url + "\n", ""),
+    })
+
+    result = open_pr(paths, task, policy, runner=fake)
+
+    assert result.ok is True
+    log = (paths.state / "crew" / "slice1" / "status.log").read_text(encoding="utf-8")
+    assert "PR_TEXT_FALLBACK" in log
