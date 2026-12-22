@@ -626,7 +626,8 @@ def test_an_unconfirmed_merged_pr_is_not_recorded(tmp_path: Path, monkeypatch) -
 
 
 def test_replacement_during_merge_keeps_its_status_and_worktree(tmp_path: Path) -> None:
-    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr as record
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.prmode import _record_pr as record
     from clk_harness.orchestration.crew.state import append_status
 
     paths = Paths(tmp_path)
