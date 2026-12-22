@@ -166,6 +166,8 @@ class DashboardState:
         # Crew wakes from the wake queue, shown as the dashboard Crew line.
         self.crew_running: int = 0
         self.crew_blocked: int = 0
+        self.crew_quiet: bool = False
+        self.crew_afk: bool = False
 
     # ----- mutators (locked) --------------------------------------------
 
@@ -566,11 +568,13 @@ class DashboardState:
         with self.lock:
             return self.stop_requested
 
-    def set_crew(self, running: int, blocked: int) -> None:
-        """Update the Crew line counts (running / blocked wakes)."""
+    def set_crew(self, running: int, blocked: int, *, quiet: bool = False, afk: bool = False) -> None:
+        """Update the Crew line counts and mode flags."""
         with self.lock:
             self.crew_running = int(running)
             self.crew_blocked = int(blocked)
+            self.crew_quiet = bool(quiet)
+            self.crew_afk = bool(afk)
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
@@ -587,6 +591,8 @@ class DashboardState:
                 "conversation": list(self.conversation),
                 "crew_running": self.crew_running,
                 "crew_blocked": self.crew_blocked,
+                "crew_quiet": self.crew_quiet,
+                "crew_afk": self.crew_afk,
             }
 
 

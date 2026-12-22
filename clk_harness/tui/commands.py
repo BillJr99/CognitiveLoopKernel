@@ -87,24 +87,23 @@ def _crew_rows(paths: Paths) -> List[Dict[str, Any]]:
 
 
 def _crew_counts(paths: Paths) -> Tuple[int, int]:
-    """(running, blocked) crew wakes, read from the wake queue."""
-    path = paths.state / "crew" / "wake_queue.jsonl"
+    """(running, blocked) crew tasks, read from the registry.
+
+    The wake queue holds every undrained event, so it cannot answer "how many
+    tasks are running or blocked"; the registry can.
+    """
+    from ..orchestration.crew.state import STATUS_DEAD, fold_status, list_tasks
+
     running = 0
     blocked = 0
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return (0, 0)
-    for line in text.splitlines():
-        if not line.strip():
+    for task in list_tasks(paths):
+        if task.status == STATUS_DEAD:
             continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        kind = str(item.get("kind") or "")
-        if kind in ("blocked", "needs-decision", "dead", "permanently-wedged"):
+        status = str(fold_status(paths, task.id).get("status") or "")
+        if status in ("BLOCKED", "NEEDS_DECISION", "DEAD"):
             blocked += 1
+        elif status in ("DONE", "MERGED", "FAILED"):
+            continue
         else:
             running += 1
     return (running, blocked)
@@ -613,12 +612,20 @@ class Worker(threading.Thread):
         _report("updated —")
 
     def _refresh_crew(self) -> None:
-        """Update the dashboard Crew line from the wake queue."""
+        """Update the dashboard Crew line from the crew registry."""
         try:
             running, blocked = _crew_counts(self.paths)
         except Exception:  # noqa: BLE001 - the Crew line is cosmetic
             return
-        self.state.set_crew(running, blocked)
+        quiet = afk = False
+        try:
+            from ..orchestration.crew.digest import get_mode
+
+            mode = get_mode(self.paths)
+            quiet, afk = mode.quiet, mode.afk
+        except Exception:  # noqa: BLE001
+            pass
+        self.state.set_crew(running, blocked, quiet=quiet, afk=afk)
 
     def _do_ahoy(self, arg: str) -> None:
         """`/ahoy` — recap since the operator's last message plus decisions."""

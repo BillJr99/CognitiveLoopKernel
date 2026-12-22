@@ -378,11 +378,18 @@ class TuiApp:
         )
 
     def _draw_crew_line(self, stdscr, width: int) -> None:
-        """One line under the title: crew wakes from the wake queue."""
+        """One line under the title: crew task counts and mode flags."""
         with self.state.lock:
             running = self.state.crew_running
             blocked = self.state.crew_blocked
-        text = f" Crew: {running} running / {blocked} blocked "
+            quiet = self.state.crew_quiet
+            afk = self.state.crew_afk
+        flags = ""
+        if quiet:
+            flags += " quiet"
+        if afk:
+            flags += " afk"
+        text = f" Crew: {running} running / {blocked} blocked{flags} "
         self._fill(stdscr, 1, 0, width, " ", curses.color_pair(self.COLOR_LOG_SYS))
         self._safe_addstr(
             stdscr, 1, 0, text.ljust(width - 1)[: width - 1], width,

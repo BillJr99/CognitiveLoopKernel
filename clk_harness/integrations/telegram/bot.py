@@ -433,9 +433,11 @@ async def cmd_crew(update, context) -> None:  # pragma: no cover
         return
     lines = [f"crew: {len(fleet)} task(s)"]
     for entry in fleet:
+        pr = _crew_pr(paths, str(entry["id"]))
+        suffix = f" pr={pr}" if pr else ""
         lines.append(
             f"- {entry['id']} {entry['title']} [{entry['status']}] "
-            f"backend={entry['backend']} branch={entry['branch']}"
+            f"backend={entry['backend']} branch={entry['branch']}{suffix}"
         )
     await _reply(update, code_block("\n".join(lines)), token=state.token)
 
@@ -515,52 +517,37 @@ def _format_wake(item: Dict[str, Any]) -> str:
 
 
 async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no cover
-    """Push crew wakes (including wedge alarms) to subscribers while afk."""
-    root = _workspace_root(state.workspace)
-    if root is None:
-        return
-    queue = root / ".clk" / "state" / "crew" / "wake_queue.jsonl"
-    seen: Set[str] = set()
-    try:
-        if queue.exists():
-            for line in queue.read_text(encoding="utf-8").splitlines():
+    """Push each chat's crew wakes (including wedge alarms) while it is afk."""
+    seen: Dict[Path, Set[str]] = {}
+    while True:
+        await asyncio.sleep(2.0)
+        for chat_id, root in _wake_targets(state).items():
+            if root is None:
+                continue
+            try:
+                paths = Paths(root=root)
+                if not _chat_should_push(paths):
+                    continue
+                queue = root / ".clk" / "state" / "crew" / "wake_queue.jsonl"
+                lines = queue.read_text(encoding="utf-8").splitlines() if queue.exists() else []
+            except Exception as exc:  # noqa: BLE001 - a bad read must not kill the pusher
+                log.warning("crew wake push read failed for %s: %s", root, exc)
+                continue
+            seen_for_root = seen.setdefault(root, set())
+            for line in lines:
+                if not line.strip():
+                    continue
                 try:
                     item = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(item, dict):
-                    seen.add(str(item.get("id") or item.get("event_id") or ""))
-    except OSError:
-        pass
-    while True:
-        await asyncio.sleep(2.0)
-        try:
-            paths = Paths(root=root)
-            from ...orchestration.crew.digest import get_mode
-
-            if not get_mode(paths).afk:
-                continue
-            if not queue.exists():
-                continue
-            lines = queue.read_text(encoding="utf-8").splitlines()
-        except Exception as exc:  # noqa: BLE001 - a bad read must not kill the pusher
-            log.warning("crew wake push read failed: %s", exc)
-            continue
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            event_id = str(item.get("id") or item.get("event_id") or "")
-            if not event_id or event_id in seen:
-                continue
-            seen.add(event_id)
-            body = redact_token(_format_wake(item), state.token)
-            for chat_id in list(state.subscribers):
+                if not isinstance(item, dict):
+                    continue
+                event_id = str(item.get("id") or item.get("event_id") or "")
+                if not event_id or event_id in seen_for_root:
+                    continue
+                seen_for_root.add(event_id)
+                body = redact_token(_format_wake(item), state.token)
                 try:
                     await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
                 except Exception as exc:
@@ -595,6 +582,35 @@ def _crew_paths(state: "BotState", chat_id: int) -> Optional[Paths]:
     """Paths for the chat's workspace, or ``None`` when it is not set/missing."""
     root = _workspace_root(state.workspace_for(chat_id))
     return Paths(root=root) if root is not None else None
+
+
+def _wake_targets(state: "BotState") -> Dict[int, Optional[Path]]:
+    """Each subscriber chat's workspace root (``None`` when unset/missing)."""
+    return {
+        chat_id: _workspace_root(state.workspace_for(chat_id))
+        for chat_id in state.subscribers
+    }
+
+
+def _chat_should_push(paths: Paths) -> bool:
+    """True when the workspace wants crew wakes: afk and not quiet."""
+    from ...orchestration.crew.digest import get_mode
+
+    mode = get_mode(paths)
+    return bool(mode.afk and not mode.quiet)
+
+
+def _crew_pr(paths: Paths, task_id: str) -> str:
+    """The task's PR url from its meta.json, or an empty string."""
+    from ...orchestration.crew.state import task_dir
+
+    try:
+        meta = json.loads((task_dir(paths, task_id) / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(meta, dict):
+        return ""
+    return str(meta.get("pr_url") or meta.get("pr") or "")
 
 
 def build_application(
