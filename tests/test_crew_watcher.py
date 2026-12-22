@@ -623,3 +623,60 @@ def test_an_unconfirmed_merged_pr_is_not_recorded(tmp_path: Path, monkeypatch) -
     log = (paths.state / "crew" / "merged" / "status.log").read_text(encoding="utf-8")
     assert "PR_MERGED" not in log
     assert "PR_WAITING" in log
+
+
+def test_replacement_during_merge_keeps_its_status_and_worktree(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr as record
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    task = create_task(paths, "swap", title="swap", shape="ship", mode="direct-pr+yolo",
+                       branch="clk/swap", worktree=str(wt))
+    record(paths, task, "7", pr_yolo=True)
+    append_status(paths, task.id, "PR_OPENED", "7")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(argv)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+        if argv[:4] == ["gh", "pr", "merge", "7"]:
+            record(paths, task, "9", pr_yolo=False)
+            append_status(paths, task.id, "PR_OPENED", "9")
+        return CommandResult(0, "", "")
+
+    _pr_watcher(paths, runner).tick()
+    directory = paths.state / "crew" / task.id
+    meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+    assert (meta["pr_url"], meta["pr_state"], meta["pr_yolo"]) == ("9", "open", False)
+    assert [cmd[2] for cmd in calls] == ["view", "merge"]
+    log = (directory / "status.log").read_text(encoding="utf-8")
+    assert log.count("PR_OPENED") == 2
+    assert "PR_MERGED" not in log and "PR_WAITING" not in log
+
+
+def test_manual_view_retries_incomplete_or_invalid_state(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult
+    from clk_harness.orchestration.crew.state import append_status
+
+    paths = Paths(tmp_path)
+    create_task(paths, "retry", title="retry", shape="ship", mode="direct-pr",
+                branch="clk/retry", worktree=str(tmp_path))
+    _record_pr(paths, "retry", "7", pr_yolo=False)
+    append_status(paths, "retry", "PR_OPENED", "7")
+    replies = iter(['{}', '{"state":"UNKNOWN"}', '{"state":"OPEN","mergeStateStatus":"CLEAN"}'])
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(argv[2])
+        return CommandResult(0, next(replies), "")
+
+    watcher = _pr_watcher(paths, runner)
+    for _ in range(4):
+        watcher.tick()
+    log = (paths.state / "crew" / "retry" / "status.log").read_text(encoding="utf-8")
+    assert calls == ["view"] * 3
+    assert log.count("PR_POLLED") == 1
+    assert "state=OPEN merge_state=CLEAN" in log
