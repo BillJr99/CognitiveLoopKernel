@@ -26,7 +26,15 @@ from typing import Any, Callable, Dict, List, Optional
 from ...config import Paths
 from ...log import get_logger
 from .modes import MODE_DIRECT_PR, ShipPolicy, effective_policy
-from .prmode import MARK_PR_DEGRADED, MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, open_pr, poll_pr
+from .prmode import (
+    MARK_PR_DEGRADED,
+    MARK_PR_MERGED,
+    MARK_PR_OPENED,
+    MARK_PR_SKIPPED,
+    merge_pr,
+    open_pr,
+    poll_pr,
+)
 from .state import META_FILE, append_status, create_task, save_json, task_dir
 from .watcher import drain_wakes
 from .worktrees import DEFAULT_BRANCH_PREFIX, WorktreeError, wt_dir
@@ -166,6 +174,24 @@ class CrewRunner:
     def _load_plan(self) -> Optional[Dict[str, Any]]:
         return load_plan(self.paths)
 
+    def _record_project_pr_yolo(self, task: Any) -> None:
+        """Record the project's yolo policy on a direct-PR slice at creation.
+
+        The slice is created ``local-only`` so its own mode does not override the
+        project default during setup; recording the resolved policy here means the
+        watcher reads one authoritative value instead of guessing from the mode.
+        """
+        policy = effective_policy(dict(self.clk_cfg or {}), task)
+        if policy.mode != MODE_DIRECT_PR:
+            return
+        meta_path = task_dir(self.paths, task.id) / META_FILE
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        raw["pr_yolo"] = bool(policy.yolo)
+        save_json(meta_path, raw)
+
     def maybe_run(self, plan_phase: Any = None) -> Optional[List[Any]]:
         """The crew results when a disjoint plan is present, else ``None`` (today's behaviour)."""
         if not self.enabled or not self.auto_split:
@@ -201,6 +227,7 @@ class CrewRunner:
             worktree = self._create_worktree(task_id)
             task.worktree = str(worktree)
             save_json(task_dir(self.paths, task_id) / META_FILE, task.to_dict())
+            self._record_project_pr_yolo(task)
             append_status(self.paths, task_id, "STARTED", task.title)
             tasks.append(task)
             ordered_slots.append(task)
@@ -301,6 +328,12 @@ class CrewRunner:
         if result.degraded:
             append_status(self.paths, task.id, MARK_PR_DEGRADED, result.reason)
             logger.warning("crew: %s degrades to local-only: %s", task.id, result.reason)
+            # Say the PR was skipped before the local merge writes MERGED/FAILED, so
+            # the last status line is still the outcome.
+            append_status(
+                self.paths, task.id, MARK_PR_SKIPPED,
+                f"{result.reason}; local merge ran",
+            )
             return self._merge_local(task)
         if not result.ok:
             append_status(self.paths, task.id, "FAILED", result.reason)

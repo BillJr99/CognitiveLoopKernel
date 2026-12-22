@@ -1029,7 +1029,6 @@ def test_parallel_headless_slices_preserve_distinct_transcripts_at_same_second(
 @pytest.mark.skipif(not GIT, reason="git needed")
 def test_runner_records_the_project_yolo_policy_on_the_task(repo: Path, monkeypatch) -> None:
     from clk_harness.orchestration.crew import prmode
-    from clk_harness.orchestration.crew.state import load_task
 
     paths = _paths(repo)
     launcher = FakeLauncher(repo, paths)
@@ -1044,9 +1043,10 @@ def test_runner_records_the_project_yolo_policy_on_the_task(repo: Path, monkeypa
     ])
 
     assert r.maybe_run() == ["merged", "merged"]
-    task = load_task(paths, "alpha")
-    assert task is not None
-    assert task.pr_yolo is True
+    meta = json.loads(
+        (paths.state / "crew" / "alpha" / "meta.json").read_text(encoding="utf-8")
+    )
+    assert meta["pr_yolo"] is True
 
 
 @pytest.mark.skipif(not GIT, reason="git needed")

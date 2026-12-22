@@ -25,8 +25,9 @@ from ...config import Paths, load_clk_config
 from ...log import get_logger
 from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
-from .modes import MODE_DIRECT_PR, effective_policy
+from .modes import MODE_DIRECT_PR, effective_crew_policy
 from .prmode import (
+    MARK_PR_LOST,
     MARK_PR_MERGED,
     MARK_PR_OPENED,
     _recorded_pr_url,
@@ -414,10 +415,10 @@ class Watcher:
     def _pr_yolo_for(self, task: CrewTask) -> bool:
         """The merge policy for one PR: recorded on the task, then its mode, then the default.
 
-        A policy recorded when the PR opened wins, so a later tick does not
-        re-read the project config. A task with its own ``direct-pr`` mode then
-        uses that mode. Only a task with no policy of its own falls back to the
-        watcher's ``pr_yolo`` constructor flag.
+        A policy recorded when the PR opened (or when the slice was created) wins,
+        so a later tick does not re-read the project config. A task with its own
+        ``direct-pr`` mode then uses that mode. Only a task with no policy of its
+        own falls back to the watcher's ``pr_yolo`` constructor flag.
         """
         meta_path = task_dir(self.paths, task.id) / "meta.json"
         try:
@@ -426,24 +427,31 @@ class Watcher:
             raw = {}
         if isinstance(raw, dict) and raw.get("pr_yolo") is not None:
             return bool(raw.get("pr_yolo"))
-        # `crew_config` is the crew block, but `effective_policy` expects the outer
-        # config; wrap it so a project-level ship_mode/direct-pr still applies.
-        policy = effective_policy({"crew": dict(self.crew_config or {})}, task)
+        # `crew_config` is the crew block; the shared helper wraps it so this
+        # resolves exactly like the runner's outer config.
+        policy = effective_crew_policy(dict(self.crew_config or {}), task)
         if policy.mode == MODE_DIRECT_PR:
             return bool(policy.yolo)
         return bool(self.pr_yolo)
 
     def _poll_pr_task(self, task: CrewTask) -> None:
+        if self._alive(task) is False or getattr(task, "status", None) == STATUS_DEAD:
+            return
         folded = fold_status(self.paths, task.id)
         status = str(folded.get("status") or "")
         if status not in {MARK_PR_OPENED, "PR_WAITING"}:
             return
         target = _recorded_pr_url(self.paths, task)
-        pr_status = poll_pr(self.paths, task, runner=self.pr_runner, target=target or None)
+        if not target:
+            # The recorded PR url is gone, so there is nothing left to poll. Report
+            # it once instead of polling every tick with no PR to merge.
+            append_status(self.paths, task.id, MARK_PR_LOST, "no recorded PR url to poll")
+            return
+        pr_status = poll_pr(self.paths, task, runner=self.pr_runner, target=target)
         if pr_status.merged or pr_status.state == "MERGED":
             merge_pr(
                 self.paths, task, pr_status, runner=self.pr_runner,
-                target=target or None,
+                target=target,
             )
             append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
             self._cleanup_pr_worktree(task)
@@ -452,7 +460,7 @@ class Watcher:
         if yolo:
             merged = merge_pr(
                 self.paths, task, pr_status, runner=self.pr_runner,
-                target=target or None,
+                target=target,
             )
             if merged.ok:
                 append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
@@ -460,10 +468,11 @@ class Watcher:
             else:
                 append_status(self.paths, task.id, "PR_WAITING", merged.reason)
         else:
-            # Manual PR: report what the poll saw, but never merge. The last
-            # marker stays PR_OPENED/PR_WAITING so later ticks keep polling.
+            # Manual PR: report what the poll saw once, but never merge. Recording
+            # PR_POLLED makes it the last marker, so later ticks do not poll again.
             reason = f"state={pr_status.state} merge_state={pr_status.merge_state}"
             self._log_triage(task, "pr-waiting", MarkerRead(name="PR_WAITING", reason=reason))
+            append_status(self.paths, task.id, "PR_POLLED", reason)
 
     def tick(self) -> List[Dict[str, Any]]:
         """One poll: classify every task, log benign ticks and queue wakes."""

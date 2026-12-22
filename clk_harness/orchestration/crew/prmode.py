@@ -31,9 +31,11 @@ PR_BODY_FILE = "PR_BODY.md"
 #: A remote with no URL (no ``origin``) means there is nowhere to push.
 NO_REMOTE = "no remote"
 
-#: The marker written when a PR opens, when it degrades, and when it merges.
+#: The markers written as a PR moves through open, poll, merge or give up.
 MARK_PR_OPENED = "PR_OPENED"
 MARK_PR_DEGRADED = "PR_DEGRADED"
+MARK_PR_LOST = "PR_LOST"
+MARK_PR_SKIPPED = "PR_SKIPPED"
 MARK_PR_MERGED = "PR_MERGED"
 
 #: A command runner: argv plus an optional working directory.
@@ -227,15 +229,16 @@ def poll_pr(
 
     The recorded PR url is the default target; an explicit ``target`` overrides it.
     Without either, ``gh pr view`` would fall back to the current branch, which can
-    inspect a different PR, so the call is refused.
+    inspect a different PR, so the call is refused. The call runs from the repo
+    root, not the slice worktree, so a worktree removed after the PR opened
+    cannot turn the poll into a missing-directory failure.
     """
-    worktree = Path(task.worktree)
     url = target or _recorded_pr_url(paths, task)
     if not url:
         return PrStatus(available=False)
     argv = ["gh", "pr", "view", url, "--json", "state,mergeStateStatus"]
     try:
-        result = runner(argv, cwd=worktree)
+        result = runner(argv, cwd=paths.root)
     except (FileNotFoundError, OSError):
         return PrStatus(available=False)
     if result.returncode != 0:
@@ -282,7 +285,14 @@ def merge_pr(
         if not url:
             # Nothing is left to do and nothing was recorded; that is success.
             return PrResult(ok=True, degraded=False, reason="already merged")
-        if status.target and status.target != url:
+        # A status with no target of its own cannot prove it describes the recorded
+        # PR, so it must not authorize recording that PR as merged.
+        if not status.target:
+            return PrResult(
+                ok=False, degraded=False,
+                reason="PR status carries no target; refusing to record it as merged",
+            )
+        if status.target != url:
             return PrResult(
                 ok=False, degraded=False,
                 reason=f"PR status was read from {status.target}, not {url}; refusing to merge",
@@ -305,10 +315,11 @@ def merge_pr(
                 f"{status.target}, not {url}; refusing to merge"
             ),
         )
-    worktree = Path(task.worktree)
+    # Run from the repo root, not the slice worktree, so a worktree removed after
+    # the PR opened cannot turn the merge into a missing-directory failure.
     argv = ["gh", "pr", "merge", url, "--merge"]
     try:
-        merged = runner(argv, cwd=worktree)
+        merged = runner(argv, cwd=paths.root)
     except (FileNotFoundError, OSError) as exc:
         return PrResult(ok=False, degraded=True, reason=f"gh pr merge failed: {exc}")
     if merged.returncode != 0:
