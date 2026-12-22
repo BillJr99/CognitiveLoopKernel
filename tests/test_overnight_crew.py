@@ -192,3 +192,24 @@ def test_assigned_crew_task_fails_without_env_or_run_name(tmp_path: Path) -> Non
     # Should return None when no env vars and no run_name
     result = assigned_crew_task(paths, run_name="")
     assert result is None
+
+
+def test_failed_create_task_releases_the_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When create_task raises, the reserved slot must not be left behind."""
+    from clk_harness.orchestration import overnight as overnight_mod
+    from clk_harness.orchestration.crew import state as crew_state
+    from clk_harness.orchestration.crew.state import crew_dir
+
+    paths = Paths(tmp_path)
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(crew_state, "create_task", _boom)
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        overnight_mod.register_overnight_crew_task(
+            paths, run_name="nightly", objective="x", branch="b", worktree=""
+        )
+    assert not (crew_dir(paths) / "slots" / "overnight-nightly").exists()

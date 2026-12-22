@@ -90,3 +90,75 @@ def test_pr_waiting_task_polled_repeatedly(tmp_path: Path) -> None:
         mock_poll_pr.reset_mock()
         watcher.tick()
         mock_poll_pr.assert_called_once()
+
+
+def _yolo_watcher(paths: Path):
+    from clk_harness.orchestration.crew.watcher import Watcher
+
+    return Watcher(
+        paths,
+        pr_runner=_make_runner(paths, _FakeProvider([])),
+        pr_yolo=True,
+    )
+
+
+def _status_markers(paths: Path, task_id: str) -> list:
+    from clk_harness.orchestration.crew.state import task_dir
+
+    text = (task_dir(paths, task_id) / "status.log").read_text(encoding="utf-8")
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def test_yolo_closed_pr_recorded_once_and_dropped(tmp_path: Path) -> None:
+    """A CLOSED PR is terminal: one PR_CLOSED line, then out of the poll set."""
+    from clk_harness.orchestration.crew import prmode
+
+    paths = Paths(tmp_path)
+    create_task(paths, "t-closed", title="T", shape="crew", branch="b")
+    append_status(paths, "t-closed", "PR_OPENED", "opened")
+    with patch("clk_harness.orchestration.crew.watcher.poll_pr") as mock_poll_pr:
+        mock_poll_pr.return_value = prmode.PrStatus(
+            state="CLOSED", merge_state="", merged=False, available=True
+        )
+        watcher = _yolo_watcher(paths)
+        watcher.tick()
+        watcher.tick()
+    assert mock_poll_pr.call_count == 1
+    lines = _status_markers(paths, "t-closed")
+    assert sum("PR_CLOSED" in line for line in lines) == 1
+    assert not any("PR_WAITING" in line for line in lines)
+
+
+def test_yolo_blocked_pr_appends_waiting_only_once(tmp_path: Path) -> None:
+    """A persistently not-green PR must not grow status.log on every tick."""
+    from clk_harness.orchestration.crew import prmode
+
+    paths = Paths(tmp_path)
+    create_task(paths, "t-blocked", title="T", shape="crew", branch="b")
+    append_status(paths, "t-blocked", "PR_OPENED", "opened")
+    with patch("clk_harness.orchestration.crew.watcher.poll_pr") as mock_poll_pr:
+        mock_poll_pr.return_value = prmode.PrStatus(
+            state="OPEN", merge_state="BLOCKED", merged=False, available=True
+        )
+        watcher = _yolo_watcher(paths)
+        watcher.tick()
+        watcher.tick()
+        watcher.tick()
+    lines = _status_markers(paths, "t-blocked")
+    assert sum("PR_WAITING" in line for line in lines) == 1
+
+
+def test_yolo_unavailable_pr_appends_waiting_only_once(tmp_path: Path) -> None:
+    """An unanswerable `gh` must not grow status.log on every tick either."""
+    from clk_harness.orchestration.crew import prmode
+
+    paths = Paths(tmp_path)
+    create_task(paths, "t-unavail", title="T", shape="crew", branch="b")
+    append_status(paths, "t-unavail", "PR_OPENED", "opened")
+    with patch("clk_harness.orchestration.crew.watcher.poll_pr") as mock_poll_pr:
+        mock_poll_pr.return_value = prmode.PrStatus(available=False)
+        watcher = _yolo_watcher(paths)
+        watcher.tick()
+        watcher.tick()
+    lines = _status_markers(paths, "t-unavail")
+    assert sum("PR_WAITING" in line for line in lines) == 1

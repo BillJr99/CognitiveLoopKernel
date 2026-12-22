@@ -316,7 +316,7 @@ def test_rest_in_container_starts_the_run(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> None:
-    """--push is rejected before launch; --worktree is accepted (s22)."""
+    """--push and --worktree are both rejected before launch (--worktree is not implemented yet)."""
     from clk_harness import cli
     from clk_harness.orchestration import sandbox_launcher
 
@@ -341,16 +341,17 @@ def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> N
     assert "not supported" in (captured.out + captured.err).lower()
     assert launched == []
 
-    # --worktree is allowed (s22 overnight crew)
+    # --worktree is refused until the isolated worktree exists
     args = parser.parse_args(["overnight", "build widget", "--worktree"])
     rc = args.func(args)
     captured = capsys.readouterr()
-    assert rc == 0, (rc, captured.out + captured.err)
-    assert launched == [1]
+    assert rc == 2, (rc, captured.out + captured.err)
+    assert "not supported" in (captured.out + captured.err).lower()
+    assert launched == []
 
 
 def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, capsys) -> None:
-    """--worktree is allowed inside container (s22); push remains refused elsewhere."""
+    """--worktree is refused inside the container too; nothing runs."""
     from clk_harness import cli
     from clk_harness.orchestration import sandbox_launcher
 
@@ -401,9 +402,36 @@ def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, caps
     args = parser.parse_args(["overnight", "build widget", "--worktree"])
     rc = args.func(args)
     captured = capsys.readouterr()
-    assert rc == 0, (rc, captured.out + captured.err)
+    assert rc == 2, (rc, captured.out + captured.err)
+    assert "not supported" in (captured.out + captured.err).lower()
     assert launched == []
-    assert run_calls == [1]
+    assert run_calls == []
+
+
+def test_web_rejects_worktree(tmp_path: Path, monkeypatch) -> None:
+    """--worktree over REST is refused; nothing is registered or started."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from clk_harness import api
+    from clk_harness.webui_api import overnight as overnight_api
+
+    paths = _make_workspace(tmp_path, "ws-rest-wt")
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: True)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.require_container", lambda **kw: None)
+    started: List[str] = []
+    monkeypatch.setattr(
+        overnight_api, "_start_in_container_async",
+        lambda paths, cfg, run_name, req, run_id="": started.append(run_name),
+    )
+    client = TestClient(api.app)
+    resp = client.post(
+        "/api/workspaces/ws-rest-wt/overnight", json={"objective": "build widget", "worktree": True}
+    )
+    assert resp.status_code == 400
+    assert "worktree" in resp.json()["detail"].lower()
+    assert started == []
 
 
 def test_cli_and_tui_use_the_background_launcher(tmp_path: Path, monkeypatch) -> None:
