@@ -37,7 +37,7 @@ MARK_PR_DEGRADED = "PR_DEGRADED"
 MARK_PR_MERGED = "PR_MERGED"
 
 #: A command runner: argv plus an optional working directory.
-Runner = Callable[[Sequence[str], Optional[Path]], "CommandResult"]
+Runner = Callable[..., "CommandResult"]
 
 
 @dataclass
