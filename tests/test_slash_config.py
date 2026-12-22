@@ -123,3 +123,65 @@ def test_keep_discard_call_experiments(worker: Worker, monkeypatch) -> None:
     worker._do_discard(["008"])
     assert ("keep", "007", 0.0, "/keep") in calls
     assert ("discard", "008", 0.0, "/discard") in calls
+
+
+def test_pause_resume_set_state_from_the_ui_thread(worker: Worker) -> None:
+    from clk_harness.tui.app import TuiApp
+
+    app = TuiApp(worker.state, worker)
+    app._dispatch("/pause")
+    assert worker.state.is_stop_requested()
+    assert worker.state.is_paused()
+    app._dispatch("/resume")
+    assert not worker.state.is_stop_requested()
+    assert not worker.state.is_paused()
+
+
+def test_new_loop_clears_stop_but_keeps_pause(worker: Worker) -> None:
+    worker.state.request_stop()
+    worker._reset_stop_for_new_loop()
+    assert not worker.state.is_stop_requested()
+
+    worker.state.pause()
+    worker._reset_stop_for_new_loop()
+    assert worker.state.is_stop_requested()
+    assert worker.state.is_paused()
+
+
+def _write_mcp_json(worker: Worker, servers: dict) -> None:
+    import json
+
+    (worker.paths.root / ".mcp.json").write_text(
+        json.dumps({"mcpServers": servers}), encoding="utf-8"
+    )
+
+
+def test_mcp_add_edits_mcp_json_when_present(worker: Worker) -> None:
+    _write_mcp_json(worker, {"old": {"command": "x"}})
+    worker._do_mcp(["add", "fs", "command=npx"])
+    import json
+
+    data = json.loads((worker.paths.root / ".mcp.json").read_text(encoding="utf-8"))
+    assert data["mcpServers"]["fs"]["command"] == "npx"
+    assert data["mcpServers"]["old"] == {"command": "x"}
+    # The YAML path is untouched when .mcp.json is the live store.
+    assert not (worker.paths.root / ".clk" / "config.yaml").exists()
+
+
+def test_mcp_remove_edits_mcp_json_when_present(worker: Worker) -> None:
+    _write_mcp_json(worker, {"fs": {"command": "npx"}, "docs": {"url": "https://example.test/mcp"}})
+    worker._do_mcp(["remove", "fs"])
+    import json
+
+    data = json.loads((worker.paths.root / ".mcp.json").read_text(encoding="utf-8"))
+    assert "fs" not in data["mcpServers"]
+    assert "docs" in data["mcpServers"]
+    worker._do_slash("mcp list")
+    assert "docs" in _conversation(worker)
+    assert "fs" not in _conversation(worker)
+
+
+def test_mcp_add_writes_yaml_only_without_mcp_json(worker: Worker) -> None:
+    worker._do_mcp(["add", "fs", "command=npx"])
+    cfg = _cfg(worker)
+    assert cfg["mcp"]["mcpServers"]["fs"]["command"] == "npx"
