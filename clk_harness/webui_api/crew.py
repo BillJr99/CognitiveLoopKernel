@@ -87,14 +87,14 @@ def _load_task(paths: Any, task_id: str) -> Optional[Any]:
 # ---------------------------------------------------------------------------
 
 @router.get("/api/workspaces/{workspace_id}/crew/bearings")
-async def crew_bearings(workspace_id: str) -> Dict[str, Any]:
+def crew_bearings(workspace_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     result = digest.bearings(paths)
     return {"ok": True, "bearings": result.to_dict(), "text": result.text}
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/ahoy")
-async def crew_ahoy(
+def crew_ahoy(
     workspace_id: str,
     since: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
@@ -104,13 +104,13 @@ async def crew_ahoy(
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/mode")
-async def crew_get_mode(workspace_id: str) -> Dict[str, Any]:
+def crew_get_mode(workspace_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     return {"ok": True, "mode": digest.get_mode(paths).to_dict()}
 
 
 @router.put("/api/workspaces/{workspace_id}/crew/mode")
-async def crew_put_mode(workspace_id: str, body: ModeUpdate) -> Dict[str, Any]:
+def crew_put_mode(workspace_id: str, body: ModeUpdate) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     mode = digest.set_mode(paths, quiet=body.quiet, afk=body.afk)
     log_event(paths, "crew_mode_changed", quiet=mode.quiet, afk=mode.afk)
@@ -122,14 +122,14 @@ async def crew_put_mode(workspace_id: str, body: ModeUpdate) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 @router.get("/api/workspaces/{workspace_id}/crew")
-async def crew_list(workspace_id: str) -> Dict[str, Any]:
+def crew_list(workspace_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     tasks: List[Dict[str, Any]] = [_task_json(paths, task) for task in list_tasks(paths)]
     return {"ok": True, "tasks": tasks, "count": len(tasks)}
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/{task_id}")
-async def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
+def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     task = _load_task(paths, task_id)
     if task is None:
@@ -138,7 +138,7 @@ async def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/{task_id}/report")
-async def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
+def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     task = _load_task(paths, task_id)
     if task is None:
@@ -150,7 +150,7 @@ async def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
 
 
 @router.post("/api/workspaces/{workspace_id}/crew/{task_id}/cancel")
-async def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
+def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     task = _load_task(paths, task_id)
     if task is None:

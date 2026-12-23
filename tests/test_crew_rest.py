@@ -180,7 +180,7 @@ async def test_task_pr_field_reads_pr_url(client: AsyncClient) -> None:
 async def test_task_id_that_fails_validation_is_404(client: AsyncClient) -> None:
     wid = await _make_workspace(client)
     with pytest.raises(HTTPException) as exc:
-        await crew_api.crew_get(wid, "..")
+        crew_api.crew_get(wid, "..")
     assert exc.value.status_code == 404
 
 
