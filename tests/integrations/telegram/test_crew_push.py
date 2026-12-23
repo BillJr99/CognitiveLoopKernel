@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -534,3 +535,151 @@ def test_a_rejected_notice_is_retried_once_as_plain_text(ws):
     telegram = Telegram(hook)
     drive(make_state(1), telegram)
     assert telegram.sent == [(1, "Crew blocked: t1\nodd text")]
+
+
+# Delta review of 4a1de84b
+
+
+def test_a_dropped_notice_stays_unseen_until_its_replacement_went_out(ws):
+    queue(ws, wake(1, message="bad"))
+
+    def hook(_n, _chat, text):
+        if "bad" in text:
+            raise BadRequest("rejected")
+        raise ConnectionError("down")
+
+    drive(make_state(1), Telegram(hook))
+    after_restart = Telegram()
+    drive(make_state(1), after_restart)
+    assert after_restart.sent == [(1, "A crew notice could not be shown.")]
+    again = Telegram()
+    drive(make_state(1), again)
+    assert again.sent == []
+
+
+def test_one_unreadable_workspace_does_not_stop_the_others(ws, monkeypatch):
+    real = crew_push.workspace_root
+
+    def flaky(workspace):
+        if workspace == "ws2":
+            raise OSError("stale handle")
+        return real(workspace)
+
+    monkeypatch.setattr(crew_push, "workspace_root", flaky)
+    queue(ws, wake(1))
+    state = make_state(1, 2)
+    state.chat_workspace = {1: "ws2"}
+    telegram = Telegram()
+    drive(state, telegram)
+    assert [chat for chat, _ in telegram.sent] == [2]
+
+
+def test_a_restart_in_a_split_notice_does_not_repeat_parts(ws):
+    queue(ws, wake(1, message="x" * 5000 + " THE-END"))
+
+    def hook(n, *_):
+        if n == 2:
+            raise ConnectionError("down")
+
+    first = Telegram(hook)
+    drive(make_state(1), first)
+    rest = Telegram()
+    drive(make_state(1), rest)
+    whole = "".join(text for _, text in first.sent + rest.sent)
+    assert whole == crew_push.format_wake(wake(1, message="x" * 5000 + " THE-END"))
+
+
+def test_part_progress_belongs_to_one_workspace(ws):
+    queue(ws, wake(1, message="x" * 5000))
+    queue(ws.parent / "ws2", wake(1, message="other"))
+
+    def hook(n, *_):
+        if n == 2:
+            raise ConnectionError("down")
+
+    telegram = Telegram(hook)
+    state = make_state(1)
+    now = [0.0]
+    pusher = crew_push.CrewPusher(state, telegram, clock=lambda: now[0])
+    asyncio.run(pusher.poll())
+    state.chat_workspace[1] = "ws2"
+    now[0] = 1000.0
+    asyncio.run(pusher.poll())
+    assert telegram.sent[-1] == (1, "Crew blocked: t1\nother")
+
+
+def push_activity(ws, monkeypatch, state, telegram) -> None:
+    async def events(_path):
+        yield {"event": "error", "message": "x"}
+
+    monkeypatch.setattr(bot_mod, "interesting_events", events)
+    state.activity_log = ws / "activity.jsonl"
+    asyncio.run(bot_mod._push_loop(SimpleNamespace(bot=telegram), state))
+
+
+class ShortRetryAfter(Exception):
+    retry_after = 0.2
+
+
+def test_a_rate_limited_activity_notice_is_kept_and_sent_later(ws, monkeypatch):
+    times = []
+
+    def hook(n, *_):
+        times.append(time.monotonic())
+        if n == 1:
+            raise ShortRetryAfter("flood")
+
+    telegram = Telegram(hook)
+    push_activity(ws, monkeypatch, make_state(1), telegram)
+    assert len(telegram.sent) == 1
+    assert times[1] - times[0] >= 0.19
+
+
+def test_activity_notices_wait_out_a_crew_rate_limit(ws, monkeypatch):
+    queue(ws, wake(1))
+
+    def hook(*_):
+        raise ShortRetryAfter("flood")
+
+    state = make_state(1)
+    asyncio.run(crew_push.CrewPusher(state, Telegram(hook)).poll())
+    started = time.monotonic()
+    telegram = Telegram()
+    push_activity(ws, monkeypatch, state, telegram)
+    assert len(telegram.sent) == 1
+    assert time.monotonic() - started >= 0.15
+
+
+def test_receipts_are_written_off_the_event_loop(ws, monkeypatch):
+    queue(ws, wake(1))
+    threads = []
+    real_open = Path.open
+
+    def spy(self, *args, **kwargs):
+        if self.name == "wake_seen.jsonl":
+            threads.append(threading.current_thread())
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    drive(make_state(1), Telegram())
+    assert threads and threading.main_thread() not in threads
+
+
+@pytest.mark.parametrize("name", CREW_COMMANDS)
+def test_crew_commands_touch_task_files_off_the_event_loop(ws, monkeypatch, name):
+    from clk_harness.orchestration.crew.state import create_task
+
+    create_task(Paths(root=ws), "t1", title="demo")
+    threads = []
+    real_open = Path.read_text
+
+    def spy(self, *args, **kwargs):
+        if ".clk" in self.parts:
+            threads.append(threading.current_thread())
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    update, replies = fake_update(1, "private")
+    asyncio.run(getattr(bot_mod, name)(update, context_for(make_state())))
+    assert replies
+    assert threading.main_thread() not in threads
