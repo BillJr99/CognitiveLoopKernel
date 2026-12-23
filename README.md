@@ -1,77 +1,259 @@
 # Cognitive Loop Kernel (CLK)
 
-Local-only multi-agent development harness. Drop `clk` into an empty
-directory, capture an idea, and let a team of agents iterate the idea
-into a working system through repeated agentic development cycles. The
-chief casts the team dynamically per project, the agents emit machine-
-parsed `ACTION:` blocks that the harness executes, and every change is
-committed automatically.
+Local-only multi-agent development harness. You describe an idea; CLK casts a team of
+agents, they build it on a branch, and a gate reviews the work before it lands on `main`.
+Every change is committed. Nothing leaves your machine.
 
 > **Experimental software - use at your own risk.**
-> CLK is a research prototype. It is not intended for, and has not been
-> evaluated or deemed suitable for, any particular purpose, production
-> use, or critical workload. No warranty is provided, express or implied.
-> By using this software you accept all associated risks.
+> CLK is a research prototype. It is not intended for, and has not been evaluated or
+> deemed suitable for, any particular purpose, production use, or critical workload.
+> No warranty is provided, express or implied. By using this software you accept all
+> associated risks.
 >
-> Contributions, bug reports, and ideas are very welcome - feel free to
-> open an issue or pull request!
+> Contributions, bug reports, and ideas are welcome. Open an issue or a pull request.
 
 ## Quick start
 
 ```bash
-pip install -e ".[api]"   # from a clone; or use ./kickoff.sh from a bare clone
-clk                       # launches the TUI; type your idea to begin
+uvx --from git+https://github.com/BillJr99/CognitiveLoopKernel clk "a CLI that turns my bank CSVs into a monthly budget report"
 ```
 
-`clk "a local-first journaling app"` creates a new project folder from a prompt
-(several prompts, a `-f FILE`, or piped stdin all work), and
-`clk --headless "a local-first journaling app"` creates the project and exits.
-For scripts, `clk --headless --json --name demo "a local-first journaling app"`
-prints `{"event": "project_created", "project": "demo"}` on stdout. The project
-field gives the actual folder name, including any suffix added to avoid an
-existing folder. Diagnostics go to stderr. Headless startup does not run a mission. See [provider selection](docs/CONFIGURATION.md#prompt-startup) for startup checks and API fallback.
+That one command installs CLK into a throwaway tool environment, makes a short folder
+name from the prompt, creates the folder, runs `git init`, writes the `.clk/` state and a
+`.gitignore`, commits the prompt as `PROMPT.md`, and opens the dashboard. Replace the
+prompt with your idea.
 
-After capturing an idea, run `clk run --workflow engineering` to start a
-mission with the engineering workflow. Add `--once` for a single pass.
+The same idea, typed into the dashboard:
+
+```bash
+clk
+```
+
+`clk` resumes the project in the current folder, or opens the prompt screen when the
+folder is empty.
+
+### Every way to run CLK
+
+| Way | Command | Use it when |
+| --- | --- | --- |
+| From GitHub, no install | `uvx --from git+https://github.com/BillJr99/CognitiveLoopKernel clk "..."` | One-off runs and CI |
+| Native run script | `./scripts/clk-run.sh "..."` | You have a clone and want a local venv |
+| Docker, the default | `./scripts/clk-docker.sh "..."` | You want the isolated container |
+| From a clone | `pip install -e ".[api]"` then `clk "..."` | You develop CLK itself |
+
+`scripts/clk-run.sh` creates or reuses `.venv` in the checkout and runs `clk` from it. It
+prints a warning unless you pass `--yolo`, because a native run keeps each provider's
+permission prompts. `scripts/clk-docker.sh` builds an image with CLK, git, herdr, tmux
+and the provider CLIs your config names, then runs CLK as your user with only the project
+folder mounted read-write at `/work`, plus a read-only `~/.config/clk` and `.mcp.json`.
+Keys are passed by variable name only, so no value is written to a command line or a file.
+Inside the container every worker runs with permissions skipped; the container is the
+safety boundary. Without Docker, CLK runs locally and prints a warning.
+
+### Create a project
+
+```bash
+clk "a local-first journaling app"      # one prompt
+clk "p1" "p2"                            # several goals in one project
+clk -f spec.md                           # prompts from a file
+cat spec.md | clk                        # prompts from stdin
+clk --name budget "..."                  # fix the folder name
+clk --separate "p1" "p2"                 # one folder per prompt
+```
+
+`clk --headless "..."` creates the project and exits without the dashboard.
+`clk --headless --json "..."` prints one JSON object per startup event on stdout, for
+example `{"event": "project_created", "project": "budget"}`. The `project` field is the
+real folder name, including any suffix added to avoid an existing folder. Diagnostics go
+to stderr. Headless startup does not run a mission.
+
+### Run a mission
+
+```bash
+clk run --workflow engineering          # a mission with the engineering workflow
+clk run --once                           # a single workflow pass
+clk mission "..."                        # an autonomous mission from one objective
+clk auto "..."                           # alias of mission
+clk tui                                  # the dashboard, with an optional prompt
+```
+
 See [workflow configuration](docs/CONFIGURATION.md) for custom workflows.
 
-See [docs/QUICKSTART.md](docs/QUICKSTART.md) for the full walk-through
-(setup wizard, `.env` defaults, CLI overrides, and the lower-level CLI),
-or pick your path below.
+## Configuration
+
+CLK reads one YAML file. It looks in `./.clk/config.yaml` first, then
+`~/.config/clk/config.yaml` (or the file named by `$CLK_CONFIG`). Project values override
+user values. The file holds only environment variable *names* for keys; CLK refuses to
+load a file with a literal key in it.
+
+```yaml
+default_model: claude/sonnet
+providers:
+  anthropic: { type: anthropic, api_key_env: ANTHROPIC_API_KEY }
+  openrouter: { type: openai-compatible, base_url: https://openrouter.ai/api/v1,
+                api_key_env: OPENROUTER_API_KEY }
+  claude:     { type: cli, command: claude }
+  local:      { type: ollama, base_url: http://localhost:11434 }
+models:
+  claude/sonnet: { provider: claude }
+  cheap:         { provider: openrouter, id: openrouter/free }
+budget: { max_usd: 5, max_iterations: 30, max_hours: 8 }
+```
+
+On first run with no config, CLK writes a commented starter file at
+`~/.config/clk/config.yaml`. It then picks the first provider that works, in this order:
+a logged-in `claude`, `codex` or `gemini` CLI on `PATH`; an API key in a known variable
+(`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`); a local
+Ollama. If none works, it stops and says what to set. It never asks you to paste a key and
+never stores one.
+
+The older `.env` file and the `CLK_*` variables still work. `.env.example` lists every
+knob by name. The old entry points stay for one release: `kickoff.sh`, `clk kickoff` and
+`--setup` are thin aliases that print a deprecation notice.
+
+## Slash commands
+
+The dashboard and the headless stdin both take slash commands. Type `/help` in the TUI.
+
+| Command | What it does |
+| --- | --- |
+| `/provider add\|list\|remove` | Edit providers in the config file |
+| `/model add\|list\|use` | Edit models; `/models` is shorthand for `/model list` |
+| `/mcp add\|list\|remove` | Edit MCP servers |
+| `/history` | List experiments with score and outcome |
+| `/keep [n]` | Keep an experiment now (merges to `main`) |
+| `/discard [n]` | Discard an experiment now |
+| `/eval` | Score the current state |
+| `/rubric` | Show or draft `.clk/rubric.md` |
+| `/budget` | Show or set the budget caps |
+| `/pause` `/resume` | Pause or resume after the current cycle |
+| `/status` | Show the active run |
+| `/stop` | Stop after the current cycle |
+
+The older commands stay: `/abort`, `/undo`, `/doctor`, `/gauntlet`, `/help`, `/install`,
+`/configure`, `/loop`, `/watch`, `/web`, `/run`, `/overnight`, `/workspaces`, `/tutorial`.
+
+## MCP
+
+CLK reads a standard `mcpServers` block, the shape Claude Code's `.mcp.json` uses:
+
+```json
+{ "mcpServers": {
+    "fs":   { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] },
+    "docs": { "type": "http", "url": "https://example.com/mcp" } } }
+```
+
+It looks for `.mcp.json` in the project, then an `mcp:` key in the config file. For API
+providers CLK starts the servers and lists their tools to the model; for CLI providers with
+their own MCP support it passes the same file through. Add a server with `/mcp add`.
+
+## Experiments and branches
+
+`main` always holds the best result so far. Each experiment runs on `exp/<n>-<slug>` in a
+worktree under `.clk/worktrees/`, so a crash cannot damage `main`.
+
+- Keep: merge into `main`, tag `keep/<n>`, record the score.
+- Discard: leave the branch, tag `discard/<n>`, record the score and reason.
+- CLK never deletes branches.
+
+An experiment is kept when it beats `main` by the margin, `0.02` by default. `/keep` and
+`/discard` override the rule while the dashboard runs. `/history` lists every experiment
+with its score and outcome.
+
+## Scoring and the rubric
+
+Each experiment ends with a score from 0 to 1, in three layers:
+
+- Gate: the `Evaluator` checks (tests, build). A failure scores 0.
+- Metric: a command in `.clk/eval.yaml` that prints one number.
+- Rubric: `.clk/rubric.md`, drafted from the prompt on the first run and editable.
+
+The improvement step reads `.clk/runs/log.jsonl` (what was tried, the score, why it won or
+lost) so it does not repeat failed ideas.
+
+## Budgets
+
+Budget caps are on by default: dollars, iterations, hours and tokens. A hard stop halts the
+run when a cap is reached, and the state resumes on the next `clk`. Set them with `/budget`
+or in the config file.
+
+## Resume
+
+Running `clk` in a project folder continues the last run from `.clk/state/`. A run that was
+stopped, or a shell that lost its process, picks up where it left off.
+
+## Headless and JSON
+
+`clk --headless "..."` runs without the dashboard. With `--json` it prints one JSON object
+per startup event, for scripts and CI. The headless loop itself is not implemented yet; it
+arrives with phase 2.
+
+## CLI reference
+
+Global flags: `--version`, `--no-api`, `--gauntlet`, `--no-gauntlet`,
+`--gauntlet-preset`, `--gauntlet-rounds`, `--gauntlet-max-dispatches`.
+
+| Subcommand | Flags |
+| --- | --- |
+| `clk prompt "..."` | `-f`, `--file`, `--name`, `--headless`, `--json`, `--separate` |
+| `clk kickoff "..."` | `--setup`, `--restore`, `--list`, `--clean`, `--provider`, `--max-iterations`, `--project-name`, `--no-tui`, `--tui`, `--run-install` |
+| `clk init` | `--name` |
+| `clk idea "..."` | `--title`, `--tag`, `--no-cast` |
+| `clk cast` | `--dry-run` |
+| `clk roles list\|add\|remove` | `--name`, `--role`, `--provider` |
+| `clk plan` | `--dry-run` |
+| `clk run` | `--workflow`, `--once`, `--resume`, `--max-phases`, `--max-cycles`, `--dry-run` |
+| `clk mission` (`auto`) | `--resume`, `--max-phases`, `--max-cycles`, `--dry-run` |
+| `clk overnight` | `--max-iterations`, `--max-tokens`, `--max-hours`, `--worktree`, `--push`, `--resume`, `--run-name`, `--run-id`, `--i-know-this-is-unsandboxed` |
+| `clk loop` | `--mode`, `--max-iterations`, `--dry-run`, `--margin`, `--metric-command`, `--objective`, `--main-score` |
+| `clk watch` | `--once`, `--poll-s`, `--heartbeat-s` |
+| `clk web` | `--host`, `--port`, `--build`, `--no-build`, `--no-open` |
+| `clk status` | |
+| `clk providers` | |
+| `clk configure` | `--set`, `--show` |
+| `clk doctor` | `--fix` |
+| `clk diag` | |
+| `clk tui` | |
+
+## Optional extras
+
+The Telegram bot, the browser dashboard and the Pi extension stay as they are, behind
+optional extras. `pip install -e ".[api]"` adds the REST API, `".[telegram]"` the bot,
+`".[mcp]"` the MCP client and `".[dev]"` the test tools. The web UI is built with npm.
+
+## No telemetry
+
+CLK has no telemetry. It does not phone home, and it does not report usage. The only
+network calls are the ones your providers and MCP servers make.
 
 ## Documentation
 
-| I want to…                            | Read                                             |
-| ------------------------------------- | ------------------------------------------------ |
-| Get running locally (Python)          | [docs/QUICKSTART.md](docs/QUICKSTART.md)         |
-| Use the browser dashboard             | [docs/WEBUI.md](docs/WEBUI.md)                   |
-| Run in Docker / from a bare clone     | [docs/KICKOFF.md](docs/KICKOFF.md)               |
-| Drive CLK from code (REST API)        | [docs/REST_API.md](docs/REST_API.md)             |
-| Chat-control from my phone            | [docs/TELEGRAM.md](docs/TELEGRAM.md)             |
-| Live in the terminal UI               | [docs/TUI.md](docs/TUI.md)                       |
-| Pick / configure an LLM provider      | [docs/PROVIDERS.md](docs/PROVIDERS.md)           |
-| Tune cost guardrails & knobs          | [docs/CONFIGURATION.md](docs/CONFIGURATION.md)   |
-| Tune or disable the gauntlet loop     | [docs/CONFIGURATION.md#gauntlet-loop](docs/CONFIGURATION.md#gauntlet-loop) |
-| Understand missions & orchestration   | [docs/MISSIONS.md](docs/MISSIONS.md)             |
-| Understand the design & layout        | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)     |
-| Run the test suites                   | [docs/TESTING.md](docs/TESTING.md)               |
-| See what's new in this release        | [docs/CHANGELOG.md](docs/CHANGELOG.md)           |
+| I want to… | Read |
+| --- | --- |
+| Get running locally (Python) | [docs/QUICKSTART.md](docs/QUICKSTART.md) |
+| Use the browser dashboard | [docs/WEBUI.md](docs/WEBUI.md) |
+| Run in Docker / from a bare clone | [docs/KICKOFF.md](docs/KICKOFF.md) |
+| Drive CLK from code (REST API) | [docs/REST_API.md](docs/REST_API.md) |
+| Chat-control from my phone | [docs/TELEGRAM.md](docs/TELEGRAM.md) |
+| Live in the terminal UI | [docs/TUI.md](docs/TUI.md) |
+| Pick / configure an LLM provider | [docs/PROVIDERS.md](docs/PROVIDERS.md) |
+| Tune cost guardrails & knobs | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) |
+| Tune or disable the gauntlet loop | [docs/CONFIGURATION.md#gauntlet-loop](docs/CONFIGURATION.md#gauntlet-loop) |
+| Understand missions & orchestration | [docs/MISSIONS.md](docs/MISSIONS.md) |
+| Understand the design & layout | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Run the test suites | [docs/TESTING.md](docs/TESTING.md) |
+| See what's new in this release | [docs/CHANGELOG.md](docs/CHANGELOG.md) |
 
 ## The gauntlet loop
 
-Every agent and sub-agent dispatch runs through the **gauntlet**: the
-acceptance criteria are written down *before* the work is judged, an
-adversarial critic attacks the result against them, the agent revises, and a
-final pass verifies. It catches work that looks finished but quietly dropped
-a requirement - the failure mode you get when "good" is decided after the
-fact.
+Every agent and sub-agent dispatch runs through the **gauntlet**: the acceptance criteria
+are written down *before* the work is judged, an adversarial critic attacks the result
+against them, the agent revises, and a final pass verifies. It catches work that looks
+finished but quietly dropped a requirement.
 
-On by default at 3 critique rounds, stopping early as soon as a critique
-finds nothing material. It never loses work: a broken critic, an empty
-critique, or a failed revision all fall back to the best result already in
-hand.
-
-It costs extra model calls, so every dial is exposed:
+On by default at 3 critique rounds, stopping early as soon as a critique finds nothing
+material. It never loses work: a broken critic, an empty critique, or a failed revision all
+fall back to the best result already in hand.
 
 ```bash
 clk --no-gauntlet run                  # off (also: GAUNTLET_LOOP=False)
@@ -80,27 +262,19 @@ clk run --gauntlet-rounds 2            # exact round cap, ignoring the preset
 clk run --gauntlet-max-dispatches 100  # session budget (default 500, 0 = unlimited)
 ```
 
-Change it live without restarting - `/gauntlet off|quick|standard|rigorous`
-in the TUI, `/clk-gauntlet ...` in the Pi extension - or set it once when
-you run `./kickoff.sh --setup`, which now asks.
+Change it live with `/gauntlet off|quick|standard|rigorous` in the TUI, or
+`/clk-gauntlet ...` in the Pi extension.
 
-Two caps, doing different jobs: **rounds** bound a single dispatch and reset
-on the next one; the **dispatch budget** bounds the gauntlet's total extra
-calls across a whole session, so a long mission cannot run away.
-
-See [Robustness loops](docs/MISSIONS.md#robustness-loops) for the full
-twelve-layer stack and
+See [Robustness loops](docs/MISSIONS.md#robustness-loops) for the full stack and
 [Configuration](docs/CONFIGURATION.md#gauntlet-loop) for every knob.
 
 ## Safety
 
-- Failed work is never silently deleted. The Ralph loop reverts via
-  `git reset --hard <pre-iter-sha>`; failed agent outputs remain in
-  `.clk/runs/<run_id>/`.
-- Operations that touch more than 5 files are logged before execution
-  (warning) and refused above 25 (configurable).
-- All exceptions are logged with `[location] message` and a full
-  traceback.
+- Failed work is never silently deleted. The Ralph loop reverts with
+  `git reset --hard <pre-iter-sha>`; failed agent outputs remain in `.clk/runs/<run_id>/`.
+- Operations that touch more than 5 files are logged before execution (warning) and
+  refused above 25 (configurable).
+- All exceptions are logged with `[location] message` and a full traceback.
 
 ## License
 
