@@ -71,6 +71,7 @@ function CrewCard({
         )}
       </div>
 
+      {task.serial_interrupted && <p>Interrupted during serial fallback. Check the main tree before retrying.</p>}
       {task.open_decisions.length > 0 && (
         <div className="rounded-lg border border-[var(--color-warn)]/30 bg-[var(--color-warn)]/10 px-3 py-2 text-[11px] text-[var(--color-warn)]">
           {task.open_decisions.join("; ")}
@@ -80,7 +81,7 @@ function CrewCard({
       <div className="flex justify-end">
         <button
           type="button"
-          disabled={busy || isTerminal(task.state)}
+          disabled={busy || (isTerminal(task.state) && !task.serial_interrupted)}
           onClick={() => onCancel(task.id)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] px-2.5 py-1 text-[11px] text-[var(--color-mist)] transition-colors hover:border-[var(--color-bad)] hover:text-[var(--color-bad)] disabled:opacity-50"
         >

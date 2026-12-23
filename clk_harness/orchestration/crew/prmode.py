@@ -12,12 +12,14 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol, Sequence
+from urllib.parse import urlsplit
 
 from ...config import Paths, save_json
 from ...log import get_logger
@@ -200,6 +202,10 @@ def open_pr(
             degraded=False,
             reason="gh pr create returned no PR url; nothing recorded",
         )
+    try:
+        _pr_target(url, remote.stdout)
+    except ValueError:
+        return PrResult(ok=False, degraded=False, reason="PR URL does not match the origin host")
     _record_pr(paths, task, url, state="open")
     return PrResult(ok=True, degraded=False, url=url, reason="opened")
 
@@ -247,20 +253,34 @@ def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
     )
 
 
-_GRAPHQL = ["gh", "api", "graphql", "--hostname", "github.com"]
-
-
-def _inspect_merge(paths: Paths, url: str, runner: Runner) -> Dict[str, Any]:
-    """Read the recorded PR on its own host. Incomplete replies never mean idle."""
-    match = re.fullmatch(r"https://github[.]com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)", url)
+def _pr_target(url: str, origin: str) -> tuple[str, str, str, str]:
+    """Validate the HTTPS PR target against an HTTPS, SSH or scp-style origin."""
+    match = re.fullmatch(r"https://([A-Za-z0-9][A-Za-z0-9.-]*)/([\w.-]+)/([\w.-]+)/pull/([0-9]+)", url)
     if not match:
         raise ValueError("unsupported PR URL")
-    owner, repo, number = match.groups()
+    host, owner, repo, number = match.groups()
+    origin = origin.strip()
+    if origin.startswith(("https://", "ssh://")):
+        remote_host = urlsplit(origin).hostname
+    else:
+        scp = re.fullmatch(r"(?:[^@/:]+@)?([\w.-]+):.+", origin)
+        remote_host = scp.group(1) if scp else None
+    if not remote_host or remote_host.lower() != host.lower():
+        raise ValueError("PR host differs from origin")
+    return host.lower(), owner, repo, number
+
+
+def _inspect_merge(paths: Paths, url: str, runner: Runner) -> tuple[str, Dict[str, Any]]:
+    """Read the recorded PR on its own host. Incomplete replies never mean idle."""
+    remote = runner(["git", "remote", "get-url", "origin"], cwd=paths.root)
+    if remote.returncode:
+        raise ValueError("origin unavailable")
+    host, owner, repo, number = _pr_target(url, remote.stdout)
     query = (
         "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
         "pullRequest(number:$number){id state headRefOid isInMergeQueue autoMergeRequest{enabledAt}}}}"
     )
-    result = runner([*_GRAPHQL, "-f", "query=" + query, "-f", "owner=" + owner,
+    result = runner(["gh", "api", "graphql", "--hostname", host, "-f", "query=" + query, "-f", "owner=" + owner,
                      "-f", "repo=" + repo, "-F", "number=" + number], cwd=paths.root)
     if result.returncode:
         raise ValueError("PR lookup failed")
@@ -274,23 +294,22 @@ def _inspect_merge(paths: Paths, url: str, runner: Runner) -> Dict[str, Any]:
         not isinstance(pr["isInMergeQueue"], bool) or "autoMergeRequest" not in pr
     ):
         raise ValueError("unknown merge state")
-    return dict(pr)
+    return host, dict(pr)
 
 
 def _idle(pr: Dict[str, Any]) -> bool:
     return pr["state"] == "OPEN" and not pr["isInMergeQueue"] and pr["autoMergeRequest"] is None
 
 
-def _live_merge(paths: Paths, url: str, meta: Dict[str, Any], runner: Runner) -> Dict[str, Any]:
-    pr = _inspect_merge(paths, url, runner)
-    # A newly accepted request can take a moment to appear in the queue.
-    if _idle(pr) and meta.get("pr_merge_requested") and time.time() - meta.get("pr_merge_requested_at", 0) < 10:
-        time.sleep(0.5)
-        current = _inspect_merge(paths, url, runner)
-        if current["id"] != pr["id"]:
-            raise ValueError("PR changed during lookup")
-        return current
-    return pr
+def _settling_seconds(meta: Dict[str, Any]) -> int:
+    """An idle queue may not yet reflect an in-flight merge request."""
+    stamp = meta.get("pr_merge_requested_at")
+    if not meta.get("pr_merge_requested") or type(stamp) not in (int, float):
+        return 0
+    now = time.time()
+    if not now - 10 < stamp <= now:
+        return 0
+    return math.ceil(10 - (now - stamp))
 
 
 def withdraw_merge(paths: Paths, task: Any) -> str:
@@ -300,7 +319,11 @@ def withdraw_merge(paths: Paths, task: Any) -> str:
         url = meta.get("pr_url") or meta.get("pr")
         if not url:
             return "unknown" if meta.get("pr_merge_requested") else "clear"
-        pr = _live_merge(paths, url, meta, run_command)
+        host, pr = _inspect_merge(paths, url, run_command)
+        remaining = _settling_seconds(meta)
+        if _idle(pr) and remaining:
+            unit = "second" if remaining == 1 else "seconds"
+            return f"Merge request still settling, try again in {remaining} {unit}."
         if pr["state"] == "OPEN" and not _idle(pr):
             if pr["isInMergeQueue"]:
                 action = "dequeuePullRequest(input:{id:$id})"
@@ -308,8 +331,9 @@ def withdraw_merge(paths: Paths, task: Any) -> str:
                 action = "disablePullRequestAutoMerge(input:{pullRequestId:$id})"
             mutation = "mutation($id:ID!){" + action + "{clientMutationId}}"
             # Even a failed reply may have taken effect. Verify on GitHub.
-            run_command([*_GRAPHQL, "-f", "query=" + mutation, "-f", "id=" + pr["id"]], cwd=paths.root)
-            current = _inspect_merge(paths, url, run_command)
+            run_command(["gh", "api", "graphql", "--hostname", host, "-f", "query=" + mutation,
+                         "-f", "id=" + pr["id"]], cwd=paths.root)
+            _, current = _inspect_merge(paths, url, run_command)
             if current["id"] != pr["id"]:
                 return "unknown"
             pr = current
@@ -393,13 +417,13 @@ def merge_pr(
     meta = json.loads(path.read_text(encoding="utf-8"))
     if meta.get("pr_merge_requested"):
         try:
-            pr = _live_merge(paths, url, meta, runner)
+            _, pr = _inspect_merge(paths, url, runner)
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return PrResult(ok=False, degraded=False, reason="cannot verify pending merge")
         if pr["state"] == "MERGED":
             _record_pr(paths, task, url, state="merged")
             return PrResult(ok=True, degraded=False, reason="already merged")
-        if not _idle(pr) or pr.get("headRefOid") != status.head_oid:
+        if not _idle(pr) or _settling_seconds(meta) or pr.get("headRefOid") != status.head_oid:
             return PrResult(ok=False, degraded=False, reason="awaiting merge confirmation")
     meta["pr_merge_requested"] = status.head_oid
     meta["pr_merge_requested_at"] = time.time()

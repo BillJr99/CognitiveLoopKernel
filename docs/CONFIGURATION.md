@@ -200,12 +200,23 @@ already merged the PR, the task becomes `PR_MERGED`. If the crew cannot
 verify the result, the console warns that GitHub may still merge the PR.
 
 The crew records each merge attempt before sending it. A failed reply
-leaves that record in place. For the first ten seconds after an attempt,
-the crew waits half a second and checks again if GitHub shows no pending
-merge. A later poll can retry an idle PR after verifying its head.
+leaves that record in place. For ten seconds an empty queue can mean the
+request is still in flight. The console tells you how long to wait before
+you cancel again. The crew also waits before retrying an idle PR and
+verifies its head first. A missing, invalid or future timestamp does not
+extend the wait.
+
+The HTTPS PR URL must match the hostname of the repository's origin.
+The crew checks the host when recording a PR and before querying GitHub.
+It sends queue and auto-merge requests to that same host, including on
+GitHub Enterprise.
 
 You can cancel during local checks or conflict repair. Once serial fallback
 starts, the engineer works on the main tree and the console refuses cancellation.
+The runner holds a file lock until the callback finishes. If the process
+exits early, the next watcher startup marks the interrupted task as failed.
+You can cancel that task or retry after inspecting the main tree for partial
+edits. A second watcher leaves a running callback alone.
 After a verified merge, the watcher removes the clean worktree and
 archives the branch so another plan can reuse the slice ID.
 

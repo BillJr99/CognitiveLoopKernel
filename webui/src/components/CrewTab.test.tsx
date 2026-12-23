@@ -4,11 +4,14 @@ import { ApiError } from "../api/client";
 import { CrewTab } from "./CrewTab";
 
 const cancel = vi.hoisted(() => vi.fn());
+const task = vi.hoisted(() => ({ id: "nightly", state: "RUNNING", open_decisions: [], serial_interrupted: false }));
 const failure = vi.hoisted(() => ({ isError: false, dataUpdatedAt: 0 }));
 afterEach(() => {
   cleanup();
   failure.isError = false;
   failure.dataUpdatedAt = 0;
+  task.state = "RUNNING";
+  task.serial_interrupted = false;
 });
 
 vi.mock("../state/activeWorkspace", () => ({
@@ -17,7 +20,7 @@ vi.mock("../state/activeWorkspace", () => ({
 vi.mock("../api/hooks", () => ({
   useCrewTasks: () => ({
     ...failure,
-    data: failure.isError && !failure.dataUpdatedAt ? undefined : { tasks: [{ id: "nightly", state: "RUNNING", open_decisions: [] }] },
+    data: failure.isError && !failure.dataUpdatedAt ? undefined : { tasks: [task] },
   }),
   useCrewMode: () => failure,
   useCrewBearings: () => failure,
@@ -26,6 +29,15 @@ vi.mock("../api/hooks", () => ({
     mutateAsync: cancel,
   }),
 }));
+
+it("allows cancellation for interrupted serial work only among failed tasks", () => {
+  task.state = "FAILED";
+  const view = render(<CrewTab />);
+  expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(true);
+  task.serial_interrupted = true;
+  view.rerender(<CrewTab />);
+  expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(false);
+});
 
 it("reports a refused cancellation and enables retry", async () => {
   cancel.mockRejectedValueOnce(new Error("409 task_busy"));

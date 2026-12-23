@@ -65,6 +65,7 @@ def _task_json(paths: Any, task: Any) -> Dict[str, Any]:
     data.update(
         {
             "state": folded.get("status") or data.get("status"),
+            "serial_interrupted": folded["serial_interrupted"],
             "open_decisions": folded.get("open_decisions") or [],
             "heartbeat_age": _heartbeat_age(paths, task.id),
             # s10's prmode writes pr_url; the bare pr key is kept for an older record.
@@ -156,8 +157,9 @@ def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
     if task is None:
         raise _api()._err("task_not_found", f"Task {task_id!r} not found.", 404)
     with operation_lock(paths, task_id):
-        state = str(fold_status(paths, task_id).get("status") or "")
-        if state in _TERMINAL:
+        folded = fold_status(paths, task_id)
+        state = str(folded.get("status") or "")
+        if state in _TERMINAL and not folded["serial_interrupted"]:
             raise _api()._err("task_finished", f"Task {task_id!r} is {state}; cancel is a no-op.", 409)
         if state == "SERIAL":
             raise _api()._err("serial_running", "This task is already running on the main tree.", 409)
@@ -165,10 +167,12 @@ def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
         if outcome == "merged":
             append_status_if(paths, task_id, prmode.MARK_PR_MERGED, "merged on GitHub", state)
             raise _api()._err("pr_merged", "GitHub already merged this pull request.", 409)
-        if outcome != "clear":
+        if outcome == "unknown":
             raise _api()._err(
                 "merge_pending", "Cancellation unconfirmed. GitHub may still merge this pull request.", 409,
             )
+        if outcome != "clear":
+            raise _api()._err("merge_pending", outcome, 409)
         if not append_status_if(
             paths, task_id, CANCELLED, "cancelled from the web console", state
         ):

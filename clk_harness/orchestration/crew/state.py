@@ -28,6 +28,7 @@ SHAPES = ("ship", "scout", "overnight")
 
 META_FILE = "meta.json"
 STATUS_LOG = "status.log"
+SERIAL_INTERRUPTED = "interrupted during serial fallback"
 
 #: A task that is registered and not yet finished.
 STATUS_OPEN = "open"
@@ -158,11 +159,11 @@ def list_tasks(paths: Paths) -> List[CrewTask]:
 
 
 @contextlib.contextmanager
-def crew_file_lock(path: Path):
+def crew_file_lock(path: Path, *, blocking: bool = True):
     directory = path.parent
     directory.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
         finally:
@@ -176,6 +177,11 @@ def status_lock(paths: Paths, task_id: str):
 def operation_lock(paths: Paths, task_id: str):
     """Serialize cancellation with merge authorization through terminal status publication."""
     return crew_file_lock(task_dir(paths, task_id) / ".operation.lock")
+
+
+def serial_lock(paths: Paths, task_id: str):
+    """A live callback owns the lock until it exits or the kernel closes its file."""
+    return crew_file_lock(task_dir(paths, task_id) / ".serial.lock", blocking=False)
 
 
 def append_status(
@@ -261,13 +267,19 @@ def open_decisions(paths: Paths, task_id: str) -> List[str]:
 def fold_status(paths: Paths, task_id: str) -> Dict[str, Any]:
     """A task's current state and its open decisions, read from ``status.log``."""
     status = STATUS_OPEN
+    detail = ""
     for line in _lines(paths, task_id):
         match = _LINE_RE.match(line.strip())
         if match:
             status = match.group("marker")
+            detail = match.group("text") or ""
     return {
         "id": task_id,
         "status": status,
+        "serial_interrupted": status == "FAILED" and detail == SERIAL_INTERRUPTED,
+        "serial_finished": status in {"DONE", "FAILED"} and detail in {
+            "serial fallback failed", "serial fallback finished",
+        },
         "open_decisions": open_decisions(paths, task_id),
         "lines": len(_lines(paths, task_id)),
     }
@@ -277,6 +289,18 @@ def reconcile(paths: Paths, alive_fn: Callable[[CrewTask], bool]) -> List[CrewTa
     """Adopt the live tasks and mark the dead ones, so the registry matches reality."""
     tasks: List[CrewTask] = []
     for task in list_tasks(paths):
+        state = fold_status(paths, task.id)
+        if state["status"] == "SERIAL":
+            try:
+                with serial_lock(paths, task.id):
+                    append_status_if(paths, task.id, "FAILED", SERIAL_INTERRUPTED, "SERIAL")
+            except BlockingIOError:
+                pass  # A runner still owns the main-tree callback.
+            tasks.append(task)
+            continue
+        if state["serial_interrupted"] or state["serial_finished"]:
+            tasks.append(task)
+            continue
         if task.status == STATUS_DEAD:
             tasks.append(task)
             continue

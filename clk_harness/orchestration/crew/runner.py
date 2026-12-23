@@ -27,7 +27,17 @@ from ...config import Paths
 from ...log import get_logger
 from .modes import MODE_DIRECT_PR, ShipPolicy, effective_policy
 from .prmode import MARK_PR_DEGRADED, MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, open_pr, poll_pr
-from .state import META_FILE, append_status, create_task, fold_status, operation_lock, save_json, task_dir
+from .state import (
+    META_FILE,
+    append_status,
+    append_status_if,
+    create_task,
+    fold_status,
+    operation_lock,
+    save_json,
+    serial_lock,
+    task_dir,
+)
 from .watcher import drain_wakes
 from .worktrees import DEFAULT_BRANCH_PREFIX, WorktreeError, wt_dir
 
@@ -377,17 +387,21 @@ class CrewRunner:
             outcome = self._check_slice(task, repaired=True)
             if outcome:
                 return outcome
-        with operation_lock(self.paths, task.id):
-            if fold_status(self.paths, task.id).get("status") == "CANCELLED":
-                return "cancelled"
-            if self.serial is None:
-                append_status(self.paths, task.id, "CONFLICT", "merge conflict")
-                return "failed"
-            append_status(self.paths, task.id, "SERIAL", "conflict fell back to serial")
-        result = self.serial(task)
-        with operation_lock(self.paths, task.id):
-            if fold_status(self.paths, task.id).get("status") == "CANCELLED":
-                return "cancelled"
+        with serial_lock(self.paths, task.id):
+            with operation_lock(self.paths, task.id):
+                if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                    return "cancelled"
+                if self.serial is None:
+                    append_status(self.paths, task.id, "CONFLICT", "merge conflict")
+                    return "failed"
+                append_status(self.paths, task.id, "SERIAL", "conflict fell back to serial")
+            try:
+                result = self.serial(task)
+            except Exception:
+                append_status_if(self.paths, task.id, "FAILED", "serial fallback failed", "SERIAL")
+                raise
+            final = "DONE" if _run_succeeded(result) else "FAILED"
+            append_status_if(self.paths, task.id, final, "serial fallback finished", "SERIAL")
             return result
 
     def _branch_exists(self, branch: str) -> bool:
