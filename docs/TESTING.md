@@ -13,6 +13,22 @@ all in an ephemeral Docker container.
 | `user_tests/`          | End-to-end CLI / REST API / `kickoff.sh` user tests     | pytest |
 | `pi-extension/tests/`  | TypeScript Node tests for the Pi extension              | npm    |
 
+### Headless JSON startup
+
+Run these four cases from the repository root with the shell provider.
+
+```bash
+python3 -m pytest -q --tb=short \
+  tests/test_headless_json.py::test_headless_json_lines_parse \
+  tests/test_cli_prompt.py::test_explicit_prompt_command_uses_the_supplied_goal \
+  tests/test_cli_prompt.py::test_json_without_headless_is_refused
+```
+
+The first test checks both flag orders and verifies that the event names the
+directory that CLK created, including the suffix when a name is taken.
+The other cases check that `clk prompt` uses the supplied goal and that
+`--json` alone exits with status 2 before creating a project.
+
 ### One-command run
 
 ```bash

@@ -78,7 +78,7 @@ from .providers import available_providers
 from .templates import PROMPTS, WORKFLOWS
 
 KNOWN_SUBCMDS = frozenset({
-    "init", "kickoff", "idea", "cast", "roles", "plan",
+    "prompt", "init", "kickoff", "idea", "cast", "roles", "plan",
     "run", "mission", "auto", "loop", "tui", "web", "watch",
     "status", "providers", "configure", "doctor", "diag",
 })
@@ -360,6 +360,10 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     from .git_ops import commit as git_commit
     from .git_ops import init_repo
 
+    if getattr(args, "json", False) and not args.headless:
+        print("--json requires --headless", file=sys.stderr)
+        return 2
+
     # Detect provider (module-level import so tests can patch it)
     # Check CLK_PROVIDER env var first (used in tests and kickoff)
     clk_provider_env = os.environ.get("CLK_PROVIDER", "").strip()
@@ -382,6 +386,10 @@ def cmd_prompt(args: argparse.Namespace) -> int:
         prompts = _prompts_from_markdown(file_path.read_text(encoding="utf-8"))
     elif not args.prompts and not sys.stdin.isatty():
         piped = sys.stdin.read().strip()
+        if piped.startswith("/"):
+            from .tui.commands import run_headless_slash
+
+            return run_headless_slash(project_paths(), piped.splitlines())
         if piped:
             prompts = [piped]
     else:
@@ -490,6 +498,9 @@ Thumbs.db
         # Start loop: --headless takes precedence; if no TTY, return success
         # rather than starting TUI in non-interactive env
         if args.headless:
+            if getattr(args, "json", False):
+                print(json.dumps({"event": "project_created", "project": slug}))
+                return 0
             # The headless loop itself is P2-1c (orchestrator); until then
             # --headless creates the project and exits.
             print(
@@ -1462,6 +1473,11 @@ def build_parser() -> argparse.ArgumentParser:
              "not implemented yet; it arrives with P2-1c)",
     )
     p_prompt.add_argument(
+        "--json",
+        action="store_true",
+        help="With --headless, write one JSON object per startup event to stdout.",
+    )
+    p_prompt.add_argument(
         "--separate",
         action="store_true",
         help="Separate prompts into different goals (not implemented yet)",
@@ -1687,12 +1703,6 @@ def _apply_gauntlet_flags(args: argparse.Namespace) -> None:
         os.environ["CLK_GAUNTLET_MAX_DISPATCHES"] = str(int(budget))
 
 
-KNOWN_SUBCMDS = frozenset({
-    "init", "kickoff", "idea", "cast", "roles", "plan",
-    "run", "mission", "auto", "loop", "tui", "web", "watch",
-    "status", "providers", "configure", "doctor", "diag",
-})
-
 def main(argv: Optional[List[str]] = None) -> int:
     # Normalize argv: convert bare prompt invocation to prompt subcommand
     if argv is None:
@@ -1703,7 +1713,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_resume_or_tui()
 
     first = argv[0]
-    prompt_flags = ("-f", "--file", "--name", "--headless", "--separate")
+    prompt_flags = ("-f", "--file", "--name", "--headless", "--json", "--separate")
     if first in prompt_flags or first.startswith(("--name=", "--file=")):
         argv = ["prompt"] + argv
     elif first.startswith("-") or first in ("--help", "--version"):
@@ -1743,6 +1753,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 def cmd_resume_or_tui() -> int:
     """Handle bare `clk`: resume cwd project, create from piped stdin, or open TUI prompt."""
 
+    # Read piped stdin once: either it is a batch of slash commands or the prompt.
+    piped_text = None
+    if not sys.stdin.isatty():
+        piped_text = sys.stdin.read()
+    if piped_text is not None and piped_text.strip().startswith("/"):
+        from .tui.commands import run_headless_slash
+
+        return run_headless_slash(project_paths(), piped_text.splitlines())
+
     # Check if we're in an initialized CLK project
     paths = project_paths()
     if is_initialized(paths) and (paths.root / ".clk").exists():
@@ -1752,14 +1771,13 @@ def cmd_resume_or_tui() -> int:
         return tui_run()
 
     # Piped stdin with no prompt argument: treat it as the prompt.
-    if not sys.stdin.isatty():
-        piped = sys.stdin.read().strip()
-        if piped:
-            print("Creating project from piped prompt...", file=sys.stderr)
-            ns = argparse.Namespace(
-                file=None, name=None, headless=False, separate=False, prompts=[piped]
-            )
-            return cmd_prompt(ns)
+    if piped_text is not None and piped_text.strip():
+        piped = piped_text.strip()
+        print("Creating project from piped prompt...", file=sys.stderr)
+        ns = argparse.Namespace(
+            file=None, name=None, headless=False, separate=False, prompts=[piped]
+        )
+        return cmd_prompt(ns)
 
     # No project initialized - open TUI prompt
     print("Opening TUI prompt...", file=sys.stderr)

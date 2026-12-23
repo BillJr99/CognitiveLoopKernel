@@ -123,3 +123,12 @@ def test_task_yolo_beats_project_yolo_false() -> None:
     policy = effective_policy(cfg, _task(mode="direct-pr+yolo"))
     assert policy.mode == "direct-pr"
     assert policy.yolo is True
+
+
+def test_effective_crew_policy_matches_the_outer_config() -> None:
+    """The watcher's bare crew block and the runner's outer config resolve identically."""
+    from clk_harness.orchestration.crew.modes import effective_crew_policy
+
+    block = {"ship_mode": "direct-pr", "yolo": True}
+    task = _task(mode="local-only")
+    assert effective_crew_policy(block, task) == effective_policy({"crew": block}, task)

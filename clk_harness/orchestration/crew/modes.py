@@ -149,3 +149,12 @@ def effective_policy(clk_cfg: Dict[str, Any], task: CrewTask) -> ShipPolicy:
         policy.yolo = False
         policy.pr_manual = False
     return policy
+
+
+def effective_crew_policy(crew_block: Dict[str, Any], task: CrewTask) -> ShipPolicy:
+    """Resolve one project's ``crew`` block against a task.
+
+    The same block is stored under ``clk_cfg['crew']`` in some callers and passed
+    bare in others; wrapping it here keeps both shapes resolving identically.
+    """
+    return effective_policy({"crew": dict(crew_block or {})}, task)

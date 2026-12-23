@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import queue
@@ -17,6 +18,7 @@ from ..config import (
     Paths,
     save_json,
 )
+from ..experiments import ExperimentsAPI
 from ..git_ops import (
     add_all,
     commits_ahead,
@@ -31,6 +33,13 @@ from ..git_ops import (
     push as git_push,
 )
 from ..log import get_logger, log_exception
+from ..mcp_client import (
+    MCP_CONFIG_NAME,
+    MCPError,
+    check_server_env,
+    load_config_file,
+    load_servers,
+)
 from ..orchestration import (
     AgentRunner,
     AutoresearchLoop,
@@ -46,11 +55,141 @@ from ..orchestration import (
     remove_role,
     render_roster_summary,
 )
+from ..orchestration.scoring import draft_rubric, metric_command, run_metric
+from ..orchestration.scoring import score as score_run
 from ..pricing import format_usd
+from ..user_config import (
+    ConfigError,
+    _check_no_literals,
+    _load_file,
+    load_config,
+    project_config_path,
+    save_config,
+)
 from .dashboard import DashboardState
 from .theme import _format_tokens
 
 logger = get_logger(__name__)
+
+#: Slash commands routed through ``Job("slash", text)`` (see app._dispatch).
+SLASH_COMMANDS = {
+    "provider",
+    "model",
+    "models",
+    "mcp",
+    "history",
+    "keep",
+    "discard",
+    "eval",
+    "rubric",
+    "budget",
+    "pause",
+    "resume",
+    "status",
+    "stop",
+}
+
+
+def _coerce_scalar(text: str) -> Any:
+    """Parse a ``key=value`` token as bool, int, float or plain string."""
+    low = text.lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
+def _kv_args(args: List[str]) -> Dict[str, Any]:
+    """Turn ``key=value`` tokens into a mapping; bare tokens are ignored."""
+    out: Dict[str, Any] = {}
+    for token in args:
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        if key:
+            out[key] = _coerce_scalar(value)
+    return out
+
+
+_MCP_ADD_USAGE = "usage: /mcp add <name> [command=..|url=..] [args=a,b] [env.NAME=$VAR]"
+
+
+def run_headless_slash(paths: Any, lines: List[str], emit: Any = print) -> int:
+    """Run piped slash commands without a TUI and print each reply line.
+
+    Used by ``cat "/provider add ..." | clk`` and ``clk --headless`` reading stdin.
+    Only the pure/config commands make sense here; loops are not started.
+    """
+    from ..orchestration import Evaluator
+    from .dashboard import DashboardState
+
+    root = paths.root if isinstance(paths, Paths) else Path(paths)
+    state = DashboardState(
+        ["chief"],
+        paths=Paths(root=root),
+        agents_cfg={"agents": {"chief": {"provider": "shell"}}},
+    )
+    state.provider = "shell"
+    worker = Worker.__new__(Worker)
+    worker.paths = Paths(root=root)
+    worker.state = state
+    worker.clk_cfg = {}
+    worker.providers_cfg = {}
+    worker.runner = _StubHeadlessRunner()  # type: ignore[assignment]
+    worker.evaluator = Evaluator(root)
+    worker._last_eval_score = 0.0
+    failed = False
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line[1:].split(maxsplit=1)
+        command = parts[0].lower() if parts else ""
+        if not line.startswith("/") or command not in SLASH_COMMANDS:
+            emit(f"not a command: {line}")
+            failed = True
+            continue
+        try:
+            worker._do_slash(line[1:])
+        except (ConfigError, OSError) as exc:
+            state.add_log(str(exc), level="ERROR")
+        for entry in state.log:
+            # Pause and stop log their successful state changes as warnings.
+            if entry.level == "ERROR" or (entry.level == "WARN" and command not in {"pause", "stop"}):
+                failed = True
+                emit(entry.text)
+        state.log.clear()
+        for _, text in state.conversation:
+            if text:
+                emit(text)
+        state.conversation.clear()
+    return int(failed)
+
+
+class _StubHeadlessRunner:
+    observer = None
+    clk_cfg: Dict[str, Any] = {}
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the headless slash path does not dispatch agents")
+
+
+def _diff_lines(old: str, new: str) -> List[str]:
+    """Added/removed lines of a unified diff, without the +++/--- header."""
+    diff = difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)
+    return [
+        line
+        for line in diff
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+    ]
 
 
 @dataclass
@@ -130,6 +269,8 @@ class Worker(threading.Thread):
         self.providers_cfg = providers_cfg
         self.q: queue.Queue[Job] = queue.Queue()
         self._alive = True
+        # Last /eval score, used when /keep or /discard is given no score.
+        self._last_eval_score: float = 0.0
 
     def submit(self, job: Job) -> None:
         self.q.put(job)
@@ -215,6 +356,8 @@ class Worker(threading.Thread):
             self._do_afk(str(job.payload or ""))
         elif job.kind == "crew":
             self._do_crew(str(job.payload or ""))
+        elif job.kind == "slash":
+            self._do_slash(str(job.payload or ""))
 
     # --- handlers --------------------------------------------------------
 
@@ -447,7 +590,7 @@ class Worker(threading.Thread):
 
     def _do_mission(self) -> None:
         """Drive the autonomous mission (charter -> plan -> phases -> done)."""
-        self.state.clear_stop()
+        self.state.stop_for_new_loop()
         self.state.set_phase("mission", busy=True)
         self.state.add_system_message(
             "starting autonomous mission — the chief writes a charter and plan, "
@@ -480,7 +623,7 @@ class Worker(threading.Thread):
                 )
 
     def _do_loop(self, mode: str, n: int) -> None:
-        self.state.clear_stop()
+        self.state.stop_for_new_loop()
         self.state.set_phase(f"loop:{mode}", busy=True)
         self.state.add_system_message(
             f"starting {mode} loop for up to {n} iterations. "
@@ -803,6 +946,429 @@ class Worker(threading.Thread):
         self.state.add_system_message(
             "------------------------"
         )
+
+    # ----- config slash commands --------------------------------------------
+
+    def _config_path(self) -> Path:
+        """The YAML file these commands read and write (project scope)."""
+        return project_config_path(self.paths.root)
+
+    def _project_yaml(self) -> Dict[str, Any]:
+        """Edit only the project layer. Inherited settings belong to the user."""
+        return _load_file(self._config_path())
+
+    def _write_yaml(self, cfg: Dict[str, Any], note: str) -> bool:
+        """Save the YAML config and echo the diff. A refused literal writes nothing."""
+        path = self._config_path()
+        old = path.read_text(encoding="utf-8") if path.is_file() else ""
+        try:
+            save_config(path, cfg)
+        except ConfigError as exc:
+            self.state.add_log(f"{note} refused: {exc}", level="WARN")
+            return False
+        new = path.read_text(encoding="utf-8")
+        self.state.add_system_message(f"{note}: wrote {path}")
+        for line in _diff_lines(old, new):
+            self.state.add_system_message(f"  {line}")
+        return True
+
+    def _do_slash(self, text: str) -> None:
+        """Route a raw slash command (without the leading ``/``)."""
+        parts = (text or "").split()
+        if not parts:
+            return
+        cmd, args = parts[0].lower(), parts[1:]
+        if cmd == "provider":
+            self._do_provider(args)
+        elif cmd == "model":
+            self._do_model(args)
+        elif cmd == "models":
+            self._do_model(["list"])
+        elif cmd == "mcp":
+            self._do_mcp(args)
+        elif cmd == "history":
+            self._do_history()
+        elif cmd == "keep":
+            self._do_keep(args)
+        elif cmd == "discard":
+            self._do_discard(args)
+        elif cmd == "eval":
+            self._do_eval()
+        elif cmd == "rubric":
+            self._do_rubric()
+        elif cmd == "budget":
+            self._do_budget(args)
+        elif cmd == "pause":
+            self.state.pause()
+            self.state.add_system_message("paused: the loop stops after the current cycle.")
+        elif cmd == "resume":
+            self.state.resume()
+            self.state.add_system_message("resumed.")
+        elif cmd == "status":
+            self._emit_status()
+        elif cmd == "stop":
+            self.state.request_stop()
+            self.state.add_system_message("stop requested: the loop ends after the current cycle.")
+
+    def _do_provider(self, args: List[str]) -> None:
+        action = (args[0] if args else "list").lower()
+        rest = args[1:]
+        if action == "list":
+            providers = load_config(self.paths.root).get("providers") or {}
+            if not providers:
+                self.state.add_system_message("providers: none configured")
+                return
+            for name in sorted(providers):
+                spec = providers[name] if isinstance(providers[name], dict) else {}
+                bits = [f"type={spec.get('type', '?')}"]
+                if spec.get("api_key_env"):
+                    bits.append(f"key_env={spec['api_key_env']}")
+                if spec.get("base_url"):
+                    bits.append(f"url={spec['base_url']}")
+                if spec.get("command"):
+                    bits.append(f"command={spec['command']}")
+                self.state.add_system_message(f"  {name}: {', '.join(bits)}")
+            return
+        if action == "add":
+            if not rest:
+                self.state.add_log(
+                    "usage: /provider add <name> [type] [key=value ...]", level="WARN"
+                )
+                return
+            name = rest[0]
+            ptype = next((t for t in rest[1:] if "=" not in t), "openai-compatible")
+            block: Dict[str, Any] = {"type": ptype}
+            block.update(_kv_args(rest[1:]))
+            cfg = self._project_yaml()
+            cfg.setdefault("providers", {})[name] = block
+            self._write_yaml(cfg, f"/provider add {name}")
+            return
+        if action == "remove":
+            if not rest:
+                self.state.add_log("usage: /provider remove <name>", level="WARN")
+                return
+            name = rest[0]
+            cfg = self._project_yaml()
+            providers = cfg.get("providers") or {}
+            if name not in providers:
+                self.state.add_log(f"/provider remove: '{name}' is not configured", level="WARN")
+                return
+            del providers[name]
+            self._write_yaml(cfg, f"/provider remove {name}")
+            return
+        self.state.add_log(f"unknown provider action: {action}", level="WARN")
+
+    def _do_model(self, args: List[str]) -> None:
+        action = (args[0] if args else "list").lower()
+        rest = args[1:]
+        if action == "list":
+            cfg = load_config(self.paths.root)
+            models = cfg.get("models") or {}
+            default = cfg.get("default_model")
+            if not models:
+                self.state.add_system_message("models: none configured")
+                return
+            for name in sorted(models):
+                spec = models[name] if isinstance(models[name], dict) else {}
+                bits = [f"provider={spec.get('provider', '?')}"]
+                if spec.get("id"):
+                    bits.append(f"id={spec['id']}")
+                marker = "* " if name == default else "  "
+                self.state.add_system_message(f"{marker}{name}: {', '.join(bits)}")
+            return
+        if action == "add":
+            if not rest:
+                self.state.add_log("usage: /model add <name> <provider> [key=value ...]", level="WARN")
+                return
+            name = rest[0]
+            provider = next((t for t in rest[1:] if "=" not in t), "")
+            if not provider:
+                self.state.add_log("usage: /model add <name> <provider> [key=value ...]", level="WARN")
+                return
+            block: Dict[str, Any] = {"provider": provider}
+            block.update(_kv_args(rest[1:]))
+            cfg = self._project_yaml()
+            cfg.setdefault("models", {})[name] = block
+            self._write_yaml(cfg, f"/model add {name}")
+            return
+        if action == "use":
+            if not rest:
+                self.state.add_log("usage: /model use <name>", level="WARN")
+                return
+            name = rest[0]
+            if name not in (load_config(self.paths.root).get("models") or {}):
+                self.state.add_log(f"/model use: '{name}' is not a known model", level="WARN")
+                return
+            cfg = self._project_yaml()
+            cfg["default_model"] = name
+            self._write_yaml(cfg, f"/model use {name}")
+            return
+        self.state.add_log(f"unknown model action: {action}", level="WARN")
+
+    def _mcp_load(self, *, editing: bool = False) -> Optional[Tuple[str, Path, Dict[str, Any], Dict[str, Any]]]:
+        """The store :func:`clk_harness.mcp_client.load_servers` reads, or ``None`` if unreadable.
+
+        Returns ``(kind, path, servers, payload)``: ``servers`` is exactly what ``load_servers``
+        validates, and ``payload`` is the whole ``.mcp.json`` object (so unrelated top-level fields
+        survive a write) or the YAML config mapping. A malformed or invalid store refuses instead
+        of being replaced by an empty one.
+        """
+        path = self.paths.root / MCP_CONFIG_NAME
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                self.state.add_log(f"/mcp: cannot read {path}: {exc}", level="WARN")
+                return None
+            try:
+                servers = load_config_file(self.paths.root)
+            except MCPError as exc:
+                self.state.add_log(f"/mcp: {exc}", level="WARN")
+                return None
+            return "file", path, servers, payload
+        try:
+            cfg = load_config(self.paths.root)
+            servers = load_servers(self.paths.root, cfg)
+            if editing:
+                # Match the effective layout without copying inherited server definitions.
+                nested = isinstance(cfg.get("mcp"), dict) and cfg["mcp"].get("config") is not None
+                cfg = self._project_yaml()
+                if nested:
+                    cfg.setdefault("mcp", {}).setdefault("config", {})
+                servers = load_servers(self.paths.root, cfg)
+        except (ConfigError, MCPError) as exc:
+            self.state.add_log(f"/mcp: {exc}", level="WARN")
+            return None
+        return "yaml", self._config_path(), servers, cfg
+
+    def _mutate_mcp(self, note: str, mutate: Any) -> bool:
+        """Apply ``mutate(servers)`` to the live MCP store and show the diff, or refuse.
+
+        The read and the write are two steps, so two concurrent editors could lose
+        one write; this TUI command is the only writer today, and a future caller
+        that allows concurrency must serialise it (a file lock around both steps).
+        """
+        loaded = self._mcp_load(editing=True)
+        if loaded is None:
+            return False
+        kind, path, servers, payload = loaded
+        old = path.read_text(encoding="utf-8") if path.is_file() else ""
+        try:
+            mutate(servers)
+            if kind == "file":
+                out = dict(payload) if isinstance(payload, dict) else {}
+                out["mcpServers"] = servers
+                for spec in servers.values():
+                    if not isinstance(spec, dict):
+                        raise MCPError(f"{path}: every server must be a mapping")
+                # Refuse a literal secret in any scalar field, using the same
+                # key-like rule as the YAML store; `env` is checked separately.
+                # A forbidden-looking key whose value is a $VAR reference is a
+                # variable name, not a pasted key, so it is allowed through.
+                import re as _re
+
+                env_ref = _re.compile(r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
+                clean = {
+                    name: {
+                        key: value
+                        for key, value in spec.items()
+                        if key != "env"
+                        and not (
+                            str(key).lower() in ("api_key", "key", "token", "secret", "password")
+                            and isinstance(value, str)
+                            and env_ref.match(value)
+                        )
+                    }
+                    for name, spec in servers.items()
+                }
+                _check_no_literals(clean, "", path)
+                for spec in servers.values():
+                    check_server_env(spec.get("env"), path)
+                path.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            else:
+                cfg = payload
+                block = cfg.setdefault("mcp", {})
+                # The YAML store nests under `mcp:` (and under `mcp.config` when that block
+                # exists); the flat `.mcp.json` store uses its top level. `load_servers`
+                # accepts both, so the two stores may differ in shape.
+                inner = block.get("config") if isinstance(block, dict) else None
+                target = inner if inner is not None else block
+                target["mcpServers"] = servers
+                save_config(path, cfg)
+        except (ConfigError, MCPError, OSError, ValueError) as exc:
+            self.state.add_log(f"{note} refused: {exc}", level="WARN")
+            return False
+        new = path.read_text(encoding="utf-8")
+        self.state.add_system_message(f"{note}: wrote {path}")
+        for line in _diff_lines(old, new):
+            self.state.add_system_message(f"  {line}")
+        return True
+
+    def _do_mcp(self, args: List[str]) -> None:
+        action = (args[0] if args else "list").lower()
+        rest = args[1:]
+        if action == "list":
+            loaded = self._mcp_load()
+            if loaded is None:
+                return
+            _kind, _path, servers, _payload = loaded
+            if not servers:
+                self.state.add_system_message("mcp: no servers configured")
+                return
+            for name in sorted(servers):
+                server_spec = servers[name] if isinstance(servers[name], dict) else {}
+                target = server_spec.get("url") or server_spec.get("command") or "?"
+                self.state.add_system_message(f"  {name}: {target}")
+            return
+        if action == "add":
+            if not rest:
+                self.state.add_log(_MCP_ADD_USAGE, level="WARN")
+                return
+            name = rest[0]
+            opts = _kv_args(rest[1:])
+            command = opts.pop("command", None)
+            url = opts.pop("url", None)
+            if not command and not url:
+                self.state.add_log(_MCP_ADD_USAGE, level="WARN")
+                return
+            spec: Dict[str, Any] = {}
+            if command:
+                spec["command"] = str(command)
+            if url:
+                spec["type"] = "http"
+                spec["url"] = str(url)
+            mcp_args = opts.pop("args", None)
+            if mcp_args:
+                spec["args"] = [part for part in str(mcp_args).split(",") if part]
+            env = {key[4:]: value for key, value in opts.items() if key.startswith("env.")}
+            if env:
+                spec["env"] = env
+            spec.update({key: value for key, value in opts.items() if not key.startswith("env.")})
+
+            def _add(servers: Dict[str, Any]) -> None:
+                servers[name] = spec
+
+            self._mutate_mcp(f"/mcp add {name}", _add)
+            return
+        if action == "remove":
+            if not rest:
+                self.state.add_log("usage: /mcp remove <name>", level="WARN")
+                return
+            name = rest[0]
+            loaded = self._mcp_load(editing=True)
+            if loaded is None:
+                return
+            _kind, _path, servers, _payload = loaded
+            if name not in servers:
+                self.state.add_log(f"/mcp remove: '{name}' is not configured", level="WARN")
+                return
+
+            def _remove(current: Dict[str, Any]) -> None:
+                current.pop(name, None)
+
+            self._mutate_mcp(f"/mcp remove {name}", _remove)
+            return
+        self.state.add_log(f"unknown mcp action: {action}", level="WARN")
+
+    def _do_history(self) -> None:
+        try:
+            rows = ExperimentsAPI(self.paths.root).history()
+        except Exception as exc:
+            log_exception("tui.Worker._do_history", exc)
+            self.state.add_log(f"history error: {exc}", level="ERROR")
+            return
+        if not rows:
+            self.state.add_system_message("history: no experiments yet")
+            return
+        for row in rows:
+            score = row.get("score")
+            score_txt = "" if score is None else f" score={score}"
+            line = f"  #{row['n']} {row['outcome']} {row['branch']}{score_txt}"
+            if row.get("reason"):
+                line += f" ({row['reason']})"
+            self.state.add_system_message(line)
+
+    def _do_keep(self, args: List[str]) -> None:
+        self._decide_experiment("keep", args)
+
+    def _do_discard(self, args: List[str]) -> None:
+        self._decide_experiment("discard", args)
+
+    def _decide_experiment(self, action: str, args: List[str]) -> None:
+        """``/keep [n] [score] [reason...]`` (ditto ``/discard``)."""
+        api = ExperimentsAPI(self.paths.root)
+        n = args[0] if args else ""
+        if not n:
+            try:
+                open_rows = [r for r in api.history() if r.get("outcome") == "open"]
+            except Exception as exc:
+                log_exception("tui.Worker._decide_experiment.history", exc)
+                self.state.add_log(f"/{action}: cannot read history: {exc}", level="ERROR")
+                return
+            if not open_rows:
+                self.state.add_log(f"/{action}: no open experiment; give its number", level="WARN")
+                return
+            n = open_rows[-1]["n"]
+        try:
+            score = float(args[1]) if len(args) > 1 else float(self._last_eval_score)
+        except ValueError:
+            self.state.add_log(f"/{action}: score must be a number", level="WARN")
+            return
+        reason = " ".join(args[2:]) if len(args) > 2 else f"/{action}"
+        try:
+            getattr(api, action)(n, score, reason)
+        except Exception as exc:
+            log_exception(f"tui.Worker._decide_experiment.{action}", exc)
+            self.state.add_log(f"/{action} failed: {exc}", level="ERROR")
+            return
+        self.state.add_system_message(f"{action}ed experiment {n} (score={score})")
+
+    def _do_eval(self) -> None:
+        """Score the current state now and remember it for /keep and /discard."""
+        try:
+            gate = self.evaluator.run()
+        except Exception as exc:
+            log_exception("tui.Worker._do_eval", exc)
+            self.state.add_log(f"eval error: {exc}", level="ERROR")
+            return
+        root = self.paths.root
+        metric_value = run_metric(root, metric_command(root))
+        value = score_run(gate, metric_value, None)
+        self._last_eval_score = value
+        metric_txt = "n/a" if metric_value is None else f"{metric_value}"
+        self.state.add_system_message(
+            f"eval: gate={'PASS' if gate.ok else 'FAIL'} metric={metric_txt} score={value:.3f}"
+        )
+        if not gate.ok:
+            for line in gate.summary().splitlines():
+                self.state.add_system_message(f"  {line}")
+
+    def _do_rubric(self) -> None:
+        root = self.paths.root
+        drafted = draft_rubric(self.paths)
+        path = root / ".clk" / "rubric.md"
+        if not path.is_file():
+            self.state.add_system_message("rubric: none yet and no PROMPT.md to draft one from")
+            return
+        verb = "drafted" if drafted else "showing"
+        self.state.add_system_message(f"rubric ({verb}): {path}")
+        for line in path.read_text(encoding="utf-8").splitlines()[:40]:
+            self.state.add_system_message(f"  {line}")
+
+    def _do_budget(self, args: List[str]) -> None:
+        if not args:
+            budget = load_config(self.paths.root).get("budget") or {}
+            if not budget:
+                self.state.add_system_message("budget: not set")
+                return
+            for key, value in sorted(budget.items()):
+                self.state.add_system_message(f"  {key}: {value}")
+            return
+        cfg = self._project_yaml()
+        block = dict(cfg.get("budget") or {})
+        block.update(_kv_args(args))
+        cfg["budget"] = block
+        self._write_yaml(cfg, "/budget")
 
     # ----- subprocess helpers used by /install /configure /doctor ----------
 

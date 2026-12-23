@@ -130,6 +130,9 @@ class DashboardState:
         self.input_cursor: int = 0
         self.conversation: List[Tuple[str, str]] = []
         self.stop_requested: bool = False
+        # A pause is a stop that survives starting a new loop: /stop is
+        # cleared by the next /loop, /pause is not.
+        self.paused: bool = False
         self.iteration_count: int = 0
         # Project-wide token + file totals (sum across all agents).
         self.total_input_tokens: int = 0
@@ -561,9 +564,15 @@ class DashboardState:
             self.stop_requested = True
         self.add_log("stop requested by user", level="WARN")
 
-    def clear_stop(self) -> None:
+    def stop_for_new_loop(self) -> None:
+        """Clear a pending /stop unless a deliberate pause holds it.
+
+        The check and the clear share one lock: a UI pause that lands between them must leave the
+        pause standing instead of being cleared with the stop.
+        """
         with self.lock:
-            self.stop_requested = False
+            if not self.paused:
+                self.stop_requested = False
 
     def is_stop_requested(self) -> bool:
         with self.lock:
@@ -576,6 +585,22 @@ class DashboardState:
             self.crew_blocked = int(blocked)
             self.crew_quiet = bool(quiet)
             self.crew_afk = bool(afk)
+
+    def pause(self) -> None:
+        """Pause: like a stop, but a new loop keeps the pause."""
+        with self.lock:
+            self.paused = True
+            self.stop_requested = True
+        self.add_log("paused by user", level="WARN")
+
+    def resume(self) -> None:
+        with self.lock:
+            self.paused = False
+            self.stop_requested = False
+
+    def is_paused(self) -> bool:
+        with self.lock:
+            return self.paused
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
