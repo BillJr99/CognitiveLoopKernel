@@ -290,3 +290,58 @@ def test_a_permanently_failing_chat_is_not_retried_forever(tmp_path: Path, monke
 
     asyncio.run(main())
     assert calls == 5, calls
+
+
+def test_a_permanently_failing_chat_stops_within_the_same_pass(tmp_path: Path, monkeypatch) -> None:
+    """Once a chat is given up, remaining queued wakes in the same pass are not tried."""
+    import asyncio
+
+    from clk_harness.integrations.telegram import bot as bot_mod
+
+    base = tmp_path / "workspaces"
+    ws = base / "ws1"
+    ws.mkdir(parents=True)
+    monkeypatch.setenv("CLK_WORKSPACES_DIR", str(base))
+    queue = ws / ".clk" / "state" / "crew"
+    queue.mkdir(parents=True)
+    wake_lines = []
+    for i in range(3):
+        wake_lines.append(json.dumps({"id": f"e{i}", "kind": "WEDGE", "task": f"t{i}", "from_state": "RUNNING"}))
+    (queue / "wake_queue.jsonl").write_text("\n".join(wake_lines) + "\n", encoding="utf-8")
+    from clk_harness.orchestration.crew.digest import set_mode
+
+    set_mode(Paths(root=ws), afk=True, quiet=False)
+    state = bot_mod.BotState(None, {1}, workspace=None, activity_log=None, token="t")
+    state.subscribers = {1}
+    state.chat_workspace = {1: "ws1"}
+
+    calls = 0
+
+    class DeadBot:
+        async def send_message(self, chat_id, text):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("telegram down")
+
+    class DeadApp:
+        bot = DeadBot()
+
+    real_sleep = asyncio.sleep
+
+    async def _no_sleep(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", _no_sleep)
+
+    async def main():
+        task = asyncio.create_task(bot_mod._push_crew_wakes(DeadApp(), state))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(main())
+    assert calls == 5, calls
