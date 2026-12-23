@@ -252,3 +252,21 @@ async def test_cancel_refuses_a_merge_that_lands_during_the_request(client: Asyn
     assert r.json()["error"]["code"] == "task_finished"
     assert crew_state.fold_status(paths, "task-1")["status"] == "MERGED"
     assert not any(event.get("event") == "crew_task_cancelled" for event in _activity(paths))
+
+
+def test_blocking_crew_routes_use_thread_pool() -> None:
+    import inspect
+
+    for route in crew_api.router.routes:
+        if route.endpoint.__module__ == crew_api.__name__:
+            assert not inspect.iscoroutinefunction(route.endpoint), route.path
+
+
+@pytest.mark.asyncio
+async def test_cannot_cancel_merged_pr(client: AsyncClient) -> None:
+    wid = await _make_workspace(client)
+    paths = _paths(wid)
+    crew_state.create_task(paths, "merged", title="merged")
+    crew_state.append_status(paths, "merged", "PR_MERGED", "")
+    response = await client.post(f"/api/workspaces/{wid}/crew/merged/cancel")
+    assert response.status_code == 409

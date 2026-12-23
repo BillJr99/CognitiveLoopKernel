@@ -235,3 +235,59 @@ def test_cancel_during_poll_prevents_merge(tmp_path: Path) -> None:
     Watcher(paths, pr_runner=runner, pr_yolo=True)._poll_pr_task(task)
     assert calls == ["view"]
     assert fold_status(paths, task.id)["status"] == "CANCELLED"
+
+
+def test_replaced_pr_stays_pending(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "pending", title="pending", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+
+    def runner(argv, cwd=None):
+        _record_pr(paths, task, "https://github.com/acme/repo/pull/8")
+        return CommandResult(0, '{"state":"MERGED"}', "")
+
+    cleaned = []
+    watcher = Watcher(paths, pr_runner=runner)
+    monkeypatch.setattr(watcher, "_cleanup_pr_worktree", cleaned.append)
+    watcher._poll_pr_task(task)
+    assert not cleaned
+    assert fold_status(paths, task.id)["status"] == "PR_OPENED"
+
+
+def test_manual_pr_recovers_and_observes_close(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "pending", title="pending", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+    replies = iter([CommandResult(1, "", "offline"),
+                    CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', ""),
+                    CommandResult(0, '{"state":"CLOSED"}', "")])
+
+    def runner(argv, cwd=None):
+        assert argv[2] == "view"
+        return next(replies)
+
+    watcher = Watcher(paths, pr_runner=runner)
+    for _ in range(4):
+        watcher._poll_pr_task(task)
+    assert fold_status(paths, task.id)["status"] == "PR_CLOSED"
+
+
+def test_watcher_archives_merged_branch(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.runner import CrewRunner
+    from clk_harness.orchestration.crew.worktrees import wt_dir
+
+    paths = Paths(tmp_path)
+    directory = wt_dir(paths, "slice")
+    task = create_task(paths, "slice", title="slice", branch="clk/slice", worktree=str(directory))
+    calls = []
+    monkeypatch.setattr(CrewRunner, "_git", lambda self, args: calls.append(args) or "")
+    Watcher(paths)._cleanup_pr_worktree(task)
+    assert any(args[:3] == ["branch", "-m", "clk/slice"] for args in calls)
