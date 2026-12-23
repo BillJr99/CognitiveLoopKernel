@@ -302,3 +302,45 @@ def test_workflow_stops_before_next_stage_or_recovery(tmp_path, monkeypatch, lim
     wr.run(workflow)
     assert runner.calls == ["engineer"]
     assert load_budget(paths.root).used == {"usd": 1.25, "tokens": 150, "iterations": 1}
+
+
+def test_overlapping_budget_writes_use_distinct_files(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from clk_harness.budget import _atomic_write
+
+    target = tmp_path / "budget.json"
+    replace = os.replace
+    ready = Barrier(2)
+
+    def overlap(src, dst):
+        ready.wait(timeout=5)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", overlap)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(_atomic_write, target, text) for text in ("{}", '{"used": {}}')]
+        for write in writes:
+            write.result()
+    assert target.read_text() in ("{}", '{"used": {}}')
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_budget_saves_merge_only_unsaved_charges(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths = _paths(tmp_path)
+    initial = load_budget(paths.root)
+    initial.charge(usd=1, iterations=1, tokens=10)
+    initial.save()
+    workers = [load_budget(paths.root) for _ in range(4)]
+    for worker in workers:
+        worker.charge(usd=0.25, iterations=1, tokens=50)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda worker: worker.save(), workers))
+    workers[0].save()
+    workers[1].charge(tokens=10)
+    workers[1].save()
+    assert load_budget(paths.root).used == {"usd": 2, "tokens": 220, "iterations": 5}
