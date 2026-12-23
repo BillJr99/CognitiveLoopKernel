@@ -29,7 +29,7 @@ function stateTone(state: string): "good" | "warn" | "bad" | "brand" | "muted" {
 
 function isTerminal(state: string): boolean {
   const value = String(state || "").toUpperCase();
-  return value === "DONE" || value === "DEAD" || value === "CANCELLED" || value === "MERGED" || value === "FAILED";
+  return value === "DONE" || value === "DEAD" || value === "CANCELLED" || value === "MERGED" || value === "PR_MERGED" || value === "PR_CLOSED" || value === "FAILED";
 }
 
 function CrewCard({
@@ -91,9 +91,21 @@ function CrewCard({
   );
 }
 
+function queryWarning(name: string, query: { isError: boolean; dataUpdatedAt: number }) {
+  if (!query.isError) return null;
+  return (
+    <p role="alert" className="text-sm text-[var(--color-warn)]">
+      {query.dataUpdatedAt
+        ? `${name} data is stale. Last updated ${new Date(query.dataUpdatedAt).toLocaleString()}.`
+        : `${name} unavailable. Try refreshing.`}
+    </p>
+  );
+}
+
 export function CrewTab() {
   const { activeId } = useActiveWorkspace();
-  const { data, isLoading, refetch, isRefetching } = useCrewTasks(activeId);
+  const tasksQuery = useCrewTasks(activeId);
+  const { data, isLoading, isRefetching } = tasksQuery;
   const modeQuery = useCrewMode(activeId);
   const bearingsQuery = useCrewBearings(activeId);
   const cancel = useCancelCrewTask(activeId);
@@ -137,15 +149,19 @@ export function CrewTab() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
+      {queryWarning("Tasks", tasksQuery)}
+      {queryWarning("Mode", modeQuery)}
+      {queryWarning("Bearings", bearingsQuery)}
       {cancelError && <p role="alert">{cancelError}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h2 className="font-display text-lg font-semibold text-[var(--color-frost)]">Crew</h2>
-          <span className="text-xs text-[var(--color-mist)]">{tasks.length} task(s)</span>
+          <span className="text-xs text-[var(--color-mist)]">{data && `${tasks.length} task(s)`}</span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            disabled={!modeQuery.data || modeQuery.isError}
             onClick={() => setMode.mutate({ quiet: !quiet })}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
               quiet
@@ -154,10 +170,11 @@ export function CrewTab() {
             }`}
           >
             <Moon size={13} />
-            {quiet ? "Quiet on" : "Quiet off"}
+            {!modeQuery.data ? "Quiet" : quiet ? "Quiet on" : "Quiet off"}
           </button>
           <button
             type="button"
+            disabled={!modeQuery.data || modeQuery.isError}
             onClick={() => setMode.mutate({ afk: !afk })}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
               afk
@@ -166,11 +183,15 @@ export function CrewTab() {
             }`}
           >
             <Plane size={13} />
-            {afk ? "AFK on" : "AFK off"}
+            {!modeQuery.data ? "AFK" : afk ? "AFK on" : "AFK off"}
           </button>
           <button
             type="button"
-            onClick={() => refetch()}
+            onClick={() => {
+              void tasksQuery.refetch();
+              void modeQuery.refetch();
+              void bearingsQuery.refetch();
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] px-2.5 py-1 text-[11px] text-[var(--color-mist)] transition-colors hover:text-[var(--color-frost)]"
           >
             <RefreshCw size={13} className={isRefetching ? "animate-spin" : undefined} />
@@ -179,7 +200,7 @@ export function CrewTab() {
         </div>
       </div>
 
-      {tasks.length === 0 ? (
+      {!data ? null : tasks.length === 0 ? (
         <EmptyState
           icon={<Users size={22} />}
           title="No crew tasks yet"
@@ -191,7 +212,7 @@ export function CrewTab() {
             <CrewCard
               key={task.id}
               task={task}
-              busy={busyId === task.id}
+              busy={tasksQuery.isError || busyId === task.id}
               onCancel={handleCancel}
             />
           ))}
@@ -201,7 +222,7 @@ export function CrewTab() {
       <details className="rounded-lg border border-[var(--color-line)] px-3 py-2 text-[11px] text-[var(--color-mist)]">
         <summary className="cursor-pointer font-medium text-[var(--color-frost)]">Bearings</summary>
         <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed">
-          {bearingsQuery.data?.text ?? "No bearings yet."}
+          {bearingsQuery.data?.text}
         </pre>
       </details>
     </div>
