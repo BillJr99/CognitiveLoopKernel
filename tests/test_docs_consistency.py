@@ -421,3 +421,12 @@ def test_readme_deprecated_aliases_are_real() -> None:
     assert "`--setup`" not in sentence[0], (
         "README calls --setup a deprecated alias; it is the live wizard flag"
     )
+
+
+def test_deprecated_alias_sentence_joins_wrapped_lines() -> None:
+    """A wrapped alias line is checked, not only the line holding the phrase."""
+    wrapped = (
+        "The old entry points stay for one release: `kickoff.sh`, `clk kickoff`, `--setup`\n"
+        "are thin aliases that print a deprecation notice."
+    )
+    assert "`--setup`" in _deprecated_alias_sentence(wrapped)
