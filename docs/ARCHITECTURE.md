@@ -43,6 +43,10 @@ clk_harness/
   orchestration/         # agent runner, workflow runner, ralph loop (refinement + autoresearch)
                          #   gauntlet.py — layer 12: acceptance criteria ->
                          #   critique -> revise -> verify, wrapping every dispatch
+  orchestration/crew/    # parallel slice fleet: registry, task shapes, watcher,
+                         #   turn-end guard, wedge alarm, dispatch profiles
+  orchestration/overnight.py  # hands-off loop: notes.md memory, failure/wait
+                         #   rules, end-state.json, exit summary
   templates/             # bundled prompts and workflows
   utils/                 # logging
 scripts/
@@ -96,6 +100,8 @@ The harness state, written by `clk init` and grown by every command:
     experiments.jsonl    # per-iteration outcomes
     agent_memory.jsonl   # all agent invocations (incl. token usage)
     casting.log          # JSONL of every roster decision (add/update/remove)
+    crew/                # per-slice task registry (plan.json, markers, worktrees)
+    overnight/           # per-run state: notes.md, end-state.json, ACTIVE, STOP
     done.md              # written only when completion criteria met
   logs/
     activity.jsonl       # detailed agent activity log

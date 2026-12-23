@@ -649,6 +649,18 @@ Tracing this in `.clk/logs/`:
 grep -E '"event":"(consensus_|refine_|gauntlet_|workflow_checkpoint|agent_quality_)' \
     .clk/logs/activity.jsonl | jq .
 ```
+
+### Crew and overnight layers
+
+Two layers run alongside the workflow rather than inside it. The crew layer
+reads a chief plan with at least two slices that touch disjoint files, runs
+each slice in its own worktree through a dispatch profile, and merges the
+finished slices back in order; a plan that is not safely parallel falls back
+to the single loop above. See [CREW.md](CREW.md). The overnight layer is the
+hands-off loop: one dedicated branch, one small change per iteration, a shared
+`notes.md` memory, failure and wait rules, an `end-state.json` sidecar and an
+exit summary. See [OVERNIGHT.md](OVERNIGHT.md).
+
 ## Completion criteria
 
 CLK considers the system "done" when `.clk/state/done.md` exists. By
