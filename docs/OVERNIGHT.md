@@ -33,7 +33,7 @@ clk overnight --resume overnight/retry-night
 | `--max-iterations` | Cap the number of iterations. |
 | `--max-tokens` | Cap total tokens for the run. |
 | `--max-hours` | Cap wall-clock hours. |
-| `--worktree` | Run inside an isolated crew worktree under `clk/overnight-<run>`. |
+| `--worktree` | Run inside an isolated crew worktree at `.clk/state/crew/overnight-<run>/wt`. |
 | `--resume BRANCH` | Resume an existing overnight branch. |
 | `--run-id` | Correlate this run with its `end-state.json`. |
 | `--i-know-this-is-unsandboxed` | Allow running outside CLK's Docker container. |
@@ -93,3 +93,4 @@ The hands-off loop, the `notes.md` memory, the failure and wait rules, the
 end-state sidecar and the exit summary are ported from
 [firstmate](https://github.com/kunchenguid/firstmate) and
 [gnhf](https://github.com/kunchenguid/gnhf), both MIT licensed, by Kun Chen.
+Their MIT notices are reproduced in [THIRD_PARTY.md](../THIRD_PARTY.md).

@@ -287,6 +287,7 @@ alarm and dispatch profiles) is ported from
 overnight loop (the `notes.md` memory, the failure and wait rules,
 `end-state.json` and the exit summary) is ported from
 [gnhf](https://github.com/kunchenguid/gnhf), both MIT licensed, by Kun Chen.
+Their MIT notices are reproduced in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## License
 

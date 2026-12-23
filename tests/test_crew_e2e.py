@@ -3,6 +3,11 @@
 Only fakes: no tmux, pi, gh, docker, network or model call. A real git binary
 runs in tmp repos where a test needs a merge. The launcher, backend, provider
 and evaluator are stubs; the watcher's liveness probe is a lambda.
+
+The crew and overnight behaviour tests are regression tests for code already
+merged in s01-s22, so they pass against the parent. Only the README attribution
+test and ``test_e2e_parallel_overlap_survives_a_late_thread`` are red before
+their change.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -101,10 +106,18 @@ class FakeLauncher:
 
     kind = "fake"
 
-    def __init__(self, repo: Path, paths: Paths, *, delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        repo: Path,
+        paths: Paths,
+        *,
+        delay: float = 0.0,
+        barrier: Optional[threading.Barrier] = None,
+    ) -> None:
         self.repo = repo
         self.paths = paths
         self.delay = delay
+        self.barrier = barrier
         self.active = 0
         self.max_active = 0
         self.lock = threading.Lock()
@@ -116,6 +129,10 @@ class FakeLauncher:
         with self.lock:
             self.active += 1
             self.max_active = max(self.max_active, self.active)
+        if self.barrier is not None:
+            # Both launch paths register before either proceeds, so a late thread cannot
+            # make the concurrency sample read 1.
+            self.barrier.wait()
         handle = backend.spawn(task.id, ["python", "-c", "pass"], task.worktree, {})
         try:
             if self.delay:
@@ -268,7 +285,7 @@ def _scripted(n: int, tokens: int = 50) -> List[AgentResponse]:
 @pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
 def test_e2e_parallel_two_slices_merge(repo: Path) -> None:
     paths = _paths(repo)
-    launcher = FakeLauncher(repo, paths, delay=0.05)
+    launcher = FakeLauncher(repo, paths, delay=0.05, barrier=threading.Barrier(2, timeout=10))
     r = _runner(repo, paths, launcher, max_parallel=2)
     _write_plan(paths, [
         {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
@@ -299,7 +316,7 @@ def test_e2e_parallel_overlap_survives_a_late_thread(repo: Path) -> None:
     guarantee instead of a race.
     """
     paths = _paths(repo)
-    launcher = SlowFirstLauncher(repo, paths)
+    launcher = SlowFirstLauncher(repo, paths, barrier=threading.Barrier(2, timeout=10))
     r = _runner(repo, paths, launcher, max_parallel=2)
     _write_plan(paths, [
         {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},

@@ -39,8 +39,8 @@ falls back to `single` rather than raising mid-mission.
 
 1. Creates one crew task per slice with `shape="ship"`, `mode="local-only"`
    and `profile="default"`.
-2. Gives each task its own worktree under `clk/<id>` and clears any stale
-   `DONE` marker.
+2. Gives each task its own worktree at `.clk/state/crew/<id>/wt` on branch
+   `clk/<id>` and clears any stale `DONE` marker.
 3. Launches up to `crew.max_parallel` tasks at once through a launcher (pi via
    tmux, or the headless fallback) or a backend.
 4. Merges each finished slice back in slice order with a structured
@@ -53,7 +53,9 @@ split check returns `single`. Only then does the normal workflow run.
 
 Each finished task writes a `DONE` marker in `.clk/state/crew/<id>/`. The
 runner's result list carries one entry per slice: `merged`, `failed`,
-`timeout`, or `skipped`.
+`timeout`, `cancelled`, `pr-open` or `pr-waiting` for a direct-PR slice,
+`running` when the serial fallback is still in flight, or the serial
+fallback's own return value.
 
 ## Task shapes
 
@@ -113,10 +115,13 @@ restarts a task.
 
 ## Config
 
-Dispatch profiles (`crew.profiles`, `crew.routing`) and ship modes
-(`crew.ship_mode` and its modifiers) are documented in
-[CONFIGURATION.md](CONFIGURATION.md#crew-dispatch-profiles). The runner also
-reads `crew.max_parallel` (default 3) for the concurrent worktree cap.
+Dispatch profiles (`crew.profiles`, `crew.routing`) are documented in
+[CONFIGURATION.md](CONFIGURATION.md#crew-dispatch-profiles); ship modes
+(`crew.ship_mode` and its modifiers) in
+[CONFIGURATION.md](CONFIGURATION.md#crew-ship-modes). The runner also reads
+`crew.max_parallel` (default 3) for the concurrent worktree cap. An overnight
+run reserves one crew slot for its whole run (`register_overnight_crew_task`);
+when the cap is full the start is refused until a slot frees.
 
 ## Attribution
 
@@ -125,3 +130,4 @@ The crew registry, task shapes, watcher, turn-end guard, ship modes, the
 profiles are ported from
 [firstmate](https://github.com/kunchenguid/firstmate) and
 [gnhf](https://github.com/kunchenguid/gnhf), both MIT licensed, by Kun Chen.
+Their MIT notices are reproduced in [THIRD_PARTY.md](../THIRD_PARTY.md).
