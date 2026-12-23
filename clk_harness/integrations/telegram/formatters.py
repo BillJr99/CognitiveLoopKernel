@@ -69,6 +69,17 @@ def tail(lines: Iterable[str], n: int) -> List[str]:
     return buf
 
 
+def safe_error(exc: BaseException) -> str:
+    """The type and HTTP status of an error, for logs.
+
+    Never the message: a transport error can hold the request URL, and a
+    Telegram URL holds the bot token.
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    name = type(exc).__name__
+    return f"{name} status={status}" if status else name
+
+
 def format_bearings(bearings: Bearings, *, token: Optional[str] = None) -> str:
     """Format a crew bearings digest for Telegram chat.
 

@@ -24,12 +24,22 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import Any, Optional, Set
 
 from ...config import Paths
 from .auth import is_allowed, load_allowlist
 from .clk_client import CLKClient, default_base_url
-from .formatters import TELEGRAM_MAX, chunk, code_block, format_bearings, format_overnight_summary, redact_token, tail
+from .crew_push import CrewPusher, api_is_local, workspace_root
+from .formatters import (
+    TELEGRAM_MAX,
+    chunk,
+    code_block,
+    format_bearings,
+    format_overnight_summary,
+    redact_token,
+    safe_error,
+    tail,
+)
 from .streamer import Coalescer, format_event, interesting_events
 
 log = logging.getLogger("clk.telegram")
@@ -127,6 +137,30 @@ def _user_id(update) -> Optional[int]:
     return update.effective_user.id
 
 
+def _is_private(update, state: BotState) -> bool:
+    """True in an allowed user's private chat (its ID is the user's ID)."""
+    chat = update.effective_chat
+    return chat.type == "private" and chat.id in state.allowlist
+
+
+async def _crew_command_paths(update, state: BotState) -> Optional[Paths]:
+    """Paths for a crew command, or ``None`` after saying why it is refused."""
+    if not _is_private(update, state):
+        refusal = "Crew commands only work in a private chat with an allowed user."
+    elif not api_is_local(state.client):
+        refusal = (
+            "Crew commands read files on this computer, but the CLK API is on "
+            "another one, so they are off."
+        )
+    else:
+        root = workspace_root(state.workspace_for(update.effective_chat.id))
+        if root is not None:
+            return Paths(root=root)
+        refusal = "No workspace set. Use /workspace <id>."
+    await _reply(update, refusal, token=state.token)
+    return None
+
+
 async def _watch_overnight_completion(
     state: BotState,
     chat: Any,
@@ -167,7 +201,7 @@ async def _watch_overnight_completion(
             r.raise_for_status()
             data = r.json()
         except Exception as exc:  # a transient API error is not the end of the run
-            log.warning("overnight completion watch for %s failed: %s", run_name, exc)
+            log.warning("overnight completion watch for %s failed: %s", run_name, safe_error(exc))
             continue
         end_state = data.get("end_state")
         if isinstance(end_state, dict) and end_state.get("run_id") == run_id:
@@ -178,7 +212,7 @@ async def _watch_overnight_completion(
                 log.warning(
                     "overnight completion notice to chat %s failed: %s",
                     getattr(chat, "id", "?"),
-                    exc,
+                    safe_error(exc),
                 )
             return
 
@@ -359,9 +393,8 @@ async def cmd_tail(update, context) -> None:  # pragma: no cover
 
 async def cmd_ahoy(update, context) -> None:  # pragma: no cover
     state = _state(context)
-    paths = _crew_paths(state, update.effective_chat.id)
+    paths = await _crew_command_paths(update, state)
     if paths is None:
-        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
         return
     from ...orchestration.crew.digest import ahoy
 
@@ -370,9 +403,8 @@ async def cmd_ahoy(update, context) -> None:  # pragma: no cover
 
 async def cmd_bearings(update, context) -> None:  # pragma: no cover
     state = _state(context)
-    paths = _crew_paths(state, update.effective_chat.id)
+    paths = await _crew_command_paths(update, state)
     if paths is None:
-        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
         return
     from ...orchestration.crew.digest import bearings, write_bearings_file
 
@@ -389,9 +421,8 @@ async def cmd_bearings(update, context) -> None:  # pragma: no cover
 
 async def cmd_quiet(update, context) -> None:  # pragma: no cover
     state = _state(context)
-    paths = _crew_paths(state, update.effective_chat.id)
+    paths = await _crew_command_paths(update, state)
     if paths is None:
-        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
         return
     from ...orchestration.crew.digest import set_mode
 
@@ -405,9 +436,8 @@ async def cmd_quiet(update, context) -> None:  # pragma: no cover
 
 async def cmd_afk(update, context) -> None:  # pragma: no cover
     state = _state(context)
-    paths = _crew_paths(state, update.effective_chat.id)
+    paths = await _crew_command_paths(update, state)
     if paths is None:
-        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
         return
     from ...orchestration.crew.digest import set_mode
 
@@ -421,9 +451,8 @@ async def cmd_afk(update, context) -> None:  # pragma: no cover
 
 async def cmd_crew(update, context) -> None:  # pragma: no cover
     state = _state(context)
-    paths = _crew_paths(state, update.effective_chat.id)
+    paths = await _crew_command_paths(update, state)
     if paths is None:
-        await _reply(update, "No workspace set. Use /workspace <id>.", token=state.token)
         return
     from ...orchestration.crew.digest import bearings
 
@@ -444,6 +473,11 @@ async def cmd_crew(update, context) -> None:  # pragma: no cover
 
 async def cmd_subscribe(update, context) -> None:  # pragma: no cover
     state = _state(context)
+    if not _is_private(update, state):
+        await _reply(
+            update, "Live pushes only go to a private chat with an allowed user.", token=state.token
+        )
+        return
     state.subscribers.add(update.effective_chat.id)
     await _reply(update, "Subscribed to live event pushes.", token=state.token)
 
@@ -501,140 +535,33 @@ async def _push_loop(application, state: BotState) -> None:  # pragma: no cover
             continue
         body = redact_token(msg, state.token)
         for chat_id in list(state.subscribers):
+            if chat_id not in state.subscribers or chat_id not in state.allowlist:
+                continue
             try:
                 await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
             except Exception as exc:
-                log.warning("send_message to %s failed: %s", chat_id, exc)
+                log.warning("send_message to %s failed: %s", chat_id, safe_error(exc))
 
 
-def _format_wake(item: Dict[str, Any]) -> str:
-    """One wake-queue event as a short chat line."""
-    kind = str(item.get("kind") or item.get("classification") or "wake")
-    task = str(item.get("task_id") or item.get("task") or "?")
-    message = str(item.get("message") or "")
-    head = f"Crew {kind}: {task}"
-    return f"{head}\n{message}" if message else head
+async def _push_crew_wakes(application, state: BotState) -> None:
+    """Push crew wake notices until cancelled."""
+    await CrewPusher(state, application.bot).run()
 
 
-def _seen_path(root: Path) -> Path:
-    """The pushed-event log for one workspace, so a restart does not replay old wakes."""
-    return root / ".clk" / "state" / "crew" / "wake_seen.jsonl"
+def _log_when_stopped(task: "asyncio.Task", name: str) -> None:
+    """Say in the log when a background task ends other than by cancel."""
+
+    def done(finished: "asyncio.Task") -> None:
+        if finished.cancelled():
+            return
+        exc = finished.exception()
+        log.error("%s stopped: %s", name, safe_error(exc) if exc else "returned")
+
+    task.add_done_callback(done)
 
 
-def _load_seen(path: Path) -> Dict[int, Set[str]]:
-    """Event ids already pushed, per chat. Malformed lines are ignored."""
-    seen: Dict[int, Set[str]] = {}
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return seen
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(item, dict):
-            continue
-        chat_id, event_id = item.get("chat"), item.get("id")
-        if isinstance(chat_id, int) and isinstance(event_id, str) and event_id:
-            seen.setdefault(chat_id, set()).add(event_id)
-    return seen
-
-
-#: The seen log is read back on a restart to skip old wakes; keep it bounded.
-_SEEN_LOG_MAX_LINES = 2_000
-
-
-def _trim_wake_seen_log(path: Path) -> None:
-    """Keep the newest `_SEEN_LOG_MAX_LINES` lines, rewriting atomically."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        log.warning("crew wake seen-log read failed for %s: %s", path, exc)
-        return
-    if len(lines) <= _SEEN_LOG_MAX_LINES:
-        return
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        tmp.write_text("\n".join(lines[-_SEEN_LOG_MAX_LINES:]) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError as exc:
-        log.warning("crew wake seen-log trim failed for %s: %s", path, exc)
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-
-
-def _record_seen(path: Path, chat_id: int, event_id: str) -> None:
-    """Remember one delivered event durably; a failed write only risks a repeat."""
-    try:
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"chat": chat_id, "id": event_id}) + "\n")
-            handle.flush()
-    except OSError as exc:
-        log.warning("crew wake seen-log write failed for %s: %s", path, exc)
-    _trim_wake_seen_log(path)
-
-async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no cover
-    """Push each chat's crew wakes (including wedge alarms) while it is afk.
-
-    The seen log is per chat, so two chats sharing one workspace each get the
-    wake, and it is read back on a restart so the existing backlog is not
-    replayed. The loop polls once before its first sleep, then every two seconds.
-    """
-    seen_by_root: Dict[Path, Dict[int, Set[str]]] = {}
-    failures: Dict[int, int] = {}
-    dead: Set[int] = set()
-    while True:
-        for chat_id, root in sorted(_wake_targets(state).items()):
-            if root is None or chat_id in dead:
-                continue
-            try:
-                paths = Paths(root=root)
-                if not _chat_should_push(paths):
-                    continue
-                queue = root / ".clk" / "state" / "crew" / "wake_queue.jsonl"
-                lines = queue.read_text(encoding="utf-8").splitlines() if queue.exists() else []
-            except Exception as exc:  # noqa: BLE001 - a bad read must not kill the pusher
-                log.warning("crew wake push read failed for %s: %s", root, exc)
-                continue
-            root_seen = seen_by_root.get(root)
-            if root_seen is None:
-                root_seen = _load_seen(_seen_path(root))
-                seen_by_root[root] = root_seen
-            seen_for_chat = root_seen.setdefault(chat_id, set())
-            for line in lines:
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                event_id = str(item.get("id") or item.get("event_id") or "")
-                if not event_id or event_id in seen_for_chat:
-                    continue
-                body = redact_token(_format_wake(item), state.token)
-                try:
-                    await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
-                except Exception as exc:
-                    # Leave the event unseen so the next poll (or a restart) retries it.
-                    n = failures.get(chat_id, 0) + 1
-                    failures[chat_id] = n
-                    log.warning("send_message to %s failed (attempt %s/5): %s", chat_id, n, exc)
-                    if n >= 5:
-                        log.warning("give up retrying send for %s after 5 failed attempts", chat_id)
-                        dead.add(chat_id)
-                        break
-                    continue
-                failures.pop(chat_id, None)
-                seen_for_chat.add(event_id)
-                _record_seen(_seen_path(root), chat_id, event_id)
-        await asyncio.sleep(2.0)
+async def _on_error(_update, context) -> None:  # pragma: no cover - PTB callback
+    log.warning("update handling failed: %s", safe_error(context.error))
 
 
 # ---------------------------------------------------------------------------
@@ -651,36 +578,6 @@ def _activity_log_path(workspace: Optional[str]) -> Optional[Path]:
         candidate = workspaces_dir / workspace / ".clk" / "logs" / "activity.jsonl"
         return candidate
     return None
-
-
-def _workspace_root(workspace: Optional[str]) -> Optional[Path]:
-    """The project root for a workspace id, when it exists on this host."""
-    if not workspace:
-        return None
-    root = Path(os.environ.get("CLK_WORKSPACES_DIR", "/workspaces")) / workspace
-    return root if root.is_dir() else None
-
-
-def _crew_paths(state: "BotState", chat_id: int) -> Optional[Paths]:
-    """Paths for the chat's workspace, or ``None`` when it is not set/missing."""
-    root = _workspace_root(state.workspace_for(chat_id))
-    return Paths(root=root) if root is not None else None
-
-
-def _wake_targets(state: "BotState") -> Dict[int, Optional[Path]]:
-    """Each subscriber chat's workspace root (``None`` when unset/missing)."""
-    return {
-        chat_id: _workspace_root(state.workspace_for(chat_id))
-        for chat_id in state.subscribers
-    }
-
-
-def _chat_should_push(paths: Paths) -> bool:
-    """True when the workspace wants crew wakes: afk and not quiet."""
-    from ...orchestration.crew.digest import get_mode
-
-    mode = get_mode(paths)
-    return bool(mode.afk and not mode.quiet)
 
 
 def _crew_pr(paths: Paths, task_id: str) -> str:
@@ -729,6 +626,7 @@ def build_application(
     app.add_handler(CommandHandler("workspace", cmd_workspace, filters=allow_filter))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & allow_filter, on_plain_text))
     app.add_handler(MessageHandler(filters.ALL & ~allow_filter, on_denied))
+    app.add_error_handler(_on_error)
 
     return app
 
@@ -756,6 +654,7 @@ async def run_bot(
         await app.start()
         push_task = asyncio.create_task(_push_loop(app, state))
         crew_task = asyncio.create_task(_push_crew_wakes(app, state))
+        _log_when_stopped(crew_task, "crew push")
         try:
             await app.updater.start_polling()
             # Block forever; the polling task keeps running.
@@ -798,6 +697,8 @@ def main(argv: Optional[list] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO))
+    # httpx logs every request URL at INFO, and a Telegram URL holds the token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     token = args.token
     allowlist = load_allowlist(extra_ids=args.allow_user)

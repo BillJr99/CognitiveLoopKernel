@@ -174,15 +174,44 @@ the bot replies with a task ID.
 | `/tail [N]` | Print the last N lines of `activity.jsonl` (default 20) |
 | `/ahoy` | Crew recap since your last message plus open decisions |
 | `/bearings [file]` | Four-section crew digest (Fleet / Needs you / Recently done / Next); `file` writes it to state |
-| `/quiet [off]` | Suppress routine crew wakes in chat |
-| `/afk [off]` | Route escalations to Telegram/log while away |
+| `/quiet [off]` | Hold back routine crew notices (`done`, `stale`) |
+| `/afk [off]` | Send crew notices to subscribed chats while you are away |
 | `/crew` | List crew tasks: state, backend, branch, PR |
-| `/subscribe` | Receive live event pushes in this chat |
+| `/subscribe` | Receive live event pushes in this chat (private chats only) |
 | `/unsubscribe` | Stop receiving live event pushes |
 | `/workspace <id>` | Set the default workspace for this chat |
 
 Any plain text (no slash) from an allowlisted user is treated as
 `/run <text>` - so you can just describe what you want.
+
+### Crew commands and notices
+
+`/ahoy`, `/bearings`, `/quiet`, `/afk`, `/crew` and `/subscribe` work only
+in a private chat with an allowed user. A group can have members who are not
+on the allowlist, so it never receives pushes. The other commands still work
+in groups for allowed users, and everyone in the group can read the replies.
+
+Crew commands and notices read files on the computer the bot runs on. They
+are off when the API address (`--base-url`, or `CLK_API_HOST`) is not this
+computer: `localhost`, a loopback address or the computer's own name. This
+includes the two-container Docker setup above, where the API is `clk-api`.
+
+While `/afk` is on, each subscribed chat gets the crew notices of its
+workspace. The bot checks the subscription, workspace and mode again before
+every message.
+
+- `/quiet` holds back `done` and `stale` notices until `/quiet off`. Blocked,
+  decision, dead and wedge notices still arrive.
+- A long notice arrives in several messages.
+- After a network error or a Telegram rate limit the bot waits and tries
+  again. It honors the wait time Telegram asks for.
+- If you block the bot, or Telegram says the chat does not exist, the bot
+  unsubscribes that chat. Send `/subscribe` to turn it on again.
+- Delivered notices are recorded in the workspace, so a restart does not
+  send them again. Subscriptions are not saved: subscribe again after a
+  restart.
+- Logs show the type of a send error, never its text, which can hold the bot
+  token.
 
 ### Adding more allowed users
 

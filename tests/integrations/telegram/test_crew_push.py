@@ -16,6 +16,7 @@ import pytest
 
 from clk_harness.config import Paths
 from clk_harness.integrations.telegram import bot as bot_mod
+from clk_harness.integrations.telegram import crew_push
 from clk_harness.orchestration.crew.digest import get_mode, set_mode
 
 LEAK = "secret-inside-url"
@@ -43,7 +44,7 @@ def wake(n, kind="blocked", message="") -> dict:
 
 
 def make_state(*chats, allow=(1, 2), client=None):
-    state = bot_mod.BotState(client, set(allow), workspace="ws1", activity_log=None, token="t")
+    state = bot_mod.BotState(client, set(allow), workspace="ws1", activity_log=None, token="TEST-TOKEN")
     state.subscribers = set(chats or (1,))
     return state
 
@@ -324,7 +325,7 @@ def test_quiet_still_sends_urgent_notices(ws):
 
 
 def test_receipts_are_kept_for_every_queued_event(ws, monkeypatch):
-    monkeypatch.setattr(bot_mod, "_SEEN_LOG_MAX_LINES", 3, raising=False)
+    monkeypatch.setattr(crew_push, "SEEN_PER_CHAT", 3)
     queue(ws, *[wake(n) for n in range(10)])
     first = Telegram()
     drive(make_state(1, 2), first)
@@ -396,3 +397,105 @@ def test_each_queue_is_read_once_per_poll_off_the_event_loop(ws, monkeypatch):
     drive(make_state(1, 2), Telegram(), polls=3)
     assert len(threads) == 3
     assert threading.main_thread() not in threads
+
+
+# The pusher itself
+
+
+def test_backoff_and_rate_limit_expire_and_a_split_notice_resumes(ws):
+    queue(ws, wake(1, message="x" * 5000))
+    now = [0.0]
+    errors = {2: ConnectionError("down"), 3: RetryAfter("flood")}
+
+    def hook(n, *_):
+        if n in errors:
+            raise errors[n]
+
+    telegram = Telegram(hook)
+    pusher = crew_push.CrewPusher(make_state(1), telegram, clock=lambda: now[0])
+    for seconds, calls in ((0, 2), (1, 2), (3, 3), (3602, 3), (3604, 5), (3700, 5)):
+        now[0] = seconds
+        asyncio.run(pusher.poll())
+        assert telegram.calls == calls, seconds
+    assert len(telegram.sent) == 3, "each part once"
+
+
+def test_the_queue_is_read_incrementally_and_again_after_a_rewrite(ws):
+    workspace = crew_push.Workspace(ws)
+    workspace.read()
+    assert workspace.events == {}
+    queue(ws, wake(1), wake(2))
+    workspace.read()
+    assert list(workspace.events) == ["e1", "e2"]
+    with workspace.queue.open("a", encoding="utf-8") as handle:
+        handle.write('{"id": "e3"')  # half written
+    workspace.read()
+    assert list(workspace.events) == ["e1", "e2"]
+    with workspace.queue.open("a", encoding="utf-8") as handle:
+        handle.write("}\n")
+    workspace.read()
+    assert list(workspace.events) == ["e1", "e2", "e3"]
+    # A drain replaces the file, here with one that is longer than before.
+    workspace.queue.write_text(
+        json.dumps(wake(4, message="y" * 500)) + "\n", encoding="utf-8"
+    )
+    workspace.read()
+    assert list(workspace.events) == ["e4"]
+    workspace.queue.unlink()
+    workspace.read()
+    assert workspace.events == {}
+
+
+def test_old_receipts_are_trimmed_per_chat(ws, monkeypatch):
+    monkeypatch.setattr(crew_push, "SEEN_PER_CHAT", 2)
+    workspace = crew_push.Workspace(ws)
+    for n in range(5):
+        workspace.record(1, f"e{n}")
+    workspace.record(2, "e0")
+    workspace.compact()
+    reloaded = crew_push.Workspace(ws)
+    reloaded.read()
+    assert {chat: list(ids) for chat, ids in reloaded.seen.items()} == {1: ["e3", "e4"], 2: ["e0"]}
+
+
+@pytest.mark.parametrize(
+    "url, local",
+    [
+        ("http://127.0.0.1:8001", True),
+        ("http://localhost:8001", True),
+        ("http://[::1]:8001", True),
+        ("http://0.0.0.0:8001", True),
+        ("http://192.0.2.7:8001", False),
+        ("http://clk-api:8001", False),
+    ],
+)
+def test_which_api_urls_are_this_computer(url, local):
+    assert crew_push.api_is_local(SimpleNamespace(base_url=url)) is local
+
+
+def test_old_push_skips_an_unlisted_chat(ws, monkeypatch):
+    async def events(_path):
+        yield {"event": "error", "message": "x"}
+
+    monkeypatch.setattr(bot_mod, "interesting_events", events)
+    state = make_state(-100, 1)
+    state.activity_log = ws / "activity.jsonl"
+    telegram = Telegram()
+    asyncio.run(bot_mod._push_loop(SimpleNamespace(bot=telegram), state))
+    assert [chat for chat, _ in telegram.sent] == [1]
+
+
+def test_a_failing_poll_does_not_end_the_push_task(ws, monkeypatch):
+    real = crew_push.workspace_root
+    failures = [OSError("name too long")]
+
+    def flaky(workspace):
+        if failures:
+            raise failures.pop()
+        return real(workspace)
+
+    monkeypatch.setattr(crew_push, "workspace_root", flaky)
+    queue(ws, wake(1))
+    telegram = Telegram()
+    drive(make_state(1), telegram)
+    assert len(telegram.sent) == 1
