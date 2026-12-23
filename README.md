@@ -280,8 +280,12 @@ See [Robustness loops](docs/MISSIONS.md#robustness-loops) for the full stack and
 
 ## Acknowledgements
 
-The crew fleet and the overnight loop are ported from
-[firstmate](https://github.com/kunchenguid/firstmate) and
+The crew fleet (the task registry, task shapes, the watcher, the turn-end
+guard, ship modes, the `/ahoy` `/bearings` `/quiet` `/afk` digests, the wedge
+alarm and dispatch profiles) is ported from
+[firstmate](https://github.com/kunchenguid/firstmate), and the hands-off
+overnight loop (the `notes.md` memory, the failure and wait rules,
+`end-state.json` and the exit summary) is ported from
 [gnhf](https://github.com/kunchenguid/gnhf), both MIT licensed, by Kun Chen.
 
 ## License
