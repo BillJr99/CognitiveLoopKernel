@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -387,7 +388,11 @@ class CrewRunner:
             outcome = self._check_slice(task, repaired=True)
             if outcome:
                 return outcome
-        with serial_lock(self.paths, task.id):
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(serial_lock(self.paths, task.id))
+            except BlockingIOError:
+                return "running"
             with operation_lock(self.paths, task.id):
                 if fold_status(self.paths, task.id).get("status") == "CANCELLED":
                     return "cancelled"

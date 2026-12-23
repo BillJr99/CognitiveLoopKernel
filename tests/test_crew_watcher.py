@@ -161,6 +161,8 @@ def test_pr_opened_task_polled_on_tick(tmp_path: Path) -> None:
 
     def runner(argv, cwd=None):
         calls.append(list(argv))
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
         if argv[:3] == ["gh", "pr", "view"]:
             if any(call[2] == "merge" for call in calls):
                 return CommandResult(0, '{"state":"MERGED"}', "")
@@ -310,6 +312,8 @@ def test_merge_queue_waits_for_confirmed_merge(tmp_path: Path, monkeypatch) -> N
     calls = []
 
     def runner(argv, cwd=None):
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
         calls.append(argv[2])
         return CommandResult(0, next(states) if argv[2] == "view" else "queued", "")
 

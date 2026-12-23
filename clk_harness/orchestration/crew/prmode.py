@@ -151,6 +151,13 @@ def open_pr(
     """
     worktree = Path(task.worktree)
     branch = task.branch or f"{policy.branch_prefix}{task.id}"
+    recorded = _recorded_pr_url(paths, task)
+    if recorded:
+        try:
+            _origin_target(paths, recorded, runner)
+        except (ValueError, OSError):
+            return _unverified_pr(recorded)
+        return PrResult(ok=True, degraded=False, url=recorded, reason="already opened")
 
     try:
         probe = runner(["gh", "--version"], cwd=worktree)
@@ -202,12 +209,17 @@ def open_pr(
             degraded=False,
             reason="gh pr create returned no PR url; nothing recorded",
         )
+    # Creation already succeeded. Keep the URL even when an SSH alias prevents verification.
+    _record_pr(paths, task, url, state="open")
     try:
         _pr_target(url, remote.stdout)
     except ValueError:
-        return PrResult(ok=False, degraded=False, reason="PR URL does not match the origin host")
-    _record_pr(paths, task, url, state="open")
+        return _unverified_pr(url)
     return PrResult(ok=True, degraded=False, url=url, reason="opened")
+
+
+def _unverified_pr(url: str) -> PrResult:
+    return PrResult(ok=False, degraded=False, url=url, reason=f"Cannot verify PR host against origin: {url}")
 
 
 def _recorded_pr_url(paths: Paths, task: Any) -> str:
@@ -270,12 +282,16 @@ def _pr_target(url: str, origin: str) -> tuple[str, str, str, str]:
     return host.lower(), owner, repo, number
 
 
-def _inspect_merge(paths: Paths, url: str, runner: Runner) -> tuple[str, Dict[str, Any]]:
-    """Read the recorded PR on its own host. Incomplete replies never mean idle."""
+def _origin_target(paths: Paths, url: str, runner: Runner) -> tuple[str, str, str, str]:
     remote = runner(["git", "remote", "get-url", "origin"], cwd=paths.root)
     if remote.returncode:
         raise ValueError("origin unavailable")
-    host, owner, repo, number = _pr_target(url, remote.stdout)
+    return _pr_target(url, remote.stdout)
+
+
+def _inspect_merge(paths: Paths, url: str, runner: Runner) -> tuple[str, Dict[str, Any]]:
+    """Read the recorded PR on its own host. Incomplete replies never mean idle."""
+    host, owner, repo, number = _origin_target(paths, url, runner)
     query = (
         "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
         "pullRequest(number:$number){id state headRefOid isInMergeQueue autoMergeRequest{enabledAt}}}}"
@@ -425,6 +441,11 @@ def merge_pr(
             return PrResult(ok=True, degraded=False, reason="already merged")
         if not _idle(pr) or _settling_seconds(meta) or pr.get("headRefOid") != status.head_oid:
             return PrResult(ok=False, degraded=False, reason="awaiting merge confirmation")
+    else:
+        try:
+            _origin_target(paths, url, runner)
+        except (ValueError, OSError):
+            return _unverified_pr(url)
     meta["pr_merge_requested"] = status.head_oid
     meta["pr_merge_requested_at"] = time.time()
     save_json(path, meta, raise_on_error=True)
