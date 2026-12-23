@@ -162,7 +162,7 @@ def test_pr_opened_task_polled_on_tick(tmp_path: Path) -> None:
     def runner(argv, cwd=None):
         calls.append(list(argv))
         if argv[:3] == ["gh", "pr", "view"]:
-            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', "")
         if argv[:3] == ["gh", "pr", "merge"]:
             return CommandResult(0, "", "")
         return CommandResult(0, "", "")
@@ -214,3 +214,24 @@ def test_stale_task_still_escalates_the_wedge_ladder(tmp_path: Path) -> None:
     kinds = [w["kind"] for w in _read_wakes(paths)]
     assert "stale" in kinds
     assert "wedge" in kinds
+
+
+def test_cancel_during_poll_prevents_merge(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "pending", title="pending", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(argv[2])
+        if argv[2] == "view":
+            append_status(paths, task.id, "CANCELLED", "cancel during poll")
+        return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', "")
+
+    Watcher(paths, pr_runner=runner, pr_yolo=True)._poll_pr_task(task)
+    assert calls == ["view"]
+    assert fold_status(paths, task.id)["status"] == "CANCELLED"
