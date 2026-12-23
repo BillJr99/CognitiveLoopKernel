@@ -288,3 +288,35 @@ def test_register_crew_task_creates_the_task_once_under_the_slot_lock(tmp_path: 
     assert results == ["overnight-nightly", "overnight-nightly"]
     log = (paths.state / "crew" / "overnight-nightly" / "status.log").read_text(encoding="utf-8")
     assert log.count("CREATED") == 1
+
+
+def test_old_cleanup_cannot_release_replacement_slot(tmp_path: Path) -> None:
+    from clk_harness.orchestration import overnight
+    from clk_harness.orchestration.crew.worktrees import reserve_slot
+
+    paths = Paths(tmp_path)
+    for owner in ("first", "next"):
+        overnight.start_overnight_task(paths, "repeat", owner, "work", None, False, lambda worker: None)
+        if owner == "first":
+            overnight.clear_active_run(paths, "repeat", owner)
+    overnight.release_overnight_crew_task(paths, "repeat", "first")
+    assert not reserve_slot(paths, "another", max_parallel=1)
+    overnight.release_overnight_crew_task(paths, "repeat", "next")
+    assert reserve_slot(paths, "another", max_parallel=1)
+
+
+def test_launch_sees_new_objective_and_checkout_when_name_reused(tmp_path: Path) -> None:
+    from clk_harness.orchestration import overnight
+    from clk_harness.orchestration.crew.state import load_task
+
+    paths = Paths(tmp_path)
+    overnight.start_overnight_task(paths, "repeat", "first", "old", "old-branch", True,
+                                   lambda worker: None, docker=True)
+    overnight.clear_active_run(paths, "repeat", "first")
+
+    def launch(worker: Paths) -> None:
+        task = load_task(worker, "overnight-repeat")
+        assert task is not None
+        assert (task.title, task.branch, task.worktree) == ("new", "new-branch", "")
+
+    overnight.start_overnight_task(paths, "repeat", "next", "new", "new-branch", False, launch)
