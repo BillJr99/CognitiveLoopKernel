@@ -291,3 +291,34 @@ def test_watcher_archives_merged_branch(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(CrewRunner, "_git", lambda self, args: calls.append(args) or "")
     Watcher(paths)._cleanup_pr_worktree(task)
     assert any(args[:3] == ["branch", "-m", "clk/slice"] for args in calls)
+
+
+def test_merge_queue_waits_for_confirmed_merge(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status, task_dir
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "queue", title="queued", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+    states = iter(['{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}',
+                   '{"state":"OPEN","mergeStateStatus":"BLOCKED"}', '{"state":"MERGED"}'])
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(argv[2])
+        return CommandResult(0, next(states) if argv[2] == "view" else "queued", "")
+
+    cleaned = []
+    watcher = Watcher(paths, pr_runner=runner, pr_yolo=True)
+    monkeypatch.setattr(watcher, "_cleanup_pr_worktree", cleaned.append)
+    watcher._poll_pr_task(task)
+    assert fold_status(paths, task.id)["status"] == "PR_WAITING"
+    assert json.loads((task_dir(paths, task.id) / "meta.json").read_text())["pr_state"] == "open"
+    assert not cleaned
+    watcher._poll_pr_task(task)
+    assert calls == ["view", "merge", "view", "view"]
+    assert fold_status(paths, task.id)["status"] == "PR_MERGED"
+    assert cleaned == [task]

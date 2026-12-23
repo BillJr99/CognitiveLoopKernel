@@ -370,3 +370,22 @@ def test_critic_at_cap_prevents_revision(tmp_path, monkeypatch, panel):
     review = wr._debate_loop if panel else wr._refine_loop
     review(workflow, stage, runner.run("engineer", "work"), "", False)
     assert runner.calls == ["engineer", "critic"]
+
+
+def test_idle_workflow_refreshes_spending_before_dispatch(tmp_path, monkeypatch):
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    other = load_budget(paths.root, limits=_huge_limits(max_tokens=100))
+    other.save()
+    runner = FakeRunner()
+    workflow = WorkflowRunner(paths, runner)
+    other.charge(tokens=100)
+    other.save()
+    monkeypatch.setattr(workflow, "_run_once", lambda *a, **kw: pytest.fail("dispatch over shared cap"))
+    monkeypatch.setattr("clk_harness.budget._atomic_write", lambda *a: pytest.fail("idle refresh wrote budget"))
+    assert workflow.run(Workflow(name="w", description="", stages=[
+        WorkflowStage(id="a", agent="engineer", objective="work"),
+    ])) == []
+    assert workflow.budget.used["tokens"] == 100

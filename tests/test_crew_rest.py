@@ -270,3 +270,27 @@ async def test_cannot_cancel_merged_pr(client: AsyncClient) -> None:
     crew_state.append_status(paths, "merged", "PR_MERGED", "")
     response = await client.post(f"/api/workspaces/{wid}/crew/merged/cancel")
     assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_gauntlet_prevents_local_merge(client: AsyncClient, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.runner import CrewRunner
+
+    wid = await _make_workspace(client)
+    paths = _paths(wid)
+    task = crew_state.create_task(paths, "active", title="active", mode="local-only", worktree=str(paths.root))
+    crew_state.append_status(paths, task.id, "RUNNING", "")
+
+    def gauntlet(worktree):
+        assert crew_api.crew_cancel(wid, task.id)["ok"]
+        return []
+
+    calls = []
+    runner = CrewRunner(paths, gauntlet=gauntlet)
+    monkeypatch.setattr(runner, "_worktree_dirty", lambda directory: False)
+    monkeypatch.setattr(runner, "_merge_in_progress", lambda: False)
+    monkeypatch.setattr(runner, "_git", lambda args: calls.append(args) or "")
+    result = runner.merge_task(task)
+    assert not calls
+    assert result == "cancelled"
+    assert crew_state.fold_status(paths, task.id)["status"] == "CANCELLED"
