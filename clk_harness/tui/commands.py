@@ -198,6 +198,56 @@ class Job:
     payload: Any = None
 
 
+def _crew_rows(paths: Paths) -> List[Dict[str, Any]]:
+    """Crew tasks as rows for /crew: id, title, state, backend, branch, pr."""
+    from ..orchestration.crew.state import fold_status, list_tasks, task_dir
+
+    rows: List[Dict[str, Any]] = []
+    for task in list_tasks(paths):
+        folded = fold_status(paths, task.id)
+        pr = ""
+        try:
+            meta = json.loads((task_dir(paths, task.id) / "meta.json").read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                pr = str(meta.get("pr_url") or meta.get("pr") or "")
+        except (OSError, ValueError):
+            pass
+        rows.append(
+            {
+                "id": task.id,
+                "title": task.title,
+                "state": str(folded.get("status") or "CREATED"),
+                "backend": task.backend,
+                "branch": task.branch,
+                "pr": pr,
+            }
+        )
+    return rows
+
+
+def _crew_counts(paths: Paths) -> Tuple[int, int]:
+    """(running, blocked) crew tasks, read from the registry.
+
+    The wake queue holds every undrained event, so it cannot answer "how many
+    tasks are running or blocked"; the registry can.
+    """
+    from ..orchestration.crew.state import STATUS_DEAD, fold_status, list_tasks
+
+    running = 0
+    blocked = 0
+    for task in list_tasks(paths):
+        if task.status == STATUS_DEAD:
+            continue
+        status = str(fold_status(paths, task.id).get("status") or "")
+        if status in ("BLOCKED", "NEEDS_DECISION"):
+            blocked += 1
+        elif status in ("DONE", "MERGED", "FAILED", "DEAD"):
+            continue
+        else:
+            running += 1
+    return (running, blocked)
+
+
 class Worker(threading.Thread):
     daemon = True
 
@@ -233,6 +283,7 @@ class Worker(threading.Thread):
 
     def run(self) -> None:
         while self._alive:
+            self._refresh_crew()
             try:
                 job = self.q.get(timeout=0.25)
             except queue.Empty:
@@ -295,6 +346,16 @@ class Worker(threading.Thread):
             self._do_workspaces(job.payload or {})
         elif job.kind == "gauntlet":
             self._do_gauntlet(str(job.payload or ""))
+        elif job.kind == "ahoy":
+            self._do_ahoy(str(job.payload or ""))
+        elif job.kind == "bearings":
+            self._do_bearings(str(job.payload or ""))
+        elif job.kind == "quiet":
+            self._do_quiet(str(job.payload or ""))
+        elif job.kind == "afk":
+            self._do_afk(str(job.payload or ""))
+        elif job.kind == "crew":
+            self._do_crew(str(job.payload or ""))
         elif job.kind == "slash":
             self._do_slash(str(job.payload or ""))
 
@@ -692,6 +753,111 @@ class Worker(threading.Thread):
             os.environ["CLK_GAUNTLET_PRESET"] = str(block["preset"])
 
         _report("updated —")
+
+    def _refresh_crew(self) -> None:
+        """Update the dashboard Crew line from the crew registry."""
+        try:
+            running, blocked = _crew_counts(self.paths)
+        except Exception:  # noqa: BLE001 - the Crew line is cosmetic
+            return
+        quiet = afk = False
+        try:
+            from ..orchestration.crew.digest import get_mode
+
+            mode = get_mode(self.paths)
+            quiet, afk = mode.quiet, mode.afk
+        except Exception:  # noqa: BLE001
+            pass
+        self.state.set_crew(running, blocked, quiet=quiet, afk=afk)
+
+    def _do_ahoy(self, arg: str) -> None:
+        """`/ahoy` — recap since the operator's last message plus decisions."""
+        from ..orchestration.crew.digest import ahoy
+
+        if (arg or "").strip():
+            self.state.add_log("usage: /ahoy (no arguments)", level="WARN")
+            return
+        try:
+            text = ahoy(self.paths).text
+        except Exception as exc:  # noqa: BLE001
+            log_exception("tui._do_ahoy", exc)
+            self.state.add_log(f"/ahoy failed: {exc}", level="ERROR")
+            return
+        self.state.add_log(text.rstrip("\n"), level="SYS")
+
+    def _do_bearings(self, arg: str) -> None:
+        """`/bearings [file]` — the four-section crew digest, or write it."""
+        from ..orchestration.crew.digest import bearings, write_bearings_file
+
+        token = (arg or "").strip().lower()
+        if token not in ("", "file"):
+            self.state.add_log("usage: /bearings [file]", level="WARN")
+            return
+        try:
+            if token == "file":
+                path = write_bearings_file(self.paths)
+                self.state.add_log(f"bearings written to {path}", level="SYS")
+            else:
+                self.state.add_log(bearings(self.paths).text.rstrip("\n"), level="SYS")
+        except Exception as exc:  # noqa: BLE001
+            log_exception("tui._do_bearings", exc)
+            self.state.add_log(f"/bearings failed: {exc}", level="ERROR")
+
+    def _do_quiet(self, arg: str) -> None:
+        """`/quiet [off]` — suppress routine crew wakes in chat."""
+        from ..orchestration.crew.digest import set_mode
+
+        token = (arg or "").strip().lower()
+        if token not in ("", "on", "off"):
+            self.state.add_log("usage: /quiet [off]", level="WARN")
+            return
+        try:
+            mode = set_mode(self.paths, quiet=token != "off")
+        except Exception as exc:  # noqa: BLE001
+            log_exception("tui._do_quiet", exc)
+            self.state.add_log(f"/quiet failed: {exc}", level="ERROR")
+            return
+        self.state.add_log(
+            f"quiet={'on' if mode.quiet else 'off'} afk={'on' if mode.afk else 'off'}",
+            level="SYS",
+        )
+
+    def _do_afk(self, arg: str) -> None:
+        """`/afk [off]` — route escalations to Telegram/log and auto-ack."""
+        from ..orchestration.crew.digest import set_mode
+
+        token = (arg or "").strip().lower()
+        if token not in ("", "on", "off"):
+            self.state.add_log("usage: /afk [off]", level="WARN")
+            return
+        try:
+            mode = set_mode(self.paths, afk=token != "off")
+        except Exception as exc:  # noqa: BLE001
+            log_exception("tui._do_afk", exc)
+            self.state.add_log(f"/afk failed: {exc}", level="ERROR")
+            return
+        self.state.add_log(
+            f"quiet={'on' if mode.quiet else 'off'} afk={'on' if mode.afk else 'off'}",
+            level="SYS",
+        )
+
+    def _do_crew(self, arg: str) -> None:
+        """`/crew` — list tasks with state, backend, branch and PR."""
+        if (arg or "").strip():
+            self.state.add_log("usage: /crew (no arguments)", level="WARN")
+            return
+        rows = _crew_rows(self.paths)
+        if not rows:
+            self.state.add_log("crew: no tasks", level="SYS")
+            return
+        self.state.add_log(f"crew: {len(rows)} task(s)", level="SYS")
+        for row in rows:
+            pr = f" pr={row['pr']}" if row["pr"] else ""
+            self.state.add_log(
+                f"- {row['id']} {row['title']} [{row['state']}] "
+                f"backend={row['backend']} branch={row['branch']}{pr}",
+                level="SYS",
+            )
 
     def _do_set_provider(self, name: str) -> None:
         try:

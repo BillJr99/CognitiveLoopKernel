@@ -247,3 +247,28 @@ def test_ahoy_recaps_activity_since(tmp_path: Path) -> None:
     assert result.recap == ["- 2026-12-14T00:00:05 action_applied: new"]
     assert "new" in result.text
     assert "old" not in result.text
+
+
+def test_mode_updates_preserve_concurrent_flags(tmp_path: Path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, BrokenBarrierError
+
+    paths = _paths(tmp_path)
+    read = digest.get_mode
+    both_read = Barrier(2)
+
+    def overlapping_read(paths):
+        mode = read(paths)
+        try:
+            both_read.wait(timeout=0.5)
+        except BrokenBarrierError:
+            pass  # A serialized writer cannot join the first read.
+        return mode
+
+    monkeypatch.setattr(digest, "get_mode", overlapping_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        quiet = pool.submit(digest.set_mode, paths, quiet=True)
+        afk = pool.submit(digest.set_mode, paths, afk=True)
+        quiet.result()
+        afk.result()
+    assert read(paths) == digest.Mode(quiet=True, afk=True)

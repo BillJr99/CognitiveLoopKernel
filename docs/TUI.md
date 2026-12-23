@@ -24,6 +24,21 @@ session. The safety nets:
 crossing, ollama pull, and destructive `--clean` action asks `[y/N]`
 every single time. There is no "remember my answer" shortcut - by
 design.
+
+## Crew commands
+
+The parallel crew is visible from the dashboard. The Crew line under the
+title shows the running and blocked crew counts from the crew registry (dead, done,
+merged and failed tasks excluded).
+
+| Command | Effect |
+|---|---|
+| `/ahoy` | Recap the activity since your last message, plus open decisions ordered by impact. |
+| `/bearings [file]` | The four-section crew digest (Fleet, Needs you, Recently done, Next); `file` writes it to `.clk/state/bearings-<date>.md`. |
+| `/quiet [off]` | Suppress routine crew wakes in chat. |
+| `/afk [off]` | Route escalations to Telegram/log and let the watcher auto-ack benign events. |
+| `/crew` | List crew tasks with state, backend, branch and PR. |
+
 ## GitHub integration
 
 `kickoff.sh --setup` offers to wire each kickoff workspace up to a

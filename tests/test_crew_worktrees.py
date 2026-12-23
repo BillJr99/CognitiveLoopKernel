@@ -123,3 +123,13 @@ def test_capgate_extra_release_raises() -> None:
     gate = CapGate(1)
     with pytest.raises(ValueError):
         gate.release()
+
+
+def test_slot_gate_without_fcntl_fails_clearly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without fcntl the slot gate must raise WorktreeError, not AttributeError."""
+    monkeypatch.setattr(worktrees, "fcntl", None)
+    paths = _paths(tmp_path)
+    with pytest.raises(worktrees.WorktreeError):
+        worktrees.reserve_slot(paths, "t1")
+    with pytest.raises(worktrees.WorktreeError):
+        worktrees.release_slot(paths, "t1")

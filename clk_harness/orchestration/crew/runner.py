@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -36,8 +37,20 @@ from .prmode import (
     merge_pr,
     open_pr,
     poll_pr,
+    run_command,
 )
-from .state import META_FILE, append_status, create_task, save_json, task_dir
+from .prmode import Runner as GitRunner
+from .state import (
+    META_FILE,
+    append_status,
+    append_status_if,
+    create_task,
+    fold_status,
+    operation_lock,
+    save_json,
+    serial_lock,
+    task_dir,
+)
 from .watcher import drain_wakes
 from .worktrees import DEFAULT_BRANCH_PREFIX, WorktreeError, wt_dir
 
@@ -158,6 +171,7 @@ class CrewRunner:
         headless: Optional[Callable[[Any], Any]] = None,
         agent_name: str = "engineer",
         clk_cfg: Optional[Dict[str, Any]] = None,
+        git_runner: GitRunner = run_command,
     ) -> None:
         self.paths = paths
         self.agent_runner = agent_runner
@@ -175,6 +189,7 @@ class CrewRunner:
         self.headless = headless
         self.agent_name = agent_name
         self.clk_cfg = clk_cfg
+        self.git_runner = git_runner
 
     def _load_plan(self) -> Optional[Dict[str, Any]]:
         return load_plan(self.paths)
@@ -306,17 +321,27 @@ class CrewRunner:
         )
         return _run_succeeded(agent_runner.run(self.agent_name, task.title))
 
-    def merge_task(self, task: Any) -> Any:
-        """Ship one finished slice: a PR in ``direct-pr`` mode, else the local merge."""
-        with self._lock:
-            if self._worktree_dirty(Path(task.worktree)):
-                append_status(self.paths, task.id, "FAILED", "worktree has uncommitted changes")
+    def _check_slice(self, task: Any, *, repaired: bool = False) -> Optional[str]:
+        """Run checks without blocking cancellation, then publish failures atomically."""
+        worktree = Path(task.worktree)
+        if self._worktree_dirty(worktree):
+            problems = ["worktree has uncommitted changes" + (" after repair" if repaired else "")]
+        else:
+            problems = self.gauntlet(worktree) if self.gauntlet else []
+        with operation_lock(self.paths, task.id):
+            if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                return "cancelled"
+            if problems:
+                append_status(self.paths, task.id, "FAILED", "; ".join(problems))
                 return "failed"
-            if self.gauntlet:
-                problems = self.gauntlet(Path(task.worktree))
-                if problems:
-                    append_status(self.paths, task.id, "FAILED", "; ".join(problems))
-                    return "failed"
+        return None
+
+    def merge_task(self, task: Any) -> Any:
+        """Ship one finished slice via a PR or a local merge."""
+        with self._lock:
+            outcome = self._check_slice(task)
+            if outcome:
+                return outcome
             policy = effective_policy(dict(self.clk_cfg or {}), task)
             if policy.mode == MODE_DIRECT_PR:
                 return self._ship_direct_pr(task, policy)
@@ -326,102 +351,104 @@ class CrewRunner:
         """Push the branch and open a PR; degrade to the local merge when gh or a remote is absent.
 
         Without ``yolo`` the runner opens the PR and returns ``pr-open``, leaving
-        the merge to a later poll. With ``yolo`` it polls once here and merges
-        only when the PR is green, else records ``PR_WAITING``.
+        the merge to a later poll. With ``yolo`` it requests a merge for a green
+        PR and records ``PR_WAITING`` until a poll confirms the merge.
         """
-        result = open_pr(self.paths, task, policy)
+        with operation_lock(self.paths, task.id):
+            if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                return "cancelled"
+            result = open_pr(self.paths, task, policy)
+            if result.degraded:
+                append_status(self.paths, task.id, MARK_PR_DEGRADED, result.reason)
+                logger.warning("crew: %s degrades to local-only: %s", task.id, result.reason)
+                append_status(self.paths, task.id, MARK_PR_SKIPPED, "local merge ran in place of PR")
+            elif not result.ok:
+                append_status(self.paths, task.id, "FAILED", result.reason)
+                logger.warning("crew: %s could not open a PR: %s", task.id, result.reason)
+                return "failed"
+            else:
+                append_status(self.paths, task.id, MARK_PR_OPENED, result.url or result.reason)
+                logger.info("crew: opened PR for %s: %s", task.id, result.url)
+                if not policy.yolo:
+                    return RESULT_PR_OPEN
         if result.degraded:
-            append_status(self.paths, task.id, MARK_PR_DEGRADED, result.reason)
-            logger.warning("crew: %s degrades to local-only: %s", task.id, result.reason)
-            # Say the PR was skipped before the local merge writes MERGED/FAILED, so
-            # the last status line is still the outcome.
-            append_status(
-                self.paths, task.id, MARK_PR_SKIPPED,
-                f"{result.reason}; local merge ran",
-            )
             return self._merge_local(task)
-        if not result.ok:
-            append_status(self.paths, task.id, "FAILED", result.reason)
-            logger.warning("crew: %s could not open a PR: %s", task.id, result.reason)
-            return "failed"
-        append_status(self.paths, task.id, MARK_PR_OPENED, result.url or result.reason)
-        logger.info("crew: opened PR for %s: %s", task.id, result.url)
-        if not policy.yolo:
-            return RESULT_PR_OPEN
-        status = poll_pr(self.paths, task, target=result.url)
-        if _recorded_pr_url(self.paths, task) != result.url:
-            return RESULT_PR_OPEN
-        merged = merge_pr(self.paths, task, status)
-        with _pr_lock(self.paths, task):
+        status = poll_pr(self.paths, task)
+        with operation_lock(self.paths, task.id):
+            current = fold_status(self.paths, task.id).get("status")
+            if current != MARK_PR_OPENED:
+                return str(current).lower()
             if _recorded_pr_url(self.paths, task) != result.url:
                 return RESULT_PR_OPEN
-            if merged.ok:
-                append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
-                self._cleanup_merged_slice(task)
-                return "merged"
-            append_status(self.paths, task.id, "PR_WAITING", merged.reason)
-            logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
-            return "pr-waiting"
+            merged = merge_pr(self.paths, task, status)
+            with _pr_lock(self.paths, task):
+                if _recorded_pr_url(self.paths, task) != result.url:
+                    return RESULT_PR_OPEN
+                if merged.ok:
+                    append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
+                    self._cleanup_merged_slice(task)
+                    return "merged"
+                append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+                logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
+                return "pr-waiting"
 
     def _merge_local(self, task: Any) -> Any:
-        """Merge one finished slice locally; a conflict gets one repair, then the serial fallback."""
-        if self._merge_in_progress():
-            append_status(self.paths, task.id, "FAILED", "merge already in progress")
-            return "failed"
-        try:
-            self._git(["merge", "--no-ff", f"clk/{task.id}", "-m", f"[crew] {task.id}: {task.title}"])
-        except MergeConflict as exc:
-            logger.warning("crew: merge of %s conflicted: %s", task.id, exc)
-            if not self._merge_in_progress():
-                append_status(self.paths, task.id, "FAILED", f"merge error: {exc}")
-                return "failed"
-            conflict = {
-                "files": self._conflicted_files(),
-                "error": str(exc),
-                "branch": f"clk/{task.id}",
-                "worktree": str(task.worktree),
-            }
-            # Leave the main repo clean before a repair or the serial fallback.
-            if not self._abort_merge():
-                append_status(self.paths, task.id, "FAILED", "merge abort failed")
-                return "failed"
-            if self.repair is not None:
-                if self._call_repair(task, conflict):
-                    if self._worktree_dirty(Path(task.worktree)):
-                        append_status(
-                            self.paths, task.id, "FAILED", "worktree has uncommitted changes after repair",
-                        )
+        """Fence each merge attempt separately so cancellation can interrupt repair."""
+        branch = f"clk/{task.id}"
+        for attempt in range(2):
+            with operation_lock(self.paths, task.id):
+                if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                    return "cancelled"
+                if self._merge_in_progress():
+                    append_status(self.paths, task.id, "FAILED", "merge already in progress")
+                    return "failed"
+                try:
+                    self._git(["merge", "--no-ff", branch, "-m", f"[crew] {task.id}: {task.title}"])
+                except MergeConflict as exc:
+                    logger.warning("crew: merge of %s conflicted: %s", task.id, exc)
+                    if not self._merge_in_progress():
+                        append_status(self.paths, task.id, "FAILED", f"merge error: {exc}")
                         return "failed"
-                    if self.gauntlet:
-                        problems = self.gauntlet(Path(task.worktree))
-                        if problems:
-                            append_status(self.paths, task.id, "FAILED", "; ".join(problems))
-                            return "failed"
-                    if self._merge_in_progress():
-                        append_status(self.paths, task.id, "FAILED", "merge already in progress")
+                    conflict = {
+                        "files": self._conflicted_files(),
+                        "error": str(exc),
+                        "branch": branch,
+                        "worktree": str(task.worktree),
+                    }
+                    if not self._abort_merge():
+                        append_status(self.paths, task.id, "FAILED", "merge abort failed")
                         return "failed"
-                    try:
-                        self._git(["merge", "--no-ff", f"clk/{task.id}",
-                                   "-m", f"[crew] {task.id}: {task.title}"])
-                    except MergeConflict as retry_exc:
-                        if not self._merge_in_progress():
-                            append_status(self.paths, task.id, "FAILED", f"merge error: {retry_exc}")
-                            return "failed"
-                        if not self._abort_merge():
-                            append_status(self.paths, task.id, "FAILED", "merge abort failed")
-                            return "failed"
-                    else:
-                        append_status(self.paths, task.id, "MERGED", task.title)
-                        self._cleanup_merged_slice(task)
-                        return "merged"
-            if self.serial is not None:
+                else:
+                    append_status(self.paths, task.id, "MERGED", task.title)
+                    self._cleanup_merged_slice(task)
+                    return "merged"
+            if attempt or self.repair is None or not self._call_repair(task, conflict):
+                break
+            if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                return "cancelled"
+            outcome = self._check_slice(task, repaired=True)
+            if outcome:
+                return outcome
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(serial_lock(self.paths, task.id))
+            except BlockingIOError:
+                return "running"
+            with operation_lock(self.paths, task.id):
+                if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                    return "cancelled"
+                if self.serial is None:
+                    append_status(self.paths, task.id, "CONFLICT", "merge conflict")
+                    return "failed"
                 append_status(self.paths, task.id, "SERIAL", "conflict fell back to serial")
-                return self.serial(task)
-            append_status(self.paths, task.id, "CONFLICT", "merge conflict")
-            return "failed"
-        append_status(self.paths, task.id, "MERGED", task.title)
-        self._cleanup_merged_slice(task)
-        return "merged"
+            try:
+                result = self.serial(task)
+            except Exception:
+                append_status_if(self.paths, task.id, "FAILED", "serial fallback failed", "SERIAL")
+                raise
+            final = "DONE" if _run_succeeded(result) else "FAILED"
+            append_status_if(self.paths, task.id, final, "serial fallback finished", "SERIAL")
+            return result
 
     def _branch_exists(self, branch: str) -> bool:
         try:
@@ -494,7 +521,7 @@ class CrewRunner:
 
     def _cleanup_merged_slice(self, task: Any) -> None:
         """Detach a clean merged slice's worktree (non-forced) and archive its branch."""
-        directory = wt_dir(self.paths, task.id)
+        directory = Path(task.worktree) if task.worktree else wt_dir(self.paths, task.id)
         if directory.exists():
             try:
                 self._git(["worktree", "remove", str(directory)])
@@ -545,9 +572,7 @@ class CrewRunner:
 
     def _git(self, args: List[str]) -> str:
         try:
-            result = subprocess.run(
-                ["git", *args], cwd=str(self.paths.root), capture_output=True, text=True,
-            )
+            result = self.git_runner(["git", *args], cwd=self.paths.root)
         except OSError as exc:
             raise MergeConflict(str(exc)) from exc
         if result.returncode != 0:

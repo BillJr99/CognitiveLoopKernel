@@ -163,8 +163,12 @@ def test_pr_opened_task_polled_on_tick(tmp_path: Path) -> None:
 
     def runner(argv, cwd=None):
         calls.append(list(argv))
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
         if argv[:3] == ["gh", "pr", "view"]:
-            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+            if any(call[2] == "merge" for call in calls):
+                return CommandResult(0, '{"state":"MERGED"}', "")
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', "")
         if argv[:3] == ["gh", "pr", "merge"]:
             return CommandResult(0, "", "")
         return CommandResult(0, "", "")
@@ -217,11 +221,16 @@ def test_watcher_persists_effective_policy_across_pending_to_clean(tmp_path: Pat
     views = {"n": 0}
 
     def runner(argv, cwd=None):
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
         args = list(argv)
         if args[:3] == ["gh", "pr", "view"]:
             views["n"] += 1
+            if views["n"] == 3:
+                return CommandResult(0, '{"state":"MERGED"}', "")
             merge_state = "BLOCKED" if views["n"] == 1 else "CLEAN"
-            return CommandResult(0, json.dumps({"state": "OPEN", "mergeStateStatus": merge_state}), "")
+            payload = {"state": "OPEN", "mergeStateStatus": merge_state, "headRefOid": "abc"}
+            return CommandResult(0, json.dumps(payload), "")
         if args[:3] == ["gh", "pr", "merge"]:
             return CommandResult(0, "", "")
         return CommandResult(0, "", "")
@@ -286,10 +295,14 @@ def test_watcher_cleanup_uses_injected_runner(tmp_path: Path) -> None:
     calls = []
 
     def runner(argv, cwd=None):
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
         args = list(argv)
         calls.append(args)
         if args[:3] == ["gh", "pr", "view"]:
-            return CommandResult(0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN"}), "")
+            if any(call[:3] == ["gh", "pr", "merge"] for call in calls):
+                return CommandResult(0, '{"state":"MERGED"}', "")
+            return CommandResult(0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN", "headRefOid": "abc"}), "")
         if args[:3] == ["gh", "pr", "merge"]:
             return CommandResult(0, "", "")
         if args[:2] == ["git", "worktree"]:
@@ -317,9 +330,11 @@ def test_crew_block_policy_governs_a_task_without_its_own_mode(tmp_path: Path) -
     calls = []
 
     def runner(argv, cwd=None):
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
         calls.append(list(argv))
         if argv[:3] == ["gh", "pr", "view"]:
-            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', "")
         return CommandResult(0, "", "")
 
     watcher = Watcher(
@@ -335,8 +350,8 @@ def test_crew_block_policy_governs_a_task_without_its_own_mode(tmp_path: Path) -
     assert any(cmd[:3] == ["gh", "pr", "merge"] for cmd in calls)
 
 
-def test_manual_pr_is_polled_once(tmp_path: Path) -> None:
-    """A non-yolo PR is reported once; later ticks do not run gh again."""
+def test_manual_pr_is_reported_once(tmp_path: Path) -> None:
+    """A manual PR stays under observation with one report."""
     from clk_harness.orchestration.crew.prmode import CommandResult
     from clk_harness.orchestration.crew.state import append_status
 
@@ -362,9 +377,9 @@ def test_manual_pr_is_polled_once(tmp_path: Path) -> None:
     watcher.tick()
 
     views = [cmd for cmd in calls if cmd[:3] == ["gh", "pr", "view"]]
-    assert len(views) == 1
+    assert len(views) == 2
     log = (paths.state / "crew" / "manual" / "status.log").read_text(encoding="utf-8")
-    assert "PR_POLLED" in log
+    assert log.count("PR_POLLED") == 1
     assert "PR_MERGED" not in log
 
 
@@ -526,7 +541,7 @@ def test_watcher_retries_a_failed_poll_and_keeps_the_manual_report(tmp_path: Pat
     watcher.tick()
     assert views["n"] == 2
     log = (paths.state / "crew" / "t1" / "status.log").read_text(encoding="utf-8")
-    assert "PR_POLLED" in log
+    assert log.count("PR_POLLED") == 1
     assert "state=OPEN merge_state=CLEAN" in log
 
 
@@ -635,23 +650,25 @@ def test_replacement_during_merge_keeps_its_status_and_worktree(tmp_path: Path) 
     wt.mkdir()
     task = create_task(paths, "swap", title="swap", shape="ship", mode="direct-pr+yolo",
                        branch="clk/swap", worktree=str(wt))
-    record(paths, task, "7", pr_yolo=True)
-    append_status(paths, task.id, "PR_OPENED", "7")
+    record(paths, task, "https://github.com/acme/repo/pull/7", pr_yolo=True)
+    append_status(paths, task.id, "PR_OPENED", "https://github.com/acme/repo/pull/7")
     calls = []
 
     def runner(argv, cwd=None):
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
         calls.append(argv)
         if argv[:3] == ["gh", "pr", "view"]:
-            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN"}', "")
-        if argv[:4] == ["gh", "pr", "merge", "7"]:
-            record(paths, task, "9", pr_yolo=False)
-            append_status(paths, task.id, "PR_OPENED", "9")
+            return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', "")
+        if argv[:4] == ["gh", "pr", "merge", "https://github.com/acme/repo/pull/7"]:
+            record(paths, task, "https://github.com/acme/repo/pull/9", pr_yolo=False)
+            append_status(paths, task.id, "PR_OPENED", "https://github.com/acme/repo/pull/9")
         return CommandResult(0, "", "")
 
     _pr_watcher(paths, runner).tick()
     directory = paths.state / "crew" / task.id
     meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
-    assert (meta["pr_url"], meta["pr_state"], meta["pr_yolo"]) == ("9", "open", False)
+    assert (meta["pr_url"], meta["pr_state"], meta["pr_yolo"]) == ("https://github.com/acme/repo/pull/9", "open", False)
     assert [cmd[2] for cmd in calls] == ["view", "merge"]
     log = (directory / "status.log").read_text(encoding="utf-8")
     assert log.count("PR_OPENED") == 2
@@ -667,7 +684,7 @@ def test_manual_view_retries_incomplete_or_invalid_state(tmp_path: Path) -> None
                 branch="clk/retry", worktree=str(tmp_path))
     _record_pr(paths, "retry", "7", pr_yolo=False)
     append_status(paths, "retry", "PR_OPENED", "7")
-    replies = iter(['{}', '{"state":"UNKNOWN"}', '{"state":"OPEN","mergeStateStatus":"CLEAN"}'])
+    replies = iter(['{}', '{"state":"UNKNOWN"}', '{"state":"OPEN","mergeStateStatus":"CLEAN"}', '{"state":"CLOSED"}'])
     calls = []
 
     def runner(argv, cwd=None):
@@ -678,7 +695,8 @@ def test_manual_view_retries_incomplete_or_invalid_state(tmp_path: Path) -> None
     for _ in range(4):
         watcher.tick()
     log = (paths.state / "crew" / "retry" / "status.log").read_text(encoding="utf-8")
-    assert calls == ["view"] * 3
+    assert calls == ["view"] * 4
+    assert "PR_CLOSED" in log
     assert log.count("PR_POLLED") == 1
     assert "state=OPEN merge_state=CLEAN" in log
 
@@ -721,3 +739,113 @@ def test_stale_task_still_escalates_the_wedge_ladder(tmp_path: Path) -> None:
     kinds = [w["kind"] for w in _read_wakes(paths)]
     assert "stale" in kinds
     assert "wedge" in kinds
+
+
+def test_cancel_during_poll_prevents_merge(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "pending", title="pending", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+    calls = []
+
+    def runner(argv, cwd=None):
+        calls.append(argv[2])
+        if argv[2] == "view":
+            append_status(paths, task.id, "CANCELLED", "cancel during poll")
+        return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', "")
+
+    Watcher(paths, pr_runner=runner, pr_yolo=True)._poll_pr_task(task)
+    assert calls == ["view"]
+    assert fold_status(paths, task.id)["status"] == "CANCELLED"
+
+
+def test_replaced_pr_stays_pending(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "pending", title="pending", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+
+    def runner(argv, cwd=None):
+        _record_pr(paths, task, "https://github.com/acme/repo/pull/8")
+        return CommandResult(0, '{"state":"MERGED"}', "")
+
+    cleaned = []
+    watcher = Watcher(paths, pr_runner=runner)
+    monkeypatch.setattr(watcher, "_cleanup_pr_worktree", cleaned.append)
+    watcher._poll_pr_task(task)
+    assert not cleaned
+    assert fold_status(paths, task.id)["status"] == "PR_OPENED"
+
+
+def test_manual_pr_recovers_and_observes_close(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "pending", title="pending", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+    replies = iter([CommandResult(1, "", "offline"),
+                    CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', ""),
+                    CommandResult(0, '{"state":"CLOSED"}', "")])
+
+    def runner(argv, cwd=None):
+        assert argv[2] == "view"
+        return next(replies)
+
+    watcher = Watcher(paths, pr_runner=runner)
+    for _ in range(4):
+        watcher._poll_pr_task(task)
+    assert fold_status(paths, task.id)["status"] == "PR_CLOSED"
+
+
+def test_watcher_archives_merged_branch(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.runner import CrewRunner
+    from clk_harness.orchestration.crew.worktrees import wt_dir
+
+    paths = Paths(tmp_path)
+    directory = wt_dir(paths, "slice")
+    task = create_task(paths, "slice", title="slice", branch="clk/slice", worktree=str(directory))
+    calls = []
+    monkeypatch.setattr(CrewRunner, "_git", lambda self, args: calls.append(args) or "")
+    Watcher(paths)._cleanup_pr_worktree(task)
+    assert any(args[:3] == ["branch", "-m", "clk/slice"] for args in calls)
+
+
+def test_merge_queue_waits_for_confirmed_merge(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    from clk_harness.orchestration.crew.prmode import CommandResult, _record_pr
+    from clk_harness.orchestration.crew.state import append_status, fold_status, task_dir
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "queue", title="queued", worktree=str(tmp_path))
+    _record_pr(paths, task, "https://github.com/acme/repo/pull/7")
+    append_status(paths, task.id, "PR_OPENED", "")
+    states = iter(['{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}',
+                   '{"state":"OPEN","mergeStateStatus":"BLOCKED"}', '{"state":"MERGED"}'])
+    calls = []
+
+    def runner(argv, cwd=None):
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "https://github.com/acme/repo.git", "")
+        calls.append(argv[2])
+        return CommandResult(0, next(states) if argv[2] == "view" else "queued", "")
+
+    cleaned = []
+    watcher = Watcher(paths, pr_runner=runner, pr_yolo=True)
+    monkeypatch.setattr(watcher, "_cleanup_pr_worktree", cleaned.append)
+    watcher._poll_pr_task(task)
+    assert fold_status(paths, task.id)["status"] == "PR_WAITING"
+    assert json.loads((task_dir(paths, task.id) / "meta.json").read_text())["pr_state"] == "open"
+    assert not cleaned
+    watcher._poll_pr_task(task)
+    assert calls == ["view", "merge", "view", "view"]
+    assert fold_status(paths, task.id)["status"] == "PR_MERGED"
+    assert cleaned == [task]

@@ -226,7 +226,8 @@ class TuiApp:
             return
         stdscr.erase()
         self._draw_title(stdscr, w)
-        grid_bottom = self._draw_agent_grid(stdscr, top=1, height=h, width=w)
+        self._draw_crew_line(stdscr, w)
+        grid_bottom = self._draw_agent_grid(stdscr, top=2, height=h - 1, width=w)
         idea_bottom = self._draw_idea(stdscr, top=grid_bottom + 1, width=w)
         # Compute how many rows the input field needs right now.
         with self.state.lock:
@@ -374,6 +375,25 @@ class TuiApp:
         self._safe_addstr(
             stdscr, 0, 0, title.ljust(width - 1)[: width - 1], width,
             curses.color_pair(self.COLOR_TITLE) | curses.A_BOLD,
+        )
+
+    def _draw_crew_line(self, stdscr, width: int) -> None:
+        """One line under the title: crew task counts and mode flags."""
+        with self.state.lock:
+            running = self.state.crew_running
+            blocked = self.state.crew_blocked
+            quiet = self.state.crew_quiet
+            afk = self.state.crew_afk
+        flags = ""
+        if quiet:
+            flags += " quiet"
+        if afk:
+            flags += " afk"
+        text = f" Crew: {running} running / {blocked} blocked{flags} "
+        self._fill(stdscr, 1, 0, width, " ", curses.color_pair(self.COLOR_LOG_SYS))
+        self._safe_addstr(
+            stdscr, 1, 0, text.ljust(width - 1)[: width - 1], width,
+            curses.color_pair(self.COLOR_LOG_SYS),
         )
 
     def _draw_agent_grid(self, stdscr, *, top: int, height: int, width: int) -> int:
@@ -723,6 +743,11 @@ class TuiApp:
         ("/overnight <objective>|stop|status", "Run, stop, or inspect an overnight loop."),
         ("/stop",                   "Stop the active loop after the current cycle."),
         ("/gauntlet on|off|PRESET",  "Toggle the gauntlet loop (preset: quick|standard|rigorous)."),
+        ("/ahoy",                   "Recap since your last message plus open decisions."),
+        ("/bearings [file]",        "Four-section crew digest; 'file' writes it to state."),
+        ("/quiet [off]",            "Suppress routine crew wakes in chat."),
+        ("/afk [off]",              "Route escalations to Telegram/log while away."),
+        ("/crew",                   "List crew tasks: state, backend, branch, PR."),
         ("/abort",                  "Hard-kill the running provider subprocess."),
         ("",                        ""),
         ("/provider <name>",        "Switch the active provider."),
@@ -942,6 +967,21 @@ class TuiApp:
                 return True
             if cmd == "gauntlet":
                 self.worker.submit(Job("gauntlet", args[0] if args else ""))
+                return True
+            if cmd == "ahoy":
+                self.worker.submit(Job("ahoy", " ".join(args)))
+                return True
+            if cmd == "bearings":
+                self.worker.submit(Job("bearings", " ".join(args)))
+                return True
+            if cmd == "quiet":
+                self.worker.submit(Job("quiet", " ".join(args)))
+                return True
+            if cmd == "afk":
+                self.worker.submit(Job("afk", " ".join(args)))
+                return True
+            if cmd == "crew":
+                self.worker.submit(Job("crew", " ".join(args)))
                 return True
             if cmd == "cast":
                 self.worker.submit(Job("cast"))

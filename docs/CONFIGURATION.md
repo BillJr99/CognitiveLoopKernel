@@ -181,19 +181,51 @@ In `direct-pr` mode a finished slice is pushed (`git push -u origin <branch>`)
 and a PR is opened with `gh pr create`. The title and body come from the task,
 or from `PR_TITLE.md` and `PR_BODY.md` in the task folder when `pr=manual`. The
 PR url is recorded as `pr_url` in the task's `meta.json`, and the status log
-gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). With `+yolo` the runner
-polls `gh pr view --json state,mergeStateStatus` and merges through
-`gh pr merge --merge` once the state is `OPEN` and the merge status is `CLEAN`,
-recording `PR_MERGED`; until then it reports `PR_WAITING` once and leaves the PR
-alone (the watcher keeps polling it). A PR that is `CLOSED` is terminal and
-records `PR_LOST`. Without `yolo` it opens the PR and stops at `pr-open`. A
-missing `gh` binary, a repo with no `origin` remote, or a `gh pr create` that
-fails after the push degrades to the normal local merge with a `PR_DEGRADED`
-line, so the slice still lands on the machine.
+gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). Only a missing
+`gh` binary or an absent `origin` permits a local merge. A rejected push or
+failed PR creation stops the operation and records the failure.
 
-The watcher retries a view if GitHub omits the PR state or returns an unknown
-state. If the task switches to another PR while a merge runs, the old result
-leaves the new PR’s status and worktree intact.
+The watcher retries incomplete views and checks open PRs until it sees a
+merge or closure. A replacement PR keeps its own status and worktree.
+The watcher reports a manual PR once and continues checking for closure. Without
+`+yolo`, you merge the PR yourself. With `+yolo`, the runner and watcher
+read `state,mergeStateStatus,headRefOid` together. For an open, clean PR,
+`gh pr merge --merge --match-head-commit` pins the merge to that commit.
+If the head changes, the watcher checks again before another attempt.
+A successful cancellation prevents a pending poll from merging the PR.
+A queued merge stays pending until the recorded PR reports `MERGED`.
+When you cancel a task with a recorded PR, the crew checks GitHub even if
+the task predates merge tracking. It removes a queued PR or disables
+auto-merge, then checks GitHub again. Cancellation succeeds if the PR
+closed without merging or is open with neither option active. If GitHub
+already merged the PR, the task becomes `PR_MERGED`. If the crew cannot
+verify the result, the console warns that GitHub may still merge the PR.
+
+The crew records each merge attempt before sending it. A failed reply
+leaves that record in place. For ten seconds an empty queue can mean the
+request is still in flight. The console tells you how long to wait before
+you cancel again. The crew also waits before retrying an idle PR and
+verifies its head first. A missing, invalid or future timestamp does not
+extend the wait.
+
+The crew records the PR URL even if its host differs from the repository's
+origin, for example when you use an SSH alias. In that case the error
+includes the URL so you can inspect or close the PR. A retry reuses the
+recorded URL without pushing or creating another PR. The hosts must match
+before the crew can request a merge or withdraw it.
+It sends queue and auto-merge requests to that same host, including on
+GitHub Enterprise.
+
+You can cancel during local checks or conflict repair. Once serial fallback
+starts, the engineer works on the main tree and the console refuses cancellation.
+The runner holds a file lock until the callback finishes. A second runner
+that finds the lock busy returns `running` without repeating the callback.
+If the process
+exits early, the next watcher startup marks the interrupted task as failed.
+You can cancel that task or retry after inspecting the main tree for partial
+edits. A second watcher leaves a running callback alone.
+After a verified merge, the watcher removes the clean worktree and
+archives the branch so another plan can reuse the slice ID.
 
 ## Prompt startup
 

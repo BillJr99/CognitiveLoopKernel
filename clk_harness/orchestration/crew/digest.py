@@ -34,6 +34,7 @@ from .state import (
     STATUS_OPEN,
     CrewTask,
     crew_dir,
+    crew_file_lock,
     fold_status,
     list_tasks,
     task_dir,
@@ -111,12 +112,13 @@ def set_mode(
     afk: Optional[bool] = None,
 ) -> Mode:
     """Persist quiet/afk. Only the flags given change; the rest are kept."""
-    mode = get_mode(paths)
-    if quiet is not None:
-        mode.quiet = bool(quiet)
-    if afk is not None:
-        mode.afk = bool(afk)
-    save_json(mode_path(paths), mode.to_dict(), backup=False)
+    with crew_file_lock(mode_path(paths).with_suffix(".lock")):
+        mode = get_mode(paths)
+        if quiet is not None:
+            mode.quiet = bool(quiet)
+        if afk is not None:
+            mode.afk = bool(afk)
+        save_json(mode_path(paths), mode.to_dict(), backup=False)
     logger.info("crew: mode quiet=%s afk=%s", mode.quiet, mode.afk)
     return mode
 

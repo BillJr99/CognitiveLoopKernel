@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -46,14 +49,18 @@ class BudgetError(RuntimeError):
 
 def _atomic_write(path: Path, text: str) -> None:
     """Write through a sibling temp file so a crash cannot tear the store."""
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        import os
-
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False,
+    )
+    tmp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def budget_path(root: Path) -> Path:
@@ -97,6 +104,7 @@ class Budget:
     #: False when the saved file is unreadable: keep the caps for this run
     #: but never overwrite the corrupt state.
     persist: bool = True
+    _saved_used: Optional[Dict[str, float]] = field(default=None, repr=False, compare=False)
 
     @classmethod
     def create(
@@ -130,7 +138,9 @@ class Budget:
         """
         path = budget_path(root)
         if not path.is_file():
-            return cls.create(root, config=config, limits=limits)
+            budget = cls.create(root, config=config, limits=limits)
+            budget._saved_used = budget.used.copy()
+            return budget
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except ValueError as exc:
@@ -142,7 +152,10 @@ class Budget:
         saved_limits = _budget_values(f"{path}: limits", data.get("limits", {}), DEFAULT_LIMITS)
         used = _budget_values(f"{path}: used", data.get("used", {}), dict.fromkeys(_USED_KEYS, 0.0))
         started_at = str(data.get("started_at") or _now())
-        return cls(limits=saved_limits, used=used, started_at=started_at, root=Path(root))
+        return cls(
+            limits=saved_limits, used=used, started_at=started_at, root=Path(root),
+            _saved_used=used.copy(),
+        )
 
     def charge(self, *, iterations: float = 0, usd: float = 0.0, tokens: float = 0) -> None:
         """Add one iteration's spend. Negative deltas are clamped to zero."""
@@ -175,17 +188,45 @@ class Budget:
         return None
 
     def save(self, root: Optional[Path] = None) -> Path:
-        target = budget_path(root or self.root or Path.cwd())
+        return self._sync(root, write=True)
+
+    def refresh(self) -> None:
+        """Read shared spending under the save lock without publishing local charges."""
+        self._sync(self.root, write=False)
+
+    def _sync(self, root: Optional[Path], *, write: bool) -> Path:
+        root = root or self.root or Path.cwd()
+        target = budget_path(root)
         if not self.persist:
             logger.debug("budget: saved state unreadable; not overwriting it")
             return target
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "limits": self.limits,
-            "used": self.used,
-            "started_at": self.started_at,
-        }
-        _atomic_write(target, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        # Lock the stable sibling because replacing the JSON changes its inode.
+        with target.with_suffix(".lock").open("a+b") as lock:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            used = self.used.copy()
+            if self._saved_used is not None and target.is_file():
+                current = Budget.load(root)
+                for key in _USED_KEYS:
+                    used[key] = current.used[key] + (used[key] - self._saved_used[key])
+                self.started_at = current.started_at
+                self.limits = current.limits
+                if not write:
+                    self._saved_used = current.used
+                    self.used.update(used)
+            if not write:
+                return target
+            payload = {"limits": self.limits, "used": used, "started_at": self.started_at}
+            _atomic_write(target, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            self.used.update(used)
+            self._saved_used = used
         return target
 
 

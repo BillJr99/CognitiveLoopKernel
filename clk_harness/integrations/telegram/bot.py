@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -25,9 +26,20 @@ import time
 from pathlib import Path
 from typing import Any, Optional, Set
 
+from ...config import Paths
 from .auth import is_allowed, load_allowlist
 from .clk_client import CLKClient, default_base_url
-from .formatters import TELEGRAM_MAX, chunk, code_block, format_overnight_summary, redact_token, tail
+from .crew_push import CrewPusher, api_is_local, note_rate_limit, workspace_root
+from .formatters import (
+    TELEGRAM_MAX,
+    chunk,
+    code_block,
+    format_bearings,
+    format_overnight_summary,
+    redact_token,
+    safe_error,
+    tail,
+)
 from .streamer import Coalescer, format_event, interesting_events
 
 log = logging.getLogger("clk.telegram")
@@ -63,6 +75,11 @@ CLK Telegram bot commands:
   /idea <text>          - capture an idea
   /cancel [task_id]     - cancel a running task (latest if omitted)
   /tail [N]             - last N activity-log events (default 20)
+  /ahoy                 - crew recap since your last message plus open decisions
+  /bearings [file]      - four-section crew digest (Fleet / Needs you / Recently done / Next)
+  /quiet [off]          - suppress routine crew wakes in chat
+  /afk [off]            - route escalations to Telegram/log while away
+  /crew                 - list crew tasks: state, backend, branch, PR
   /subscribe            - start receiving live event pushes here
   /unsubscribe          - stop pushes
   /workspace <id>       - set default workspace for this chat
@@ -91,6 +108,7 @@ class BotState:
         self.activity_log = activity_log
         self.token = token
         self.subscribers: Set[int] = set()
+        self.rate_limited_until = 0.0  # time.monotonic(); shared by both senders
         self.chat_workspace: dict[int, str] = {}
         self.last_task_id: Optional[str] = None
 
@@ -118,6 +136,30 @@ def _user_id(update) -> Optional[int]:
     if update is None or update.effective_user is None:
         return None
     return update.effective_user.id
+
+
+def _is_private(update, state: BotState) -> bool:
+    """True in an allowed user's private chat (its ID is the user's ID)."""
+    chat = update.effective_chat
+    return chat.type == "private" and chat.id in state.allowlist
+
+
+async def _crew_command_paths(update, state: BotState) -> Optional[Paths]:
+    """Paths for a crew command, or ``None`` after saying why it is refused."""
+    if not _is_private(update, state):
+        refusal = "Crew commands only work in a private chat with an allowed user."
+    elif not api_is_local(state.client):
+        refusal = (
+            "Crew commands read files on this computer, but the CLK API is on "
+            "another one, so they are off."
+        )
+    else:
+        root = workspace_root(state.workspace_for(update.effective_chat.id))
+        if root is not None:
+            return Paths(root=root)
+        refusal = "No workspace set. Use /workspace <id>."
+    await _reply(update, refusal, token=state.token)
+    return None
 
 
 async def _watch_overnight_completion(
@@ -160,7 +202,7 @@ async def _watch_overnight_completion(
             r.raise_for_status()
             data = r.json()
         except Exception as exc:  # a transient API error is not the end of the run
-            log.warning("overnight completion watch for %s failed: %s", run_name, exc)
+            log.warning("overnight completion watch for %s failed: %s", run_name, safe_error(exc))
             continue
         end_state = data.get("end_state")
         if isinstance(end_state, dict) and end_state.get("run_id") == run_id:
@@ -171,7 +213,7 @@ async def _watch_overnight_completion(
                 log.warning(
                     "overnight completion notice to chat %s failed: %s",
                     getattr(chat, "id", "?"),
-                    exc,
+                    safe_error(exc),
                 )
             return
 
@@ -350,8 +392,96 @@ async def cmd_tail(update, context) -> None:  # pragma: no cover
     await _reply(update, text, token=state.token)
 
 
+async def cmd_ahoy(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = await _crew_command_paths(update, state)
+    if paths is None:
+        return
+    from ...orchestration.crew.digest import ahoy
+
+    recap = await asyncio.to_thread(ahoy, paths)
+    await _reply(update, code_block(recap.text.rstrip()), token=state.token)
+
+
+async def cmd_bearings(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = await _crew_command_paths(update, state)
+    if paths is None:
+        return
+    from ...orchestration.crew.digest import bearings, write_bearings_file
+
+    arg = context.args[0] if context.args else ""
+    if arg == "file":
+        path = await asyncio.to_thread(write_bearings_file, paths)
+        await _reply(update, f"Bearings written to `{path}`.", token=state.token)
+    elif arg:
+        await _reply(update, "Usage: /bearings [file]", token=state.token)
+    else:
+        text = format_bearings(await asyncio.to_thread(bearings, paths), token=state.token)
+        await _reply(update, text, token=state.token)
+
+
+async def cmd_quiet(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = await _crew_command_paths(update, state)
+    if paths is None:
+        return
+    from ...orchestration.crew.digest import set_mode
+
+    arg = (context.args[0] if context.args else "").lower()
+    if arg not in ("", "on", "off"):
+        await _reply(update, "Usage: /quiet [off]", token=state.token)
+        return
+    mode = await asyncio.to_thread(set_mode, paths, quiet=arg != "off")
+    await _reply(update, f"quiet={'on' if mode.quiet else 'off'}", token=state.token)
+
+
+async def cmd_afk(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = await _crew_command_paths(update, state)
+    if paths is None:
+        return
+    from ...orchestration.crew.digest import set_mode
+
+    arg = (context.args[0] if context.args else "").lower()
+    if arg not in ("", "on", "off"):
+        await _reply(update, "Usage: /afk [off]", token=state.token)
+        return
+    mode = await asyncio.to_thread(set_mode, paths, afk=arg != "off")
+    await _reply(update, f"afk={'on' if mode.afk else 'off'}", token=state.token)
+
+
+async def cmd_crew(update, context) -> None:  # pragma: no cover
+    state = _state(context)
+    paths = await _crew_command_paths(update, state)
+    if paths is None:
+        return
+    from ...orchestration.crew.digest import bearings
+
+    def read_fleet():
+        return [(e, _crew_pr(paths, str(e["id"]))) for e in bearings(paths).fleet]
+
+    fleet = await asyncio.to_thread(read_fleet)
+    if not fleet:
+        await _reply(update, "crew: no tasks", token=state.token)
+        return
+    lines = [f"crew: {len(fleet)} task(s)"]
+    for entry, pr in fleet:
+        suffix = f" pr={pr}" if pr else ""
+        lines.append(
+            f"- {entry['id']} {entry['title']} [{entry['status']}] "
+            f"backend={entry['backend']} branch={entry['branch']}{suffix}"
+        )
+    await _reply(update, code_block("\n".join(lines)), token=state.token)
+
+
 async def cmd_subscribe(update, context) -> None:  # pragma: no cover
     state = _state(context)
+    if not _is_private(update, state):
+        await _reply(
+            update, "Live pushes only go to a private chat with an allowed user.", token=state.token
+        )
+        return
     state.subscribers.add(update.effective_chat.id)
     await _reply(update, "Subscribed to live event pushes.", token=state.token)
 
@@ -409,10 +539,40 @@ async def _push_loop(application, state: BotState) -> None:  # pragma: no cover
             continue
         body = redact_token(msg, state.token)
         for chat_id in list(state.subscribers):
-            try:
-                await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
-            except Exception as exc:
-                log.warning("send_message to %s failed: %s", chat_id, exc)
+            # A rate limit holds this notice, and the log is read no further.
+            while chat_id in state.subscribers and chat_id in state.allowlist:
+                wait = state.rate_limited_until - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                    continue
+                try:
+                    await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
+                except Exception as exc:
+                    log.warning("send_message to %s failed: %s", chat_id, safe_error(exc))
+                    if note_rate_limit(state, exc, time.monotonic()):
+                        continue
+                break
+
+
+async def _push_crew_wakes(application, state: BotState) -> None:
+    """Push crew wake notices until cancelled."""
+    await CrewPusher(state, application.bot).run()
+
+
+def _log_when_stopped(task: "asyncio.Task", name: str) -> None:
+    """Say in the log when a background task ends other than by cancel."""
+
+    def done(finished: "asyncio.Task") -> None:
+        if finished.cancelled():
+            return
+        exc = finished.exception()
+        log.error("%s stopped: %s", name, safe_error(exc) if exc else "returned")
+
+    task.add_done_callback(done)
+
+
+async def _on_error(_update, context) -> None:  # pragma: no cover - PTB callback
+    log.warning("update handling failed: %s", safe_error(context.error))
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +589,19 @@ def _activity_log_path(workspace: Optional[str]) -> Optional[Path]:
         candidate = workspaces_dir / workspace / ".clk" / "logs" / "activity.jsonl"
         return candidate
     return None
+
+
+def _crew_pr(paths: Paths, task_id: str) -> str:
+    """The task's PR url from its meta.json, or an empty string."""
+    from ...orchestration.crew.state import task_dir
+
+    try:
+        meta = json.loads((task_dir(paths, task_id) / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(meta, dict):
+        return ""
+    return str(meta.get("pr_url") or meta.get("pr") or "")
 
 
 def build_application(
@@ -454,11 +627,17 @@ def build_application(
     app.add_handler(CommandHandler("idea", cmd_idea, filters=allow_filter))
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=allow_filter))
     app.add_handler(CommandHandler("tail", cmd_tail, filters=allow_filter))
+    app.add_handler(CommandHandler("ahoy", cmd_ahoy, filters=allow_filter))
+    app.add_handler(CommandHandler("bearings", cmd_bearings, filters=allow_filter))
+    app.add_handler(CommandHandler("quiet", cmd_quiet, filters=allow_filter))
+    app.add_handler(CommandHandler("afk", cmd_afk, filters=allow_filter))
+    app.add_handler(CommandHandler("crew", cmd_crew, filters=allow_filter))
     app.add_handler(CommandHandler("subscribe", cmd_subscribe, filters=allow_filter))
     app.add_handler(CommandHandler("unsubscribe", cmd_unsubscribe, filters=allow_filter))
     app.add_handler(CommandHandler("workspace", cmd_workspace, filters=allow_filter))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & allow_filter, on_plain_text))
     app.add_handler(MessageHandler(filters.ALL & ~allow_filter, on_denied))
+    app.add_error_handler(_on_error)
 
     return app
 
@@ -485,12 +664,15 @@ async def run_bot(
         await app.initialize()
         await app.start()
         push_task = asyncio.create_task(_push_loop(app, state))
+        crew_task = asyncio.create_task(_push_crew_wakes(app, state))
+        _log_when_stopped(crew_task, "crew push")
         try:
             await app.updater.start_polling()
             # Block forever; the polling task keeps running.
             await asyncio.Event().wait()
         finally:
             push_task.cancel()
+            crew_task.cancel()
             await app.updater.stop()
             await app.stop()
             await app.shutdown()
@@ -526,6 +708,8 @@ def main(argv: Optional[list] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO))
+    # httpx logs every request URL at INFO, and a Telegram URL holds the token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     token = args.token
     allowlist = load_allowlist(extra_ids=args.allow_user)

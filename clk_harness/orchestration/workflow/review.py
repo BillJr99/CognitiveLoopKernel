@@ -31,6 +31,9 @@ class ReviewMixin:
     runner: "AgentRunner"
     telemetry: Optional["CycleTelemetry"]
 
+    if TYPE_CHECKING:
+        def _charge_budget(self, *, iterations: int = 0) -> Optional[str]: ...
+
     def _build_review_objective(
         self,
         workflow: "Workflow",
@@ -191,6 +194,8 @@ class ReviewMixin:
 
         current_run = first_run
         for round_idx in range(1, max_rounds + 1):
+            if self._charge_budget():
+                return current_run
             if self.telemetry is not None:
                 try:
                     self.telemetry.add_refine_round()
@@ -221,6 +226,8 @@ class ReviewMixin:
             if round_idx == max_rounds:
                 # Out of budget — keep the latest worker output even
                 # though the critic isn't satisfied.
+                return current_run
+            if self._charge_budget():
                 return current_run
             revise_objective = (
                 f"Refinement round {round_idx + 1}/{max_rounds} of stage "
@@ -478,6 +485,8 @@ class ReviewMixin:
         peer_transcript = ""
 
         for round_idx in range(1, max_rounds + 1):
+            if self._charge_budget():
+                return current_run
             if self.telemetry is not None:
                 try:
                     self.telemetry.add_refine_round()
@@ -533,6 +542,8 @@ class ReviewMixin:
             if round_idx == max_rounds:
                 return current_run
 
+            if self._charge_budget():
+                return current_run
             revise_objective = (
                 f"Debate round {round_idx + 1}/{max_rounds} of stage `{stage.id}`. "
                 f"An adversarial review panel ({', '.join(lenses)}) found issues "

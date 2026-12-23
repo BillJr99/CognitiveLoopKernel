@@ -22,6 +22,36 @@ from clk_harness.orchestration.crew.backends import Backend, BackendHandle
 GIT = shutil.which("git") is not None
 
 
+def test_busy_serial_returns_running_but_callback_errors_propagate(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.state import create_task, fold_status, serial_lock
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "busy", worktree=str(tmp_path))
+    calls = []
+
+    def serial(task):
+        calls.append(task.id)
+        raise BlockingIOError("callback failed")
+
+    def conflict(args):
+        raise runner.MergeConflict("conflict")
+
+    crew = runner.CrewRunner(paths, serial=serial)
+    progress = iter([False, True, False, True])
+    monkeypatch.setattr(crew, "_merge_in_progress", lambda: next(progress))
+    monkeypatch.setattr(crew, "_git", conflict)
+    monkeypatch.setattr(crew, "_conflicted_files", lambda: [])
+    monkeypatch.setattr(crew, "_abort_merge", lambda: True)
+    before = fold_status(paths, task.id)
+    with serial_lock(paths, task.id):
+        assert crew._merge_local(task) == "running"
+        assert not calls and fold_status(paths, task.id) == before
+    with pytest.raises(BlockingIOError, match="callback failed"):
+        crew._merge_local(task)
+    assert calls == ["busy"]
+    assert fold_status(paths, task.id)["status"] == "FAILED"
+
+
 def _git(repo: Path, *args: str) -> str:
     out = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
     if out.returncode != 0:
