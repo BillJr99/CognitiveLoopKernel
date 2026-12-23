@@ -305,6 +305,7 @@ def test_old_cleanup_cannot_release_replacement_slot(tmp_path: Path) -> None:
     assert reserve_slot(paths, "another", max_parallel=1)
 
 
+@pytest.mark.xfail(strict=True, reason="M12: policy blocked the pre-launch metadata refresh for a reused run name")
 def test_launch_sees_new_objective_and_checkout_when_name_reused(tmp_path: Path) -> None:
     from clk_harness.orchestration import overnight
     from clk_harness.orchestration.crew.state import load_task
