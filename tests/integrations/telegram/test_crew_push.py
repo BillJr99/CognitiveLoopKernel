@@ -650,6 +650,21 @@ def test_activity_notices_wait_out_a_crew_rate_limit(ws, monkeypatch):
     assert time.monotonic() - started >= 0.15
 
 
+def test_a_rate_limit_skips_formatting_until_it_ends(ws, monkeypatch):
+    queue(ws, wake(1))
+    state, telegram = make_state(1), Telegram()
+    state.rate_limited_until = 50.0
+    now, formatted = [0.0], []
+    real = crew_push.format_wake
+    monkeypatch.setattr(crew_push, "format_wake", lambda item: formatted.append(1) or real(item))
+    pusher = crew_push.CrewPusher(state, telegram, clock=lambda: now[0])
+    asyncio.run(pusher.poll())
+    assert not formatted and not telegram.sent
+    now[0] = 51.0
+    asyncio.run(pusher.poll())
+    assert len(telegram.sent) == 1
+
+
 def test_receipts_are_written_off_the_event_loop(ws, monkeypatch):
     queue(ws, wake(1))
     threads = []

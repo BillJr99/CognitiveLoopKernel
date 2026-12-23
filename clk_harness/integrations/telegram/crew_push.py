@@ -270,7 +270,8 @@ class CrewPusher:
                 log.warning("crew push for %s failed: %s", root, safe_error(exc))
 
     async def _deliver(self, chat_id: int, workspace: Workspace) -> None:
-        if self.clock() < self._backoff.get(chat_id, (0.0, 0.0))[0]:
+        until = max(self.state.rate_limited_until, self._backoff.get(chat_id, (0.0, 0.0))[0])
+        if self.clock() < until:
             return
         for event_id, item in list(workspace.events.items()):
             if event_id in workspace.seen.get(chat_id, ()):
