@@ -278,8 +278,8 @@ it, `clk_harness/orchestration/sandbox_launcher.py` re-executes the same
 command inside the CLK image through one injectable docker runner, in the
 background (`launch_background`), so the CLI, REST route and TUI return
 promptly while the container runs. The launcher prints the exact command
-(env names only) and the log path before starting it. `--worktree` and
-`--push` are rejected with exit code 2 until they are implemented.
+(env names only) and the log path before starting it. `--worktree` runs
+in an isolated checkout. `--push` is rejected with exit code 2 until it is implemented.
 
 Defaults in `.clk/config/clk.config.json`:
 
