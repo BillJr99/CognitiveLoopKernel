@@ -431,7 +431,7 @@ def test_abandoned_merge_intent_allows_retry_only_after_live_check(tmp_path: Pat
 
     def run(argv, cwd=None):
         if argv[0] == "git":
-            return CommandResult(0, "git@github.com:acme/repo.git", "")
+            return CommandResult(0, "github.com:acme/repo.git", "")
         calls.append(argv[2])
         if argv[1] == "api":
             assert argv[argv.index("--hostname") + 1] == "github.com"
@@ -456,7 +456,7 @@ def test_withdraw_on_recorded_enterprise_host(tmp_path: Path, monkeypatch) -> No
 
     def run(argv, cwd=None):
         if argv[:2] == ["git", "remote"]:
-            return CommandResult(0, "ssh://git@git.example.org/acme/repo.git", "")
+            return CommandResult(0, "ssh://git.example.org/acme/repo.git", "")
         if argv[1] != "api":
             return CommandResult(0, url, "")
         calls.append(argv)
@@ -479,7 +479,7 @@ def test_mismatched_pr_host_refused_at_creation_and_on_restart(tmp_path: Path, m
 
     def run(argv, cwd=None):
         assert argv[1] != "api"
-        return CommandResult(0, "git@git.example.org:acme/repo.git" if argv[0] == "git" else url, "")
+        return CommandResult(0, "git.example.org:acme/repo.git" if argv[0] == "git" else url, "")
 
     monkeypatch.setattr(prmode, "run_command", run)
     assert not open_pr(paths, task, ShipPolicy(mode="direct-pr"), runner=run).ok
