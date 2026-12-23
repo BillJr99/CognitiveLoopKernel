@@ -240,6 +240,8 @@ network calls are the ones your providers and MCP servers make.
 | Tune cost guardrails & knobs | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) |
 | Tune or disable the gauntlet loop | [docs/CONFIGURATION.md#gauntlet-loop](docs/CONFIGURATION.md#gauntlet-loop) |
 | Understand missions & orchestration | [docs/MISSIONS.md](docs/MISSIONS.md) |
+| Run a parallel crew of slices | [docs/CREW.md](docs/CREW.md) |
+| Run a hands-off overnight loop | [docs/OVERNIGHT.md](docs/OVERNIGHT.md) |
 | Understand the design & layout | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | Run the test suites | [docs/TESTING.md](docs/TESTING.md) |
 | See what's new in this release | [docs/CHANGELOG.md](docs/CHANGELOG.md) |
@@ -275,6 +277,12 @@ See [Robustness loops](docs/MISSIONS.md#robustness-loops) for the full stack and
 - Operations that touch more than 5 files are logged before execution (warning) and
   refused above 25 (configurable).
 - All exceptions are logged with `[location] message` and a full traceback.
+
+## Acknowledgements
+
+The crew fleet and the overnight loop are ported from
+[firstmate](https://github.com/kunchenguid/firstmate) and
+[gnhf](https://github.com/kunchenguid/gnhf), both MIT licensed, by Kun Chen.
 
 ## License
 

@@ -6,6 +6,16 @@ Part of the [CLK documentation](../README.md). Release highlights, most recent f
 
 If you've used CLK before, the highlights of this release:
 
+- **A crew fleet and a hands-off overnight loop, documented end to end.** The
+  chief's plan can now fan out to parallel slices that touch disjoint files,
+  each in its own worktree, merged back in order, with a zero-token watcher,
+  operator digests (`/bearings`, `/ahoy`, `/quiet`, `/afk`), a turn-end guard
+  and a wedge alarm. Alongside it, `clk overnight` runs a hands-off loop on a
+  dedicated branch with a shared `notes.md` memory, provider failure and wait
+  rules, an `end-state.json` sidecar and an exit summary. Both are ported from
+  firstmate/gnhf (MIT, Kun Chen). See
+  [CREW.md](CREW.md) and [OVERNIGHT.md](OVERNIGHT.md), and the new
+  `tests/test_crew_e2e.py`.
 - **The gauntlet loop - criteria before judgement, on every agent.** Every
   other critique layer judged output against a critic's in-the-moment
   opinion, so "good" got invented after the work was already done. The

@@ -13,6 +13,12 @@ all in an ephemeral Docker container.
 | `user_tests/`          | End-to-end CLI / REST API / `kickoff.sh` user tests     | pytest |
 | `pi-extension/tests/`  | TypeScript Node tests for the Pi extension              | npm    |
 
+The `tests/test_crew_e2e.py` module drives the crew and overnight layers
+end to end with injected fakes: a two-slice parallel run that merges, a
+disabled crew matching the single loop, an overnight start with a fake
+provider and fake docker, and the README attribution check. No test needs
+tmux, pi, gh, docker, network or a model call.
+
 ### Headless JSON startup
 
 Run these four cases from the repository root with the shell provider.
