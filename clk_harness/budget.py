@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -195,7 +196,7 @@ class Budget:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Lock the stable sibling because replacing the JSON changes its inode.
         with target.with_suffix(".lock").open("a+b") as lock:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
 
                 msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
