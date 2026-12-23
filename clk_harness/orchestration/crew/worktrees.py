@@ -161,6 +161,7 @@ def reserve_slot(
     *,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     then: Optional[Callable[[], None]] = None,
+    owner: str = "",
 ) -> bool:
     """Atomically reserve one concurrent slot across processes.
 
@@ -186,6 +187,9 @@ def reserve_slot(
             existing = sorted(p for p in slots.iterdir() if p.is_file() and p.name != ".lock")
             mine = slots / name
             if mine.exists():
+                # A serialized same-name restart takes over the old marker.
+                if owner:
+                    mine.write_text(owner, encoding="utf-8")
                 return True
             _reclaim_stale_slots(slots, existing)
             existing = sorted(p for p in slots.iterdir() if p.is_file() and p.name != ".lock")
@@ -193,7 +197,7 @@ def reserve_slot(
                 return False
             fd = os.open(str(mine), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             with os.fdopen(fd, "w", encoding="utf-8") as out:
-                out.write(name)
+                out.write(owner or name)
             if then is not None:
                 try:
                     then()
@@ -219,7 +223,7 @@ def _reclaim_stale_slots(slots: Path, existing: List[Path], *, now: Optional[flo
             continue
 
 
-def release_slot(paths: Paths, name: str) -> None:
+def release_slot(paths: Paths, name: str, *, owner: str = "") -> None:
     """Release a reserved slot (no-op if absent)."""
     _require_flock()
     slots = crew_dir(paths) / "slots"
@@ -232,7 +236,9 @@ def release_slot(paths: Paths, name: str) -> None:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             try:
-                (slots / name).unlink()
+                marker = slots / name
+                if marker.read_text(encoding="utf-8") == (owner or name):
+                    marker.unlink()
             except FileNotFoundError:
                 pass
         finally:

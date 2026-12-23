@@ -166,7 +166,7 @@ def _start_in_container_async(
             try:
                 from ..orchestration.overnight import release_overnight_crew_task
 
-                release_overnight_crew_task(paths, run_name)
+                release_overnight_crew_task(paths, run_name, run_id)
             except Exception:  # noqa: BLE001 - cleanup must not mask the result
                 pass
 

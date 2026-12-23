@@ -467,7 +467,7 @@ def start_overnight_task(
         branch = overnight_branch(paths, run_name, resume)
         directory = wt_dir(paths, f"overnight-{run_name}") if isolated else None
         task = register_overnight_crew_task(
-            paths, run_name=run_name, objective=objective, branch=branch,
+            paths, run_name=run_name, run_id=run_id, objective=objective, branch=branch,
             worktree=str(directory) if directory else "",
         )
         if task is None:
@@ -476,7 +476,7 @@ def start_overnight_task(
             worker = overnight_checkout(paths, run_name, branch) if isolated and not docker else paths
             return launch(worker)
         except BaseException:
-            release_overnight_crew_task(paths, run_name)
+            release_overnight_crew_task(paths, run_name, run_id)
             raise
 
     return run_serialized_start(paths, run_name, run_id, admit)
@@ -496,6 +496,7 @@ def register_overnight_crew_task(
     objective: str,
     branch: Optional[str],
     worktree: Optional[str],
+    run_id: str = "",
 ) -> Optional[str]:
     """Register an overnight run as a crew task and reserve one slot.
 
@@ -512,7 +513,7 @@ def register_overnight_crew_task(
         # Idempotent for an already-registered run, but only while it still holds a
         # slot: a slot reclaimed under a full cap must not let the run proceed.
         if reserve_slot(
-            paths, task_id, max_parallel=crew_max_parallel(_load_clk_cfg(paths))
+            paths, task_id, owner=run_id, max_parallel=crew_max_parallel(_load_clk_cfg(paths))
         ):
             return task_id
         return None
@@ -533,15 +534,15 @@ def register_overnight_crew_task(
     # registering the same name cannot both create it: the loser sees the slot
     # already there and takes the idempotent path. create_task emits the single
     # CREATED line, so the acceptance check sees exactly one per admitted run.
-    if not reserve_slot(paths, task_id, max_parallel=max_p, then=_create):
+    if not reserve_slot(paths, task_id, max_parallel=max_p, then=_create, owner=run_id):
         return None
     return task_id
 
 
-def release_overnight_crew_task(paths: Paths, run_name: str) -> None:
+def release_overnight_crew_task(paths: Paths, run_name: str, run_id: str) -> None:
     from .crew.worktrees import release_slot
 
-    release_slot(paths, f"overnight-{run_name}")
+    release_slot(paths, f"overnight-{run_name}", owner=run_id)
 
 
 def _load_clk_cfg(paths: Paths) -> Dict[str, Any]:
@@ -775,7 +776,7 @@ class OvernightRun:
         (self._dir / END_STATE_FILE).write_text(json.dumps(end, indent=2) + "\n", encoding="utf-8")
         self._publish_crew_marker(status, reason)
         try:
-            release_overnight_crew_task(self.paths, self.config.run_name)
+            release_overnight_crew_task(self.paths, self.config.run_name, self._run_id)
         except Exception:
             pass
 
@@ -807,7 +808,7 @@ class OvernightRun:
             # that dies before the loop (bad config, a refused start) must not
             # keep its reserved slot and fill the cap with dead runs.
             try:
-                release_overnight_crew_task(self.paths, self.config.run_name)
+                release_overnight_crew_task(self.paths, self.config.run_name, self._run_id)
             except Exception:  # noqa: BLE001 - cleanup must never mask the real result
                 pass
 

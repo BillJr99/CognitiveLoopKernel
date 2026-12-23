@@ -961,7 +961,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             close_log()
             return 2
     finally:
-        release_overnight_crew_task(paths, run_name)
+        release_overnight_crew_task(paths, run_name, run_id)
         clear_active_run(paths, run_name, run_id)
     log_event(
         paths,
