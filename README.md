@@ -108,8 +108,8 @@ Ollama. If none works, it stops and says what to set. It never asks you to paste
 never stores one.
 
 The older `.env` file and the `CLK_*` variables still work. `.env.example` lists every
-knob by name. The old entry points stay for one release: `kickoff.sh`, `clk kickoff` and
-`--setup` are thin aliases that print a deprecation notice.
+knob by name. The old entry points stay for one release: `kickoff.sh` and `clk kickoff`
+are thin aliases that print a deprecation notice.
 
 ## Slash commands
 
