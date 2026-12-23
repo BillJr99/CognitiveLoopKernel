@@ -87,3 +87,9 @@ def test_hint_idle_with_idea_suggests_help(app):
     app.state.set_idea("test")
     hint = app._hint_for_state()
     assert "/help" in hint or "follow-up" in hint or "continue" in hint
+
+
+def test_help_lists_new_commands() -> None:
+    keys = [key for key, _ in TuiApp._HELP_ROWS]
+    for cmd in ("/ahoy", "/bearings", "/quiet", "/afk", "/crew"):
+        assert any(key.startswith(cmd) for key in keys), f"{cmd} missing from the help table"
