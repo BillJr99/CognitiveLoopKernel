@@ -9,27 +9,25 @@ Crew tasks are created directly through the durable registry
 from __future__ import annotations
 
 import json
-import os
 import uuid
 from typing import AsyncIterator
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
 
-os.environ.setdefault("CLK_WORKSPACES_DIR", "/tmp/clk-workspaces-crew-rest-test")
-
-from fastapi import HTTPException  # noqa: E402
-from httpx import ASGITransport, AsyncClient  # noqa: E402
-
-from clk_harness import api  # noqa: E402
-from clk_harness.api import app  # noqa: E402
-from clk_harness.config import Paths  # noqa: E402
-from clk_harness.orchestration.crew import state as crew_state  # noqa: E402
-from clk_harness.webui_api import crew as crew_api  # noqa: E402
+from clk_harness import api
+from clk_harness.api import app
+from clk_harness.config import Paths
+from clk_harness.orchestration.crew import state as crew_state
+from clk_harness.webui_api import crew as crew_api
 
 
 @pytest_asyncio.fixture
-async def client() -> AsyncIterator[AsyncClient]:
+async def client(tmp_path, monkeypatch) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setattr(api, "WORKSPACES_DIR", tmp_path)
+    monkeypatch.setattr(api, "WORKSPACES", {})
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
