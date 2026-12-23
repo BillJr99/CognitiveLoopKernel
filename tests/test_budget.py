@@ -272,3 +272,33 @@ def test_bad_project_budget_stops_all_loops(tmp_path: Path, block: str) -> None:
     assert wr.run(Workflow(name="w", description="", stages=[])) == []
     assert runner.calls == []
     assert not budget_path(paths.root).exists()
+
+
+@pytest.mark.parametrize("limit", [{"max_usd": 1}, {"max_tokens": 100}])
+@pytest.mark.parametrize("validated", [True, False])
+def test_workflow_stops_before_next_stage_or_recovery(tmp_path, monkeypatch, limit, validated):
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    saved = load_budget(paths.root, limits=_huge_limits(**limit))
+    saved.charge(usd=0.5, tokens=50)
+    saved.save()
+    runner = FakeRunner(usd_per_call=0.75)
+    workflow = Workflow(name="w", description="", stages=[
+        WorkflowStage(id="a", agent="engineer", objective="x"),
+        WorkflowStage(id="b", agent="qa", objective="y", depends_on=["a"]),
+    ])
+    wr = WorkflowRunner(paths, runner)
+
+    def stage(s, *args):
+        run = runner.run(s.agent, s.objective)
+        return SimpleNamespace(stage=s, run=run, validated=validated, committed=True)
+
+    monkeypatch.setattr(wr, "_run_stage", stage)
+    monkeypatch.setattr(wr, "_dispatch_recovery", lambda *a, **kw: pytest.fail("recovery after cap"))
+    wr.run(workflow)
+    assert runner.calls == ["engineer"]
+    assert load_budget(paths.root).used == {"usd": 1.25, "tokens": 150, "iterations": 1}
