@@ -125,11 +125,10 @@ class Workspace:
         """
         if not self._loaded:
             self._load_receipts()
-        self._read_new()
         released = self.queued - self.events.keys()
         if any(released - self.seen.get(chat, {}).keys() for chat in chats):
             self._reset()
-            self._read_new()
+        self._read_new()
 
     def _read_new(self) -> None:
         try:
