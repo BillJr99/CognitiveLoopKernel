@@ -399,29 +399,159 @@ def load_end_state(paths: Paths, run_name: str) -> Optional[Dict[str, Any]]:
     return raw if isinstance(raw, dict) else None
 
 
-def assigned_crew_task(paths: Paths) -> Optional[Tuple[str, Path]]:
-    """Return ``(task_id, dir)`` when ``CLK_CREW_DIR`` names the task's own folder.
+def assigned_crew_task(paths: Paths, run_name: str = "") -> Optional[Tuple[str, Path]]:
+    """Return ``(task_id, dir)`` when this run is assigned to a crew task.
 
-    The launcher contract sets ``CLK_TASK_ID`` and ``CLK_CREW_DIR`` together;
-    the directory must match the registry's folder for that id, so a stray
-    value can never make the run write a marker somewhere arbitrary.
+    Primary contract: ``CLK_TASK_ID`` and ``CLK_CREW_DIR`` name the task's own
+    folder. Fallback: an overnight crew task registered as ``overnight-<run_name>``.
     """
     task_id = os.environ.get("CLK_TASK_ID", "").strip()
     raw_dir = os.environ.get("CLK_CREW_DIR", "").strip()
-    if not task_id or not raw_dir:
-        return None
-    try:
-        expected = task_dir(paths, task_id).resolve()
-        target = Path(raw_dir).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if target != expected or not target.is_dir():
-        logger.warning(
-            "overnight: CLK_CREW_DIR does not match task %s; skipping crew marker",
-            task_id,
+    if task_id and raw_dir:
+        try:
+            expected = task_dir(paths, task_id).resolve()
+            target = Path(raw_dir).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if target != expected or not target.is_dir():
+            logger.warning(
+                "overnight: CLK_CREW_DIR does not match task %s; skipping crew marker",
+                task_id,
+            )
+            return None
+        return task_id, target
+    if run_name:
+        candidate = f"overnight-{run_name}"
+        try:
+            target = task_dir(paths, candidate).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if target.is_dir():
+            return candidate, target
+    return None
+
+
+def overnight_checkout(paths: Paths, run_name: str, branch: str) -> Paths:
+    """Create or reuse the checkout where the worker sees the mounted repository."""
+    from .crew.worktrees import wt_dir
+
+    directory = wt_dir(paths, f"overnight-{run_name}")
+    git = OvernightGit(paths.root)
+    if directory.resolve() != directory.absolute():
+        raise OvernightError("overnight worktree path contains a symbolic link")
+    if directory.exists():
+        checkout = OvernightGit(directory)
+        if (
+            not (directory / ".git").is_file()
+            or checkout.current_branch() != branch
+            or checkout._run("rev-parse", "--path-format=absolute", "--git-common-dir")
+            != git._run("rev-parse", "--path-format=absolute", "--git-common-dir")
+        ):
+            raise OvernightError(f"existing overnight worktree does not match {branch}")
+    else:
+        git._run("check-ref-format", "--branch", branch)
+        exists = git._run("branch", "--list", branch).strip()
+        args = [str(directory), branch] if exists else ["-b", branch, str(directory), "HEAD"]
+        git._run("worktree", "add", *args)
+    return Paths.for_worktree(paths, directory)
+
+
+def start_overnight_task(
+    paths: Paths, run_name: str, run_id: str, objective: str, resume: Optional[str],
+    isolated: bool, launch: Callable[[Paths], _T], *, docker: bool = False,
+) -> _T:
+    """Reserve the name and crew slot together. Only the worker checks out files."""
+    from .crew.worktrees import wt_dir
+
+    def admit() -> _T:
+        branch = overnight_branch(paths, run_name, resume)
+        directory = wt_dir(paths, f"overnight-{run_name}") if isolated else None
+        task = register_overnight_crew_task(
+            paths, run_name=run_name, run_id=run_id, objective=objective, branch=branch,
+            worktree=str(directory) if directory else "",
         )
+        if task is None:
+            raise OvernightAlreadyRunningError(f"overnight run {run_name!r} refused: crew cap full")
+        try:
+            worker = overnight_checkout(paths, run_name, branch) if isolated and not docker else paths
+            return launch(worker)
+        except BaseException:
+            release_overnight_crew_task(paths, run_name, run_id)
+            raise
+
+    return run_serialized_start(paths, run_name, run_id, admit)
+
+
+def overnight_branch(paths: Paths, run_name: str, resume: Optional[str]) -> str:
+    if resume:
+        return resume
+    previous = (load_end_state(paths, run_name) or {}).get("branch")
+    return previous if isinstance(previous, str) and previous else f"overnight/{run_name}"
+
+
+def register_overnight_crew_task(
+    paths: Paths,
+    *,
+    run_name: str,
+    objective: str,
+    branch: Optional[str],
+    worktree: Optional[str],
+    run_id: str = "",
+) -> Optional[str]:
+    """Register an overnight run as a crew task and reserve one slot.
+
+    Returns the task id when admitted, or None when the crew cap is full.
+    Idempotent for an already-registered run name.
+    """
+    from .crew.state import create_task
+    from .crew.state import task_dir as crew_task_dir
+    from .crew.worktrees import max_parallel as crew_max_parallel
+    from .crew.worktrees import reserve_slot
+
+    task_id = f"overnight-{run_name}"
+    if crew_task_dir(paths, task_id).is_dir():
+        # Idempotent for an already-registered run, but only while it still holds a
+        # slot: a slot reclaimed under a full cap must not let the run proceed.
+        if reserve_slot(
+            paths, task_id, owner=run_id, max_parallel=crew_max_parallel(_load_clk_cfg(paths))
+        ):
+            return task_id
         return None
-    return task_id, target
+    max_p = crew_max_parallel(_load_clk_cfg(paths))
+    branch_name = branch or f"overnight/{run_name}"
+
+    def _create() -> None:
+        create_task(
+            paths,
+            task_id,
+            title=(objective or f"overnight {run_name}").strip()[:120],
+            shape="overnight",
+            branch=branch_name,
+            worktree=worktree or "",
+            profile="overnight",
+        )
+    # The task is created while the slot flock is held, so two processes
+    # registering the same name cannot both create it: the loser sees the slot
+    # already there and takes the idempotent path. create_task emits the single
+    # CREATED line, so the acceptance check sees exactly one per admitted run.
+    if not reserve_slot(paths, task_id, max_parallel=max_p, then=_create, owner=run_id):
+        return None
+    return task_id
+
+
+def release_overnight_crew_task(paths: Paths, run_name: str, run_id: str) -> None:
+    from .crew.worktrees import release_slot
+
+    release_slot(paths, f"overnight-{run_name}", owner=run_id)
+
+
+def _load_clk_cfg(paths: Paths) -> Dict[str, Any]:
+    try:
+        from ..config import load_clk_config
+
+        return load_clk_config(paths)
+    except Exception:
+        return {}
 
 
 class OvernightRun:
@@ -645,10 +775,14 @@ class OvernightRun:
         }
         (self._dir / END_STATE_FILE).write_text(json.dumps(end, indent=2) + "\n", encoding="utf-8")
         self._publish_crew_marker(status, reason)
+        try:
+            release_overnight_crew_task(self.paths, self.config.run_name, self._run_id)
+        except Exception:
+            pass
 
     def _publish_crew_marker(self, status: str, reason: str) -> None:
         """Report the finished run to its crew task, when one is assigned."""
-        assigned = assigned_crew_task(self.paths)
+        assigned = assigned_crew_task(self.paths, self.config.run_name)
         if assigned is None:
             return
         task_id, _ = assigned
@@ -656,9 +790,9 @@ class OvernightRun:
             marker, text = "DONE", str(self._dir / END_STATE_FILE)
         else:
             marker = "BLOCKED"
+            # Never echo the abort reason: a provider message can carry a host
+            # or token (review finding on _publish_crew_marker).
             text = "overnight aborted"
-            if not reason.lower().startswith(("provider error", "permanent provider error")):
-                text = f"{text}: {self._short(reason)}"
         try:
             write_marker(self.paths, task_id, marker, text)
         except (OSError, ValueError) as exc:
@@ -670,6 +804,13 @@ class OvernightRun:
             return self._run_body(dry_run=dry_run)
         finally:
             clear_active_run(self.paths, self.config.run_name, self._run_id)
+            # The slot is released here, not only in _write_end_state: a run
+            # that dies before the loop (bad config, a refused start) must not
+            # keep its reserved slot and fill the cap with dead runs.
+            try:
+                release_overnight_crew_task(self.paths, self.config.run_name, self._run_id)
+            except Exception:  # noqa: BLE001 - cleanup must never mask the real result
+                pass
 
     def _run_body(self, *, dry_run: bool = False) -> OvernightResult:
         if not self.git.is_repo():

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -315,10 +317,60 @@ def test_rest_in_container_starts_the_run(tmp_path: Path, monkeypatch) -> None:
     assert started == ["nightly"]
 
 
-def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> None:
-    """Red-first: --worktree/--push must be rejected before any launch."""
+def test_rest_in_container_registers_crew_task_and_honors_cap(tmp_path: Path, monkeypatch) -> None:
+    """The in-container REST branch is a crew task and honors crew.max_parallel."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from clk_harness import api
+    from clk_harness.orchestration.crew.state import task_dir
+    from clk_harness.webui_api import overnight as overnight_api
+
+    paths = _make_workspace(tmp_path, "ws-rest-crew")
+    (paths.config / "clk.config.json").write_text(
+        json.dumps({"crew": {"max_parallel": 1}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: True)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.require_container", lambda **kw: None)
+
+    started: List[str] = []
+    monkeypatch.setattr(
+        overnight_api, "_start_in_container_async",
+        lambda paths, cfg, run_name, req, run_id="": started.append(run_name),
+    )
+    client = TestClient(api.app)
+    first = client.post(
+        "/api/workspaces/ws-rest-crew/overnight",
+        json={"objective": "build widget", "run_name": "first"},
+    )
+    assert first.status_code == 200, first.text
+    assert started == ["first"]
+    assert task_dir(paths, "overnight-first").is_dir()
+
+    second = client.post(
+        "/api/workspaces/ws-rest-crew/overnight",
+        json={"objective": "other work", "run_name": "second"},
+    )
+    assert second.status_code == 409, second.text
+    assert started == ["first"]
+    assert not task_dir(paths, "overnight-second").exists()
+
+
+def _init_repo(paths: Paths) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=paths.root, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test",
+         "commit", "--allow-empty", "-m", "initial"],
+        cwd=paths.root, check=True,
+    )
+
+
+def test_cli_launches_worktree_but_rejects_push(tmp_path: Path, monkeypatch, capsys) -> None:
     from clk_harness import cli
     from clk_harness.orchestration import sandbox_launcher
+    from clk_harness.orchestration.crew.state import load_task
+    from clk_harness.orchestration.crew.worktrees import wt_dir
 
     paths = _make_workspace(tmp_path, "ws-cli")
     monkeypatch.chdir(paths.root)
@@ -326,26 +378,35 @@ def test_cli_rejects_worktree_and_push(tmp_path: Path, monkeypatch, capsys) -> N
     monkeypatch.delenv("CLK_OVERNIGHT_UNSANDBOXED", raising=False)
     monkeypatch.setattr(sandbox_launcher.shutil, "which", lambda _n: "/usr/bin/docker")
     monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: False)
-    launched: List[int] = []
+    launched: List[List[str]] = []
     monkeypatch.setattr(
-        sandbox_launcher, "launch",
-        lambda *a, **k: launched.append(1) or 0,
+        sandbox_launcher, "launch_background",
+        lambda *a, **k: launched.append(k["argv"]) or type("H", (), {"pid": 1})(),
     )
 
     parser = cli.build_parser()
-    for flag in ("--worktree", "--push"):
-        args = parser.parse_args(["overnight", "build widget", flag])
-        rc = args.func(args)
-        captured = capsys.readouterr()
-        assert rc == 2, (flag, rc, captured.out + captured.err)
-        assert "not supported" in (captured.out + captured.err).lower()
-        assert launched == [], (flag, launched)
+    # --push still refused
+    args = parser.parse_args(["overnight", "build widget", "--push"])
+    rc = args.func(args)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "not supported" in (captured.out + captured.err).lower()
+    assert launched == []
+
+    args = parser.parse_args(["overnight", "build widget", "--worktree"])
+    assert args.func(args) == 0
+    assert len(launched) == 1 and "--worktree" in launched[0] and "--run-id" in launched[0]
+    task = load_task(paths, "overnight-nightly")
+    assert task and task.worktree == str(wt_dir(paths, task.id))
 
 
-def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, capsys) -> None:
-    """Red-first: --worktree must be rejected even when already in the container."""
+@pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
+@pytest.mark.parametrize("isolated", [False, True])
+def test_cli_admits_direct_container_start(tmp_path: Path, monkeypatch, capsys, isolated) -> None:
     from clk_harness import cli
     from clk_harness.orchestration import sandbox_launcher
+    from clk_harness.orchestration.crew.state import crew_dir, load_task
+    from clk_harness.orchestration.crew.worktrees import reserve_slot, wt_dir
 
     paths = _make_workspace(tmp_path, "ws-cli-in")
     monkeypatch.chdir(paths.root)
@@ -360,14 +421,31 @@ def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, caps
     monkeypatch.setattr(cli, "init_log_file", lambda *a, **k: None)
     monkeypatch.setattr(cli, "close_log", lambda: None)
 
-    run_calls: List[int] = []
+    _init_repo(paths)
+    slot = crew_dir(paths) / "slots" / "overnight-nightly"
+    run_calls: List[Path] = []
 
     class FakeRun:
         def __init__(self, *a, **k) -> None:
-            run_calls.append(1)
+            assert slot.exists()
+            run_calls.append(a[0].root)
 
         def run(self):
-            raise AssertionError("overnight must not start for --worktree")
+            result = type(
+                "R",
+                (),
+                {
+                    "status": "complete",
+                    "reason": "ok",
+                    "branch": "overnight/nightly",
+                    "iterations": 1,
+                    "tokens": 0,
+                },
+            )
+            return result()
+
+        def summary(self):
+            return "ok"
 
     monkeypatch.setattr("clk_harness.orchestration.overnight.OvernightRun", FakeRun)
     launched: List[int] = []
@@ -377,13 +455,59 @@ def test_cli_rejects_worktree_inside_container(tmp_path: Path, monkeypatch, caps
     )
 
     parser = cli.build_parser()
-    args = parser.parse_args(["overnight", "build widget", "--worktree"])
-    rc = args.func(args)
-    captured = capsys.readouterr()
-    assert rc == 2, (rc, captured.out + captured.err)
-    assert "not supported" in (captured.out + captured.err).lower()
+    args = parser.parse_args(["overnight", "build widget"] + (["--worktree"] if isolated else []))
+    assert args.func(args) == 0
     assert launched == []
-    assert run_calls == []
+    task = load_task(paths, "overnight-nightly")
+    assert task and task.branch == "overnight/nightly" and task.shape == "overnight"
+    wt = wt_dir(paths, task.id)
+    assert run_calls == [wt if isolated else paths.root]
+    assert task.worktree == (str(wt) if isolated else "")
+    if isolated:
+        assert (wt / ".git").is_file()
+        for root, branch in [(wt, task.branch), (paths.root, "main")]:
+            assert subprocess.check_output(["git", "branch", "--show-current"], cwd=root, text=True).strip() == branch
+    assert not slot.exists()
+    if not isolated:
+        retry = parser.parse_args(["overnight", "--resume", "custom", "--worktree"])
+        assert retry.func(retry) == 0
+        updated = load_task(paths, task.id)
+        assert updated and updated.worktree == str(wt) and updated.branch == "custom"
+        assert run_calls.pop() == wt
+    for other in ("a", "b", "c"):
+        assert reserve_slot(paths, other, max_parallel=3)
+    assert args.func(args) == 2
+    assert "cap full" in capsys.readouterr().err
+    assert len(run_calls) == 1
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
+def test_web_runs_in_worktree(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew.worktrees import wt_dir
+
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from clk_harness import api
+    from clk_harness.webui_api import overnight as overnight_api
+
+    paths = _make_workspace(tmp_path, "ws-rest-wt")
+    monkeypatch.setattr(overnight_api, "_require_workspace", lambda wid: paths)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.in_container", lambda **kw: True)
+    monkeypatch.setattr("clk_harness.orchestration.sandbox.require_container", lambda **kw: None)
+    _init_repo(paths)
+    started: List[Path] = []
+    monkeypatch.setattr(
+        overnight_api, "_start_in_container_async",
+        lambda paths, cfg, run_name, req, run_id="": started.append(paths.root),
+    )
+    client = TestClient(api.app)
+    resp = client.post(
+        "/api/workspaces/ws-rest-wt/overnight", json={"objective": "build widget", "worktree": True}
+    )
+    assert resp.status_code == 200
+    assert started == [wt_dir(paths, "overnight-nightly")]
+    assert (started[0] / ".git").is_file()
 
 
 def test_cli_and_tui_use_the_background_launcher(tmp_path: Path, monkeypatch) -> None:

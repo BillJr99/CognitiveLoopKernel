@@ -34,7 +34,7 @@ from ..orchestration.overnight import (
     OvernightError,
     clear_active_run,
     load_end_state,
-    run_serialized_start,
+    start_overnight_task,
     validate_run_name,
 )
 from ..utils.activity_log import log_event
@@ -162,6 +162,13 @@ def _start_in_container_async(
             log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
         finally:
             clear_active_run(paths, run_name, run_id)
+            # The crew task and its slot live exactly as long as the run.
+            try:
+                from ..orchestration.overnight import release_overnight_crew_task
+
+                release_overnight_crew_task(paths, run_name, run_id)
+            except Exception:  # noqa: BLE001 - cleanup must not mask the result
+                pass
 
     threading.Thread(target=_target, daemon=True).start()
 
@@ -174,78 +181,46 @@ async def start_overnight(
     """Launch an overnight run via ``sandbox_launcher`` so the container rule applies."""
     paths = _require_workspace(workspace_id)
     run_name = _validate_run_name(req.run_name)
-    if req.worktree or req.push:
-        raise HTTPException(status_code=400, detail="--worktree and --push are not supported yet")
+    if req.push:
+        raise HTTPException(status_code=400, detail="--push is not supported yet")
     if not req.objective.strip() and not req.resume:
         raise HTTPException(status_code=400, detail="objective or resume branch is required")
     cfg = load_clk_config(paths)
     run_id = uuid.uuid4().hex
     argv = _build_argv(req, run_name, run_id)
-    if not sandbox.in_container() and not req.allow_unsandboxed:
-        try:
-            log_path = paths.logs / f"overnight-{run_name}.log"
-            run_serialized_start(
-                paths,
-                run_name,
-                run_id,
-                lambda: sandbox_launcher.launch_background(
-                    sandbox_launcher.docker_runner_background,
-                    cfg,
-                    str(paths.root),
-                    argv=argv,
-                    log_path=str(log_path),
-                ),
+    docker = not sandbox.in_container() and not req.allow_unsandboxed
+
+    def launch(worker: Paths) -> object:
+        if docker:
+            return sandbox_launcher.launch_background(
+                sandbox_launcher.docker_runner_background, cfg, str(worker.root),
+                argv=argv, log_path=str(paths.logs / f"overnight-{run_name}.log"),
             )
-            log_event(
-                paths,
-                "overnight_started",
-                run_name=run_name,
-                objective=req.objective.strip(),
-                containerized=True,
-            )
-        except OvernightAlreadyRunningError as exc:
-            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except (sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
-            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "ok": True,
-            "workspace_id": workspace_id,
-            "run_name": run_name,
-            "run_id": run_id,
-            "status": "started",
-            "returncode": 0,
-            "end_state": None,
-        }
+        _start_in_container_async(worker, cfg, run_name, req, run_id)
+        return None
 
     try:
-        sandbox.require_container(allow_override=req.allow_unsandboxed)
-    except sandbox.SandboxRefused as exc:
+        if not docker:
+            sandbox.require_container(allow_override=req.allow_unsandboxed)
+        start_overnight_task(
+            paths, run_name, run_id, req.objective.strip(), req.resume, req.worktree, launch, docker=docker,
+        )
+    except OvernightAlreadyRunningError as exc:
+        log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OvernightError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
         log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if sandbox.in_container() or req.allow_unsandboxed:
-        try:
-            run_serialized_start(
-                paths,
-                run_name,
-                run_id,
-                lambda: _start_in_container_async(paths, cfg, run_name, req, run_id),
-            )
-        except OvernightAlreadyRunningError as exc:
-            log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except Exception as exc:
-            log_exception("webui_api.overnight.start_in_container", exc)
-            log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
-            raise HTTPException(status_code=500, detail=f"failed to start overnight run: {exc}") from exc
+    except Exception as exc:
+        log_exception("webui_api.overnight.start", exc)
+        log_event(paths, "overnight_aborted", run_name=run_name, reason=str(exc))
+        raise HTTPException(status_code=500, detail=f"failed to start overnight run: {exc}") from exc
     log_event(
         paths,
         "overnight_started",
         run_name=run_name,
         objective=req.objective.strip(),
-        containerized=sandbox.in_container(),
+        containerized=docker or sandbox.in_container(),
     )
     return {
         "ok": True,

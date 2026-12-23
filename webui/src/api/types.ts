@@ -253,6 +253,7 @@ export interface StopWhenResponse {
 }
 
 export interface CrewTask {
+  serial_interrupted?: boolean;
   id: string;
   title: string;
   shape: string;

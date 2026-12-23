@@ -813,13 +813,15 @@ def cmd_overnight(args: argparse.Namespace) -> int:
     """Hands-off overnight loop; re-executes inside CLK's Docker container by default."""
     from .orchestration import sandbox, sandbox_launcher
     from .orchestration.overnight import (
-        OvernightAlreadyRunningError,
         OvernightConfig,
         OvernightError,
         OvernightRun,
         clear_active_run,
+        overnight_branch,
+        overnight_checkout,
+        release_overnight_crew_task,
         require_reservation,
-        run_serialized_start,
+        start_overnight_task,
         validate_run_name,
     )
     from .utils.activity_log import log_event
@@ -844,10 +846,11 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         print(f"overnight: {exc}", file=sys.stderr)
         return 2
 
-    if getattr(args, "worktree", False) or getattr(args, "push", False):
-        print("overnight: --worktree and --push are not supported yet", file=sys.stderr)
+    if getattr(args, "push", False):
+        print("overnight: --push is not supported yet", file=sys.stderr)
         return 2
 
+    isolated = bool(getattr(args, "worktree", False))
     existing_run_id = str(getattr(args, "run_id", None) or "").strip()
 
     if not sandbox.in_container() and not allow_unsandboxed:
@@ -857,19 +860,17 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             argv += ["--run-id", run_id]
         log_path = paths.logs / f"overnight-{run_name}.log"
         try:
-            def _launch_docker() -> object:
-                return sandbox_launcher.launch_background(
-                    sandbox_launcher.docker_runner_background,
-                    cfg,
-                    str(paths.root),
-                    argv=argv,
-                    log_path=str(log_path),
-                )
-
-            handle = run_serialized_start(paths, run_name, run_id, _launch_docker)
+            handle = start_overnight_task(
+                paths, run_name, run_id, objective, resume, isolated,
+                lambda project: sandbox_launcher.launch_background(
+                    sandbox_launcher.docker_runner_background, cfg, str(project.root),
+                    argv=argv, log_path=str(log_path),
+                ),
+                docker=True,
+            )
             log_event(paths, "overnight_started", run_name=run_name, objective=objective, containerized=True)
             print(f"overnight started (pid {getattr(handle, 'pid', 'n/a')}); log: {log_path}", file=sys.stderr)
-        except (OvernightAlreadyRunningError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
+        except (OvernightError, sandbox_launcher.SandboxLauncherError, sandbox.SandboxRefused) as exc:
             log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
             print(
                 f"overnight refused outside container: {exc} "
@@ -894,13 +895,40 @@ def cmd_overnight(args: argparse.Namespace) -> int:
         if existing_run_id:
             require_reservation(paths, run_name, run_id)
         else:
-            run_serialized_start(paths, run_name, run_id, lambda: None)
+            def prepare_direct_run(worker: Paths) -> Paths:
+                """Record the checkout selected for this start after admission succeeds."""
+                from .orchestration.crew.state import META_FILE, load_task, task_dir
+
+                task_id = f"overnight-{run_name}"
+                task = load_task(worker, task_id)
+                if task is None:
+                    raise OvernightError(f"cannot read crew task {task_id}")
+                branch = overnight_branch(worker, run_name, resume)
+                worktree = str(worker.root) if isolated else ""
+                if (task.branch, task.worktree) != (branch, worktree):
+                    task.branch, task.worktree = branch, worktree
+                    try:
+                        save_json(task_dir(worker, task_id) / META_FILE, task.to_dict(), raise_on_error=True)
+                    except OSError as exc:
+                        raise OvernightError(f"cannot update crew task {task_id}: {exc}") from exc
+                return worker
+
+            paths = start_overnight_task(
+                paths, run_name, run_id, objective, resume, isolated, prepare_direct_run,
+            )
     except OvernightError as exc:
         log_event(paths, "overnight_refused", run_name=run_name, reason=str(exc))
         print(f"overnight refused: {exc}", file=sys.stderr)
         close_log()
         return 2
     try:
+        if existing_run_id and isolated:
+            try:
+                paths = overnight_checkout(paths, run_name, overnight_branch(paths, run_name, resume))
+            except OvernightError as exc:
+                print(f"overnight failed: {exc}", file=sys.stderr)
+                close_log()
+                return 2
         if objective:
             try:
                 _capture_idea(paths, objective)
@@ -937,6 +965,7 @@ def cmd_overnight(args: argparse.Namespace) -> int:
             close_log()
             return 2
     finally:
+        release_overnight_crew_task(paths, run_name, run_id)
         clear_active_run(paths, run_name, run_id)
     log_event(
         paths,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ...budget import Budget, BudgetError, load_budget
@@ -29,6 +30,8 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
     def __init__(self, paths: Paths, runner: AgentRunner) -> None:
         self.paths = paths
         self.runner = runner
+        self._budget_lock = Lock()
+        self._charged_totals = self._session_totals()
         # When set by the MissionRunner, the per-cycle telemetry object is
         # threaded into each stage's dispatch extra so the dispatch-path hooks
         # accumulate into the active cycle. When None, ``run`` creates one per
@@ -93,14 +96,22 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         tokens = int(getattr(self.runner, "session_tokens", 0) or 0)
         return usd, tokens
 
-    def _charge_budget(self, before: tuple, *, iterations: int = 1) -> None:
-        usd, tokens = self._session_totals()
-        self.budget.charge(
-            iterations=iterations,
-            usd=max(0.0, usd - float(before[0])),
-            tokens=max(0, tokens - int(before[1])),
-        )
-        self.budget.save()
+    def _charge_budget(self, *, iterations: int = 0) -> Optional[str]:
+        """Charge new session usage once, even when parallel stages finish together."""
+        with self._budget_lock:
+            totals = self._session_totals()
+            if iterations or totals != self._charged_totals:
+                usd, tokens = self._charged_totals
+                self.budget.charge(
+                    iterations=iterations,
+                    usd=max(0.0, totals[0] - usd),
+                    tokens=max(0, totals[1] - tokens),
+                )
+                self._charged_totals = totals
+                self.budget.save()
+            else:
+                self.budget.refresh()
+            return self.budget.exhausted()
 
     def run(self, workflow: Workflow, *, dry_run: Optional[bool] = None) -> List[StageResult]:
         """Execute the workflow, looping it under chief supervision.
@@ -146,11 +157,11 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 logger.info(f"workflow {workflow.name}: graceful cancel requested; stopping after cycle {cycle - 1}")
                 break
 
-            reason = self.budget.exhausted()
+            reason = self._charge_budget()
             if reason:
                 logger.warning(f"workflow {workflow.name}: budget exhausted ({reason}); stopping")
                 break
-            before = self._session_totals()
+            self._charged_totals = self._session_totals()
 
             if cycle > 1:
                 logger.info(f"workflow {workflow.name}: supervise cycle {cycle}/{self.max_supervise_cycles}")
@@ -170,7 +181,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 cycle_results = self._run_once(refreshed, dry_run=dry_run, cycle=cycle)
             finally:
                 # Even an early exit pays for what it dispatched.
-                self._charge_budget(before)
+                self._charge_budget(iterations=1)
             all_results.extend(cycle_results)
 
             # Check for no-progress. Two signals combine:
@@ -211,20 +222,18 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 )
                 if no_progress >= self.max_consecutive_no_progress:
                     if self.stall_rescue_enabled and not rescue_attempted and not dry_run:
-                        reason = self.budget.exhausted()
+                        reason = self._charge_budget()
                         if reason:
                             logger.warning(
                                 f"workflow {workflow.name}: budget exhausted ({reason}); "
                                 "not dispatching stall rescue"
                             )
                             break
-                        rescue_before = self._session_totals()
                         rescue_attempted = True
                         no_progress = 0
                         self._dispatch_stall_rescue(workflow, cycle, cycle_results)
                         # The rescue's own spend counts too, even if it ends the run.
-                        self._charge_budget(rescue_before, iterations=0)
-                        if self.budget.exhausted():
+                        if self._charge_budget():
                             logger.warning(
                                 f"workflow {workflow.name}: budget exhausted after stall rescue; stopping"
                             )
@@ -286,7 +295,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         cycle_context = f"Supervise cycle {cycle}/{max_cycles} — {max_cycles - cycle + 1} remaining."
 
         while True:
-            reason = self.budget.exhausted()
+            reason = self._charge_budget()
             if reason:
                 logger.warning(f"workflow {workflow.name}: budget exhausted ({reason}); stopping the cycle")
                 break
@@ -525,6 +534,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 dry_run=dry_run,
             )
             gauntlet_ran = gauntlet_ran or bool(getattr(run, "gauntlet_ran", False))
+            exhausted = self._charge_budget()
             if rounds_max == 1:
                 break
             status = _round_status(run.response.text or "")
@@ -539,7 +549,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 round_status=status,
                 ok=run.response.ok,
             )
-            if status == "done" or not run.response.ok:
+            if exhausted or status == "done" or not run.response.ok:
                 break
 
         assert run is not None  # the loop runs at least once
@@ -549,13 +559,13 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
         # auto_refine policy), dispatch a critic agent to score the
         # response; if the critic says revise, re-dispatch the worker
         # with the critic's feedback until accept or max_rounds.
-        if not dry_run and run.response.ok and self._debate_enabled(stage):
+        if not exhausted and not dry_run and run.response.ok and self._debate_enabled(stage):
             # Adversarial debate panel takes precedence over the single critic.
             try:
                 run = self._debate_loop(workflow, stage, run, cycle_context, dry_run)
             except Exception as exc:
                 log_exception("orchestration.workflow._run_stage.debate", exc)
-        elif not dry_run and run.response.ok and self._refine_enabled(
+        elif not exhausted and not dry_run and run.response.ok and self._refine_enabled(
             stage, gauntlet_ran=gauntlet_ran,
         ):
             try:
@@ -597,6 +607,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 and v_ok
                 and stage.agent != "chief"
                 and self._outputs_recovery_enabled
+                and not self._charge_budget()
             ):
                 try:
                     self._dispatch_outputs_recovery(
@@ -686,6 +697,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
             and v_ok
             and not dry_run
             and self._checkpoint_enabled(stage)
+            and not self._charge_budget()
             and stage.agent != "chief"  # avoid recursion on review/checkpoint stages
         ):
             try:

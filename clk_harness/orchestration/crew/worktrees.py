@@ -14,11 +14,18 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import contextlib
+import os
 import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
+
+try:  # fcntl is unavailable on some platforms; the slot gate is Linux-only.
+    import fcntl
+except ImportError:  # pragma: no cover - platform guard
+    fcntl = None  # type: ignore[assignment]
 
 from ...config import Paths
 from ...log import get_logger
@@ -130,6 +137,113 @@ def max_parallel(clk_cfg: Optional[Dict[str, Any]]) -> int:
     except (TypeError, ValueError):
         logger.warning("crew: bad max_parallel %r, using %d", block.get("max_parallel"), DEFAULT_MAX_PARALLEL)
         return DEFAULT_MAX_PARALLEL
+
+def _slots_dir(paths: Paths) -> Path:
+    d = crew_dir(paths) / "slots"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+#: A slot file older than this is reclaimable even when its run is not live,
+#: so a crashed run cannot pin the cap forever.
+STALE_SLOT_S = 24 * 3600
+
+
+def _require_flock() -> None:
+    """The slot gate needs a flock; without fcntl say so instead of raising AttributeError."""
+    if fcntl is None:  # pragma: no cover - platform guard
+        raise WorktreeError("crew slots require fcntl (Linux-only)")
+
+
+def reserve_slot(
+    paths: Paths,
+    name: str,
+    *,
+    max_parallel: int = DEFAULT_MAX_PARALLEL,
+    then: Optional[Callable[[], None]] = None,
+    owner: str = "",
+) -> bool:
+    """Atomically reserve one concurrent slot across processes.
+
+    Uses marker files under ``.clk/state/crew/slots/`` guarded by one flock so
+    independent callers cannot take the same last slot. Slot files older than
+    ``STALE_SLOT_S`` are reclaimed first, so a crashed run does not pin a slot.
+
+    ``then``, when given, runs while the flock is held, immediately after the
+    slot file is created and only for the caller that created it. A caller that
+    finds the slot already there returns True without running it, so a
+    same-name registration performed under ``then`` happens exactly once. If
+    ``then`` raises, the new slot file is removed again.
+    """
+    _require_flock()
+    slots = _slots_dir(paths)
+    limit = max(1, int(max_parallel))
+    lock_path = slots / ".lock"
+    lock_path.touch(exist_ok=True)
+
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            existing = sorted(p for p in slots.iterdir() if p.is_file() and p.name != ".lock")
+            mine = slots / name
+            if mine.exists():
+                # A serialized same-name restart takes over the old marker.
+                if owner:
+                    mine.write_text(owner, encoding="utf-8")
+                return True
+            _reclaim_stale_slots(slots, existing)
+            existing = sorted(p for p in slots.iterdir() if p.is_file() and p.name != ".lock")
+            if len(existing) >= limit:
+                return False
+            fd = os.open(str(mine), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(owner or name)
+            if then is not None:
+                try:
+                    then()
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        mine.unlink()
+                    raise
+            return True
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _reclaim_stale_slots(slots: Path, existing: List[Path], *, now: Optional[float] = None) -> None:
+    """Drop slot files whose mtime is older than ``STALE_SLOT_S``."""
+    import time as _time
+
+    stamp = _time.time() if now is None else now
+    for path in existing:
+        try:
+            if stamp - path.stat().st_mtime > STALE_SLOT_S:
+                path.unlink()
+        except OSError:
+            continue
+
+
+def release_slot(paths: Paths, name: str, *, owner: str = "") -> None:
+    """Release a reserved slot (no-op if absent)."""
+    _require_flock()
+    slots = crew_dir(paths) / "slots"
+    if not slots.exists():
+        return
+    lock_path = slots / ".lock"
+    lock_path.touch(exist_ok=True)
+
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                marker = slots / name
+                if marker.read_text(encoding="utf-8") == (owner or name):
+                    marker.unlink()
+            except FileNotFoundError:
+                pass
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
 
 
 class CapGate:

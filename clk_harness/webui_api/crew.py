@@ -19,12 +19,13 @@ from pydantic import BaseModel
 
 from ..config import load_json
 from ..log import get_logger
-from ..orchestration.crew import digest
+from ..orchestration.crew import digest, prmode
 from ..orchestration.crew.state import (
     append_status_if,
     fold_status,
     list_tasks,
     load_task,
+    operation_lock,
     task_dir,
 )
 from ..utils.activity_log import log_event
@@ -38,7 +39,7 @@ CANCELLED = "CANCELLED"
 
 #: Statuses that are over. Cancel refuses these instead of appending a CANCELLED marker
 #: that would flip a finished task's folded state.
-_TERMINAL = {"DONE", "DEAD", "CANCELLED", "MERGED", "FAILED"}
+_TERMINAL = {"DONE", "DEAD", "CANCELLED", "MERGED", "PR_MERGED", "PR_CLOSED", "FAILED"}
 
 
 class ModeUpdate(BaseModel):
@@ -64,6 +65,7 @@ def _task_json(paths: Any, task: Any) -> Dict[str, Any]:
     data.update(
         {
             "state": folded.get("status") or data.get("status"),
+            "serial_interrupted": folded["serial_interrupted"],
             "open_decisions": folded.get("open_decisions") or [],
             "heartbeat_age": _heartbeat_age(paths, task.id),
             # s10's prmode writes pr_url; the bare pr key is kept for an older record.
@@ -86,14 +88,14 @@ def _load_task(paths: Any, task_id: str) -> Optional[Any]:
 # ---------------------------------------------------------------------------
 
 @router.get("/api/workspaces/{workspace_id}/crew/bearings")
-async def crew_bearings(workspace_id: str) -> Dict[str, Any]:
+def crew_bearings(workspace_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     result = digest.bearings(paths)
     return {"ok": True, "bearings": result.to_dict(), "text": result.text}
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/ahoy")
-async def crew_ahoy(
+def crew_ahoy(
     workspace_id: str,
     since: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
@@ -103,13 +105,13 @@ async def crew_ahoy(
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/mode")
-async def crew_get_mode(workspace_id: str) -> Dict[str, Any]:
+def crew_get_mode(workspace_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     return {"ok": True, "mode": digest.get_mode(paths).to_dict()}
 
 
 @router.put("/api/workspaces/{workspace_id}/crew/mode")
-async def crew_put_mode(workspace_id: str, body: ModeUpdate) -> Dict[str, Any]:
+def crew_put_mode(workspace_id: str, body: ModeUpdate) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     mode = digest.set_mode(paths, quiet=body.quiet, afk=body.afk)
     log_event(paths, "crew_mode_changed", quiet=mode.quiet, afk=mode.afk)
@@ -121,14 +123,14 @@ async def crew_put_mode(workspace_id: str, body: ModeUpdate) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 @router.get("/api/workspaces/{workspace_id}/crew")
-async def crew_list(workspace_id: str) -> Dict[str, Any]:
+def crew_list(workspace_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     tasks: List[Dict[str, Any]] = [_task_json(paths, task) for task in list_tasks(paths)]
     return {"ok": True, "tasks": tasks, "count": len(tasks)}
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/{task_id}")
-async def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
+def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     task = _load_task(paths, task_id)
     if task is None:
@@ -137,7 +139,7 @@ async def crew_get(workspace_id: str, task_id: str) -> Dict[str, Any]:
 
 
 @router.get("/api/workspaces/{workspace_id}/crew/{task_id}/report")
-async def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
+def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     task = _load_task(paths, task_id)
     if task is None:
@@ -149,23 +151,37 @@ async def crew_report(workspace_id: str, task_id: str) -> Dict[str, Any]:
 
 
 @router.post("/api/workspaces/{workspace_id}/crew/{task_id}/cancel")
-async def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
+def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
     paths = _require_workspace(workspace_id)
     task = _load_task(paths, task_id)
     if task is None:
         raise _api()._err("task_not_found", f"Task {task_id!r} not found.", 404)
-    state = str(fold_status(paths, task_id).get("status") or "")
-    if state in _TERMINAL:
-        raise _api()._err("task_finished", f"Task {task_id!r} is {state}; cancel is a no-op.", 409)
-    if not append_status_if(
-        paths, task_id, CANCELLED, "cancelled from the web console", state
-    ):
-        # A writer moved the task between the read above and the locked append. A terminal
-        # marker (MERGED, DONE, ...) stays final; a nonterminal one means retry the cancel.
-        now = str(fold_status(paths, task_id).get("status") or "")
-        if now in _TERMINAL:
-            raise _api()._err("task_finished", f"Task {task_id!r} is {now}; cancel is a no-op.", 409)
-        raise _api()._err("task_busy", f"Task {task_id!r} changed to {now}; retry the cancel.", 409)
+    with operation_lock(paths, task_id):
+        folded = fold_status(paths, task_id)
+        state = str(folded.get("status") or "")
+        if state in _TERMINAL and not folded["serial_interrupted"]:
+            raise _api()._err("task_finished", f"Task {task_id!r} is {state}; cancel is a no-op.", 409)
+        if state == "SERIAL":
+            raise _api()._err("serial_running", "This task is already running on the main tree.", 409)
+        outcome = prmode.withdraw_merge(paths, task)
+        if outcome == "merged":
+            append_status_if(paths, task_id, prmode.MARK_PR_MERGED, "merged on GitHub", state)
+            raise _api()._err("pr_merged", "GitHub already merged this pull request.", 409)
+        if outcome == "unknown":
+            raise _api()._err(
+                "merge_pending", "Cancellation unconfirmed. GitHub may still merge this pull request.", 409,
+            )
+        if outcome != "clear":
+            raise _api()._err("merge_pending", outcome, 409)
+        if not append_status_if(
+            paths, task_id, CANCELLED, "cancelled from the web console", state
+        ):
+            # A writer moved the task between the read above and the locked append. A terminal
+            # marker (MERGED, DONE, ...) stays final; a nonterminal one means retry the cancel.
+            now = str(fold_status(paths, task_id).get("status") or "")
+            if now in _TERMINAL:
+                raise _api()._err("task_finished", f"Task {task_id!r} is {now}; cancel is a no-op.", 409)
+            raise _api()._err("task_busy", f"Task {task_id!r} changed to {now}; retry the cancel.", 409)
     log_event(paths, "crew_task_cancelled", task_id=task_id, title=task.title)
     logger.info("crew: %s cancelled from the web console", task_id)
     updated = load_task(paths, task_id) or task

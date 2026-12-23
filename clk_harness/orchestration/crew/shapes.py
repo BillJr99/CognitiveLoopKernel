@@ -21,8 +21,8 @@ from .state import task_dir
 logger = get_logger(__name__)
 
 #: Task shapes with different action rights (``state.SHAPES`` also tracks
-#: ``overnight``, which is a loop mode rather than an action shape).
-SHAPES = ("ship", "scout")
+#: ``overnight`` as a registered shape for overnight crew runs).
+SHAPES = ("ship", "scout", "overnight")
 
 #: Refusing every file or shell mutation for these shapes.
 READ_ONLY_SHAPES = ("scout",)

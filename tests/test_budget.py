@@ -272,3 +272,120 @@ def test_bad_project_budget_stops_all_loops(tmp_path: Path, block: str) -> None:
     assert wr.run(Workflow(name="w", description="", stages=[])) == []
     assert runner.calls == []
     assert not budget_path(paths.root).exists()
+
+
+@pytest.mark.parametrize("limit", [{"max_usd": 1}, {"max_tokens": 100}])
+@pytest.mark.parametrize("validated", [True, False])
+def test_workflow_stops_before_next_stage_or_recovery(tmp_path, monkeypatch, limit, validated):
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    saved = load_budget(paths.root, limits=_huge_limits(**limit))
+    saved.charge(usd=0.5, tokens=50)
+    saved.save()
+    runner = FakeRunner(usd_per_call=0.75)
+    workflow = Workflow(name="w", description="", stages=[
+        WorkflowStage(id="a", agent="engineer", objective="x"),
+        WorkflowStage(id="b", agent="qa", objective="y", depends_on=["a"]),
+    ])
+    wr = WorkflowRunner(paths, runner)
+
+    def stage(s, *args):
+        run = runner.run(s.agent, s.objective)
+        return SimpleNamespace(stage=s, run=run, validated=validated, committed=True)
+
+    monkeypatch.setattr(wr, "_run_stage", stage)
+    monkeypatch.setattr(wr, "_dispatch_recovery", lambda *a, **kw: pytest.fail("recovery after cap"))
+    wr.run(workflow)
+    assert runner.calls == ["engineer"]
+    assert load_budget(paths.root).used == {"usd": 1.25, "tokens": 150, "iterations": 1}
+
+
+def test_overlapping_budget_writes_use_distinct_files(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from clk_harness.budget import _atomic_write
+
+    target = tmp_path / "budget.json"
+    replace = os.replace
+    ready = Barrier(2)
+
+    def overlap(src, dst):
+        ready.wait(timeout=5)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", overlap)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(_atomic_write, target, text) for text in ("{}", '{"used": {}}')]
+        for write in writes:
+            write.result()
+    assert target.read_text() in ("{}", '{"used": {}}')
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_budget_saves_merge_only_unsaved_charges(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths = _paths(tmp_path)
+    initial = load_budget(paths.root)
+    initial.charge(usd=1, iterations=1, tokens=10)
+    initial.save()
+    workers = [load_budget(paths.root) for _ in range(4)]
+    for worker in workers:
+        worker.charge(usd=0.25, iterations=1, tokens=50)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda worker: worker.save(), workers))
+    workers[0].save()
+    workers[1].charge(tokens=10)
+    workers[1].save()
+    assert load_budget(paths.root).used == {"usd": 2, "tokens": 220, "iterations": 5}
+
+
+@pytest.mark.parametrize("panel", [False, True])
+def test_critic_at_cap_prevents_revision(tmp_path, monkeypatch, panel):
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    load_budget(paths.root, limits=_huge_limits(max_tokens=200)).save()
+    runner = FakeRunner()
+    runner.agents_cfg = {"agents": {"critic": {}}}
+    runner._observer_log = lambda *args: None
+    wr = WorkflowRunner(paths, runner)
+    stage = WorkflowStage(id="a", agent="engineer", objective="work")
+    workflow = Workflow(name="w", description="", stages=[stage])
+
+    def critique(*args):
+        runner.run("critic", "review")
+        return ("revise", 0.1, "revise")
+
+    monkeypatch.setattr(wr, "_dispatch_critic", critique)
+    monkeypatch.setattr(wr, "_dispatch_lens_critic", lambda *args: ("quality", *critique(*args)))
+    monkeypatch.setattr(wr, "_debate_lenses", lambda stage: ["quality"])
+    review = wr._debate_loop if panel else wr._refine_loop
+    review(workflow, stage, runner.run("engineer", "work"), "", False)
+    assert runner.calls == ["engineer", "critic"]
+
+
+def test_idle_workflow_refreshes_spending_before_dispatch(tmp_path, monkeypatch):
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    other = load_budget(paths.root, limits=_huge_limits(max_tokens=100))
+    other.save()
+    runner = FakeRunner()
+    workflow = WorkflowRunner(paths, runner)
+    other.charge(tokens=100)
+    other.save()
+    monkeypatch.setattr(workflow, "_run_once", lambda *a, **kw: pytest.fail("dispatch over shared cap"))
+    monkeypatch.setattr("clk_harness.budget._atomic_write", lambda *a: pytest.fail("idle refresh wrote budget"))
+    assert workflow.run(Workflow(name="w", description="", stages=[
+        WorkflowStage(id="a", agent="engineer", objective="work"),
+    ])) == []
+    assert workflow.budget.used["tokens"] == 100

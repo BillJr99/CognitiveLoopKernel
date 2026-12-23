@@ -27,6 +27,7 @@ from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
 from .modes import MODE_DIRECT_PR, effective_crew_policy
 from .prmode import (
+    MARK_PR_CLOSED,
     MARK_PR_LOST,
     MARK_PR_MERGED,
     MARK_PR_OPENED,
@@ -44,6 +45,7 @@ from .state import (
     crew_dir,
     fold_status,
     list_tasks,
+    operation_lock,
     task_dir,
 )
 from .state import reconcile as reconcile_tasks
@@ -441,21 +443,9 @@ class Watcher:
         return event
 
     def _cleanup_pr_worktree(self, task: CrewTask) -> None:
-        worktree = str(getattr(task, "worktree", "") or "")
-        if not worktree:
-            return
-        wt = Path(worktree)
-        if not wt.exists():
-            return
-        try:
-            res = self.pr_runner(
-                ["git", "worktree", "remove", worktree],
-                cwd=self.paths.root,
-            )
-            if res.returncode != 0:
-                logger.debug("watcher: could not remove worktree %s: %s", worktree, res.stderr.strip())
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("watcher: worktree cleanup failed for %s: %s", task.id, exc)
+        from .runner import CrewRunner
+
+        CrewRunner(self.paths, git_runner=self.pr_runner)._cleanup_merged_slice(task)
 
     def _pr_yolo_for(self, task: CrewTask) -> bool:
         """The merge policy for one PR: recorded on the task, then its mode, then the default.
@@ -490,59 +480,49 @@ class Watcher:
         append_status(self.paths, task.id, MARK_PR_WAITING, reason)
 
     def _poll_pr_task(self, task: CrewTask) -> None:
-        if self._alive(task) is False or getattr(task, "status", None) == STATUS_DEAD:
-            return
         folded = fold_status(self.paths, task.id)
         status = str(folded.get("status") or "")
-        if status not in {MARK_PR_OPENED, MARK_PR_WAITING}:
+        if status not in {MARK_PR_OPENED, MARK_PR_WAITING, "PR_POLLED"}:
+            return
+        if task.status == STATUS_DEAD or not self._alive(task):
             return
         target = _recorded_pr_url(self.paths, task)
-        if not target:
-            # The recorded PR url is gone, so there is nothing left to poll. Report
-            # it once instead of polling every tick with no PR to merge.
-            append_status(self.paths, task.id, MARK_PR_LOST, "no recorded PR url to poll")
-            return
-        yolo_before = self._pr_yolo_for(task)
-        pr_status = poll_pr(self.paths, task, runner=self.pr_runner, target=target)
-        # A replacement PR can appear while the poll runs, and the poll's result
-        # then describes a PR the task no longer tracks. Read the url and the
-        # policy together and reject a stale result before any success path acts.
-        if (
-            _recorded_pr_url(self.paths, task) != target
-            or self._pr_yolo_for(task) != yolo_before
-        ):
-            return
-        if not pr_status.available:
-            # The view failed (gh missing or rejected); the poll is retryable, so
-            # do not spend the one manual report on it.
-            return
-        if pr_status.state == "CLOSED":
-            # A closed PR never goes green, so it is terminal. Report it once
-            # instead of polling and appending a line every tick forever.
-            append_status(
-                self.paths, task.id, MARK_PR_LOST,
-                f"PR closed without merging: state={pr_status.state}",
-            )
-            return
-        if yolo_before or pr_status.merged or pr_status.state == "MERGED":
-            merged = merge_pr(
-                self.paths, task, pr_status, runner=self.pr_runner,
-                target=target,
-            )
+        yolo = self._pr_yolo_for(task)
+        pr = poll_pr(self.paths, task, runner=self.pr_runner, target=target) if target else None
+        with operation_lock(self.paths, task.id):
+            if (
+                fold_status(self.paths, task.id).get("status") != status
+                or _recorded_pr_url(self.paths, task) != target
+                or self._pr_yolo_for(task) != yolo
+            ):
+                return
+            if pr is None:
+                append_status(self.paths, task.id, MARK_PR_LOST, "no recorded PR url to poll")
+                return
+            if not pr.available:
+                if yolo:
+                    self._record_pr_waiting(task, "PR view unavailable", status)
+                return
+            if pr.target != target:
+                return
+            if not yolo and pr.state == "OPEN":
+                if status != "PR_POLLED":
+                    reason = f"state={pr.state} merge_state={pr.merge_state}"
+                    self._log_triage(task, "pr-waiting", MarkerRead(name=MARK_PR_WAITING, reason=reason))
+                    append_status(self.paths, task.id, "PR_POLLED", reason)
+                return
+            merged = merge_pr(self.paths, task, pr, runner=self.pr_runner, target=target)
             with _pr_lock(self.paths, task):
                 if _recorded_pr_url(self.paths, task) != target:
                     return
                 if merged.ok:
                     append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
                     self._cleanup_pr_worktree(task)
+                elif pr.state == "CLOSED":
+                    append_status(self.paths, task.id, MARK_PR_LOST, merged.reason)
+                    append_status(self.paths, task.id, MARK_PR_CLOSED, merged.reason)
                 else:
                     self._record_pr_waiting(task, merged.reason, status)
-        else:
-            # Manual PR: report what the poll saw once, but never merge. Recording
-            # PR_POLLED makes it the last marker, so later ticks do not poll again.
-            reason = f"state={pr_status.state} merge_state={pr_status.merge_state}"
-            self._log_triage(task, "pr-waiting", MarkerRead(name="PR_WAITING", reason=reason))
-            append_status(self.paths, task.id, "PR_POLLED", reason)
 
     def tick(self) -> List[Dict[str, Any]]:
         """One poll: classify every task, log benign ticks and queue wakes."""
