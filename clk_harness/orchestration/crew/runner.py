@@ -27,7 +27,19 @@ from typing import Any, Callable, Dict, List, Optional
 from ...config import Paths
 from ...log import get_logger
 from .modes import MODE_DIRECT_PR, ShipPolicy, effective_policy
-from .prmode import MARK_PR_DEGRADED, MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, open_pr, poll_pr
+from .prmode import (
+    MARK_PR_DEGRADED,
+    MARK_PR_MERGED,
+    MARK_PR_OPENED,
+    MARK_PR_SKIPPED,
+    _pr_lock,
+    _recorded_pr_url,
+    merge_pr,
+    open_pr,
+    poll_pr,
+    run_command,
+)
+from .prmode import Runner as GitRunner
 from .state import (
     META_FILE,
     append_status,
@@ -50,6 +62,9 @@ PLAN_RELATIVE_PATH = ("crew", "plan.json")
 #: Where a successfully merged slice's branch is renamed, so the ``clk/`` namespace stays free for a
 #: later plan with new slice ids. Renaming keeps the commit reachable (branch deletion is not done).
 ARCHIVED_BRANCH_PREFIX = "merged/clk/"
+
+#: The merge_task result when a PR opened but the merge is left to a later poll.
+RESULT_PR_OPEN = "pr-open"
 
 
 def _run_succeeded(result: Any) -> bool:
@@ -156,6 +171,7 @@ class CrewRunner:
         headless: Optional[Callable[[Any], Any]] = None,
         agent_name: str = "engineer",
         clk_cfg: Optional[Dict[str, Any]] = None,
+        git_runner: GitRunner = run_command,
     ) -> None:
         self.paths = paths
         self.agent_runner = agent_runner
@@ -173,9 +189,28 @@ class CrewRunner:
         self.headless = headless
         self.agent_name = agent_name
         self.clk_cfg = clk_cfg
+        self.git_runner = git_runner
 
     def _load_plan(self) -> Optional[Dict[str, Any]]:
         return load_plan(self.paths)
+
+    def _record_project_pr_yolo(self, task: Any) -> None:
+        """Record the project's yolo policy on a direct-PR slice at creation.
+
+        The slice is created ``local-only`` so its own mode does not override the
+        project default during setup; recording the resolved policy here means the
+        watcher reads one authoritative value instead of guessing from the mode.
+        """
+        policy = effective_policy(dict(self.clk_cfg or {}), task)
+        if policy.mode != MODE_DIRECT_PR:
+            return
+        meta_path = task_dir(self.paths, task.id) / META_FILE
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        raw["pr_yolo"] = bool(policy.yolo)
+        save_json(meta_path, raw)
 
     def maybe_run(self, plan_phase: Any = None) -> Optional[List[Any]]:
         """The crew results when a disjoint plan is present, else ``None`` (today's behaviour)."""
@@ -212,6 +247,7 @@ class CrewRunner:
             worktree = self._create_worktree(task_id)
             task.worktree = str(worktree)
             save_json(task_dir(self.paths, task_id) / META_FILE, task.to_dict())
+            self._record_project_pr_yolo(task)
             append_status(self.paths, task_id, "STARTED", task.title)
             tasks.append(task)
             ordered_slots.append(task)
@@ -325,7 +361,7 @@ class CrewRunner:
             if result.degraded:
                 append_status(self.paths, task.id, MARK_PR_DEGRADED, result.reason)
                 logger.warning("crew: %s degrades to local-only: %s", task.id, result.reason)
-                append_status(self.paths, task.id, "PR_LOCAL_MERGE", "local merge in place of PR")
+                append_status(self.paths, task.id, MARK_PR_SKIPPED, "local merge ran in place of PR")
             elif not result.ok:
                 append_status(self.paths, task.id, "FAILED", result.reason)
                 logger.warning("crew: %s could not open a PR: %s", task.id, result.reason)
@@ -334,7 +370,7 @@ class CrewRunner:
                 append_status(self.paths, task.id, MARK_PR_OPENED, result.url or result.reason)
                 logger.info("crew: opened PR for %s: %s", task.id, result.url)
                 if not policy.yolo:
-                    return "pr-open"
+                    return RESULT_PR_OPEN
         if result.degraded:
             return self._merge_local(task)
         status = poll_pr(self.paths, task)
@@ -342,14 +378,19 @@ class CrewRunner:
             current = fold_status(self.paths, task.id).get("status")
             if current != MARK_PR_OPENED:
                 return str(current).lower()
+            if _recorded_pr_url(self.paths, task) != result.url:
+                return RESULT_PR_OPEN
             merged = merge_pr(self.paths, task, status)
-            if merged.ok:
-                append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
-                self._cleanup_merged_slice(task)
-                return "merged"
-            append_status(self.paths, task.id, "PR_WAITING", merged.reason)
-            logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
-            return "pr-waiting"
+            with _pr_lock(self.paths, task):
+                if _recorded_pr_url(self.paths, task) != result.url:
+                    return RESULT_PR_OPEN
+                if merged.ok:
+                    append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
+                    self._cleanup_merged_slice(task)
+                    return "merged"
+                append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+                logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
+                return "pr-waiting"
 
     def _merge_local(self, task: Any) -> Any:
         """Fence each merge attempt separately so cancellation can interrupt repair."""
@@ -480,7 +521,7 @@ class CrewRunner:
 
     def _cleanup_merged_slice(self, task: Any) -> None:
         """Detach a clean merged slice's worktree (non-forced) and archive its branch."""
-        directory = wt_dir(self.paths, task.id)
+        directory = Path(task.worktree) if task.worktree else wt_dir(self.paths, task.id)
         if directory.exists():
             try:
                 self._git(["worktree", "remove", str(directory)])
@@ -531,9 +572,7 @@ class CrewRunner:
 
     def _git(self, args: List[str]) -> str:
         try:
-            result = subprocess.run(
-                ["git", *args], cwd=str(self.paths.root), capture_output=True, text=True,
-            )
+            result = self.git_runner(["git", *args], cwd=self.paths.root)
         except OSError as exc:
             raise MergeConflict(str(exc)) from exc
         if result.returncode != 0:

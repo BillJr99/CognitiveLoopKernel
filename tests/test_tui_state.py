@@ -61,12 +61,12 @@ def test_set_phase_toggles_busy(state: DashboardState) -> None:
     assert state.busy is False
 
 
-def test_request_and_clear_stop(state: DashboardState) -> None:
-    assert not state.is_stop_requested()
+def test_a_deliberate_pause_keeps_the_pending_stop(state: DashboardState) -> None:
+    # A paused loop keeps a pending /stop instead of dropping it with the clear.
     state.request_stop()
-    assert state.is_stop_requested()
-    state.clear_stop()
-    assert not state.is_stop_requested()
+    state.pause()
+    assert state.is_stop_requested() is True
+    assert state.is_paused() is True
 
 
 def test_user_and_system_messages_routed_to_conversation(state: DashboardState) -> None:

@@ -25,8 +25,19 @@ from ...config import Paths, load_clk_config
 from ...log import get_logger
 from .backends import BackendHandle
 from .markers import HEARTBEAT, MarkerRead, read_marker
-from .modes import effective_policy
-from .prmode import MARK_PR_CLOSED, MARK_PR_MERGED, MARK_PR_OPENED, _recorded_pr_url, merge_pr, poll_pr, run_command
+from .modes import MODE_DIRECT_PR, effective_crew_policy
+from .prmode import (
+    MARK_PR_CLOSED,
+    MARK_PR_LOST,
+    MARK_PR_MERGED,
+    MARK_PR_OPENED,
+    MARK_PR_WAITING,
+    _pr_lock,
+    _recorded_pr_url,
+    merge_pr,
+    poll_pr,
+    run_command,
+)
 from .state import (
     STATUS_DEAD,
     CrewTask,
@@ -216,21 +227,6 @@ def drain_wakes(
         time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
 
-def _last_line_is(paths: Paths, task_id: str, marker: str, text: str) -> bool:
-    """Whether the task's last ``status.log`` line already records this marker and text."""
-    try:
-        lines = (task_dir(paths, task_id) / "status.log").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return False
-    if not lines:
-        return False
-    tail = lines[-1].split(" ", 1)
-    if len(tail) != 2:
-        return False
-    want = marker if not text else f"{marker} {text}"
-    return tail[1] == want
-
-
 class Watcher:
     """Poll crew state and turn actionable changes into durable wakes."""
 
@@ -254,12 +250,9 @@ class Watcher:
         self.backend = backend
         self.alive_fn = alive_fn
         self.now = now
-        try:
-            self.clk_cfg: Dict[str, Any] = dict(config if config is not None else load_clk_config(paths))
-        except Exception:  # noqa: BLE001 - watcher must not fail on a bad config
-            self.clk_cfg = {}
         self.wedge = wedge if wedge is not None else WedgeLadder(paths, config=config, now=now, runner=runner)
         crew = _crew_config(paths, config)
+        self.crew_config = crew
         self.poll_s = _positive(poll_s if poll_s is not None else crew.get("poll_s", DEFAULT_POLL_S), DEFAULT_POLL_S)
         self.heartbeat_s = _positive(
             heartbeat_s if heartbeat_s is not None else crew.get("heartbeat_s", DEFAULT_HEARTBEAT_S),
@@ -452,39 +445,84 @@ class Watcher:
     def _cleanup_pr_worktree(self, task: CrewTask) -> None:
         from .runner import CrewRunner
 
-        CrewRunner(self.paths)._cleanup_merged_slice(task)
+        CrewRunner(self.paths, git_runner=self.pr_runner)._cleanup_merged_slice(task)
+
+    def _pr_yolo_for(self, task: CrewTask) -> bool:
+        """The merge policy for one PR: recorded on the task, then its mode, then the default.
+
+        A policy recorded when the PR opened (or when the slice was created) wins,
+        so a later tick does not re-read the project config. A task with its own
+        ``direct-pr`` mode then uses that mode. Only a task with no policy of its
+        own falls back to the watcher's ``pr_yolo`` constructor flag.
+        """
+        meta_path = task_dir(self.paths, task.id) / "meta.json"
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict) and raw.get("pr_yolo") is not None:
+            return bool(raw.get("pr_yolo"))
+        # `crew_config` is the crew block; the shared helper wraps it so this
+        # resolves exactly like the runner's outer config.
+        policy = effective_crew_policy(dict(self.crew_config or {}), task)
+        if policy.mode == MODE_DIRECT_PR:
+            return bool(policy.yolo)
+        return bool(self.pr_yolo)
+
+    def _record_pr_waiting(self, task: CrewTask, reason: str, last_status: str) -> None:
+        """Record a PR that is not green yet once, so a red PR does not grow the log every tick.
+
+        The PR is still polled on every tick; only the status line is deduped, so
+        ``status.log`` keeps one ``PR_WAITING`` entry while the checks stay red.
+        """
+        if last_status == MARK_PR_WAITING:
+            return
+        append_status(self.paths, task.id, MARK_PR_WAITING, reason)
 
     def _poll_pr_task(self, task: CrewTask) -> None:
-        """Observe until closed or merged. Only yolo may merge a green PR."""
         folded = fold_status(self.paths, task.id)
         status = str(folded.get("status") or "")
-        if status not in {MARK_PR_OPENED, "PR_WAITING", "PR_POLLED"}:
+        if status not in {MARK_PR_OPENED, MARK_PR_WAITING, "PR_POLLED"}:
             return
-        try:
-            yolo = self.pr_yolo or effective_policy(self.clk_cfg, task).yolo
-        except Exception:  # noqa: BLE001 - a bad policy must not stop the sweep
-            yolo = self.pr_yolo
-        pr_status = poll_pr(self.paths, task, runner=self.pr_runner)
+        if task.status == STATUS_DEAD or not self._alive(task):
+            return
+        target = _recorded_pr_url(self.paths, task)
+        yolo = self._pr_yolo_for(task)
+        pr = poll_pr(self.paths, task, runner=self.pr_runner, target=target) if target else None
         with operation_lock(self.paths, task.id):
-            if fold_status(self.paths, task.id).get("status") != status:
-                return
-            if pr_status.available and (
-                not pr_status.target or pr_status.target != _recorded_pr_url(self.paths, task)
+            if (
+                fold_status(self.paths, task.id).get("status") != status
+                or _recorded_pr_url(self.paths, task) != target
+                or self._pr_yolo_for(task) != yolo
             ):
                 return
-            if not yolo and pr_status.state not in {"MERGED", "CLOSED"}:
-                detail = pr_status.state or "unavailable"
-                if not _last_line_is(self.paths, task.id, "PR_POLLED", detail):
-                    append_status(self.paths, task.id, "PR_POLLED", detail)
+            if pr is None:
+                append_status(self.paths, task.id, MARK_PR_LOST, "no recorded PR url to poll")
                 return
-            merged = merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
-            if merged.ok:
-                append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
-                self._cleanup_pr_worktree(task)
-            elif pr_status.state == "CLOSED":
-                append_status(self.paths, task.id, MARK_PR_CLOSED, merged.reason)
-            elif not _last_line_is(self.paths, task.id, "PR_WAITING", merged.reason):
-                append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+            if not pr.available:
+                if yolo:
+                    self._record_pr_waiting(task, "PR view unavailable", status)
+                return
+            if pr.target != target:
+                return
+            if not yolo and pr.state == "OPEN":
+                if status != "PR_POLLED":
+                    reason = f"state={pr.state} merge_state={pr.merge_state}"
+                    self._log_triage(task, "pr-waiting", MarkerRead(name=MARK_PR_WAITING, reason=reason))
+                    append_status(self.paths, task.id, "PR_POLLED", reason)
+                return
+            merged = merge_pr(self.paths, task, pr, runner=self.pr_runner, target=target)
+            with _pr_lock(self.paths, task):
+                if _recorded_pr_url(self.paths, task) != target:
+                    return
+                if merged.ok:
+                    append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
+                    self._cleanup_pr_worktree(task)
+                elif pr.state == "CLOSED":
+                    append_status(self.paths, task.id, MARK_PR_LOST, merged.reason)
+                    append_status(self.paths, task.id, MARK_PR_CLOSED, merged.reason)
+                else:
+                    self._record_pr_waiting(task, merged.reason, status)
 
     def tick(self) -> List[Dict[str, Any]]:
         """One poll: classify every task, log benign ticks and queue wakes."""

@@ -185,7 +185,9 @@ gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). Only a missing
 `gh` binary or an absent `origin` permits a local merge. A rejected push or
 failed PR creation stops the operation and records the failure.
 
-The watcher checks open PRs until it sees a merge or closure. Without
+The watcher retries incomplete views and checks open PRs until it sees a
+merge or closure. A replacement PR keeps its own status and worktree.
+The watcher reports a manual PR once and continues checking for closure. Without
 `+yolo`, you merge the PR yourself. With `+yolo`, the runner and watcher
 read `state,mergeStateStatus,headRefOid` together. For an open, clean PR,
 `gh pr merge --merge --match-head-commit` pins the merge to that commit.

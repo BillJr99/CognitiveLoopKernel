@@ -11,20 +11,22 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import re
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Protocol, Sequence
+from typing import Any, Callable, Dict, Iterator, Optional, Protocol, Sequence
 from urllib.parse import urlsplit
 
 from ...config import Paths, save_json
 from ...log import get_logger
 from .modes import ShipPolicy
-from .state import META_FILE, task_dir
+from .state import META_FILE, append_status, task_dir
 
 logger = get_logger(__name__)
 
@@ -35,10 +37,17 @@ PR_BODY_FILE = "PR_BODY.md"
 #: A remote with no URL (no ``origin``) means there is nowhere to push.
 NO_REMOTE = "no remote"
 
-#: The marker written when a PR opens, when it degrades, and when it merges.
+#: The markers written as a PR moves through open, poll, merge or give up.
 MARK_PR_OPENED = "PR_OPENED"
 MARK_PR_DEGRADED = "PR_DEGRADED"
+MARK_PR_LOST = "PR_LOST"
+MARK_PR_SKIPPED = "PR_SKIPPED"
 MARK_PR_MERGED = "PR_MERGED"
+#: A PR whose checks are not green yet; recorded once while the watcher waits.
+MARK_PR_WAITING = "PR_WAITING"
+#: A crewmate's title/body file that exists but could not be read, so the generated text was used.
+MARK_PR_TEXT_FALLBACK = "PR_TEXT_FALLBACK"
+
 #: The marker written when the PR is closed unmerged: terminal, the watcher drops the task.
 MARK_PR_CLOSED = "PR_CLOSED"
 
@@ -103,38 +112,80 @@ def _pr_text(paths: Paths, task: Any, policy: ShipPolicy) -> tuple[str, str]:
     if not policy.pr_manual:
         return default_title, default_body
     directory = task_dir(paths, task.id)
-    title = _read_override(directory / PR_TITLE_FILE, default_title)
-    body = _read_override(directory / PR_BODY_FILE, default_body)
+
+    def note(path: Path, exc: OSError) -> None:
+        append_status(paths, task.id, MARK_PR_TEXT_FALLBACK, f"{path.name}: {exc}")
+
+    title = _read_override(directory / PR_TITLE_FILE, default_title, note=note)
+    body = _read_override(directory / PR_BODY_FILE, default_body, note=note)
     return title, body
 
 
-def _read_override(path: Path, default: str) -> str:
-    """A crewmate's override file, stripped; the default when it is absent or blank."""
+def _read_override(
+    path: Path,
+    default: str,
+    *,
+    note: Optional[Callable[[Path, OSError], None]] = None,
+) -> str:
+    """A crewmate's override file, stripped; the default when it is absent or blank.
+
+    A file that exists but cannot be read is reported through ``note`` (a status
+    line) as well as the log, so the fallback to the generated text is visible.
+    """
     try:
         text = path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return default
     except OSError as exc:
         logger.warning("crew: cannot read %s: %s", path, exc)
+        if note is not None:
+            note(path, exc)
         return default
     return text or default
 
 
-def _record_pr(paths: Paths, task: Any, url: str, *, state: str = "open") -> None:
-    """Store the PR url/state on the task's ``meta.json`` so a later tick can find it."""
-    path = task_dir(paths, task.id) / META_FILE
-    try:
-        raw: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
-    raw.pop("pr_merge_requested", None)
-    raw.pop("pr_merge_requested_at", None)
-    raw["pr_url"] = url
-    raw["pr_state"] = state
-    save_json(path, raw)
+@contextmanager
+def _pr_lock(paths: Paths, task: Any) -> Iterator[None]:
+    """Serialize PR updates across processes, even when save_json replaces meta.json."""
+    directory = task_dir(paths, task.id)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".pr.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _record_pr(
+    paths: Paths,
+    task: Any,
+    url: str,
+    *,
+    state: str = "open",
+    pr_yolo: Optional[bool] = None,
+) -> bool:
+    """Store the PR url/state on the task's ``meta.json`` so a later tick can find it.
+
+    ``pr_yolo`` records the merge policy that was in force when the PR opened, so
+    a later tick does not have to re-read the project config.
+    """
+    with _pr_lock(paths, task):
+        path = task_dir(paths, task.id) / META_FILE
+        try:
+            raw: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        if raw.get("pr_url") not in (None, "", url) and state in {"merged", "closed"}:
+            return False
+        raw.pop("pr_merge_requested", None)
+        raw.pop("pr_merge_requested_at", None)
+        raw["pr_url"] = url
+        raw["pr_state"] = state
+        if pr_yolo is not None:
+            raw["pr_yolo"] = bool(pr_yolo)
+        save_json(path, raw)
     logger.info("crew: recorded PR url for %s: %s", task.id, url)
+    return True
 
 
 def open_pr(
@@ -210,7 +261,7 @@ def open_pr(
             reason="gh pr create returned no PR url; nothing recorded",
         )
     # Creation already succeeded. Keep the URL even when an SSH alias prevents verification.
-    _record_pr(paths, task, url, state="open")
+    _record_pr(paths, task, url, state="open", pr_yolo=policy.yolo)
     try:
         _pr_target(url, remote.stdout)
     except ValueError:
@@ -233,16 +284,27 @@ def _recorded_pr_url(paths: Paths, task: Any) -> str:
     return str(raw.get("pr_url") or "")
 
 
-def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
-    """Read a PR's state and merge status; ``available`` is False when gh cannot answer."""
-    worktree = Path(task.worktree)
-    url = _recorded_pr_url(paths, task)
-    argv = ["gh", "pr", "view"]
-    if url:
-        argv.append(url)
-    argv.extend(["--json", "state,mergeStateStatus,headRefOid"])
+def poll_pr(
+    paths: Paths,
+    task: Any,
+    runner: Runner = run_command,
+    *,
+    target: Optional[str] = None,
+) -> PrStatus:
+    """Read a PR's state and merge status; ``available`` is False when there is no target.
+
+    The recorded PR url is the default target; an explicit ``target`` overrides it.
+    Without either, ``gh pr view`` would fall back to the current branch, which can
+    inspect a different PR, so the call is refused. The call runs from the repo
+    root, not the slice worktree, so a worktree removed after the PR opened
+    cannot turn the poll into a missing-directory failure.
+    """
+    url = target or _recorded_pr_url(paths, task)
+    if not url:
+        return PrStatus(available=False)
+    argv = ["gh", "pr", "view", url, "--json", "state,mergeStateStatus,headRefOid"]
     try:
-        result = runner(argv, cwd=worktree)
+        result = runner(argv, cwd=paths.root)
     except (FileNotFoundError, OSError):
         return PrStatus(available=False)
     if result.returncode != 0:
@@ -254,6 +316,8 @@ def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
     if not isinstance(payload, dict):
         return PrStatus(available=False)
     state = str(payload.get("state") or "")
+    if state not in {"OPEN", "CLOSED", "MERGED"}:
+        return PrStatus(available=False)
     merge_state = str(payload.get("mergeStateStatus") or "")
     return PrStatus(
         state=state,
@@ -369,63 +433,37 @@ def merge_pr(
     task: Any,
     status: PrStatus,
     runner: Runner = run_command,
+    *,
+    target: Optional[str] = None,
 ) -> PrResult:
     """Merge a PR with ``gh pr merge`` only when it is open and clean.
 
     An already-merged PR is a no-op success. Anything else is reported as not
     green and left alone, so the caller can wait for the checks.
     """
-    if status.merged or status.state == "MERGED":
-        url = _recorded_pr_url(paths, task)
-        if not url:
-            # Nothing was recorded and nothing is left to do: that is success.
-            return PrResult(ok=True, degraded=False, reason="already merged")
-        # A status with no target of its own (or no inspection at all) cannot prove
-        # it describes the recorded PR, so it must not authorize recording it merged.
-        if not status.available or not status.target:
-            return PrResult(
-                ok=False,
-                degraded=False,
-                reason="PR status carries no target; refusing to record it as merged",
-            )
-        if status.target != url:
-            return PrResult(
-                ok=False,
-                degraded=False,
-                reason=f"PR status was read from {status.target}, not {url}; refusing to merge",
-            )
-        _record_pr(paths, task, url, state="merged")
+    recorded = _recorded_pr_url(paths, task)
+    url = target or recorded
+    if not url and (status.merged or status.state == "MERGED"):
         return PrResult(ok=True, degraded=False, reason="already merged")
-    if status.state == "CLOSED":
-        # A closed PR is terminal (rejected or closed unmerged); never poll it again.
-        _record_pr(paths, task, _recorded_pr_url(paths, task), state="closed")
-        return PrResult(ok=False, degraded=False, reason="PR closed without merging")
-    if status.state != "OPEN" or status.merge_state != "CLEAN":
-        return PrResult(
-            ok=False, degraded=False,
-            reason=f"PR not green: state={status.state} merge_state={status.merge_state}",
-        )
-    worktree = Path(task.worktree)
-    url = _recorded_pr_url(paths, task)
+    if status.state not in {"MERGED", "CLOSED"} and not status.merged and (
+        status.state != "OPEN" or status.merge_state != "CLEAN"
+    ):
+        return PrResult(ok=False, degraded=False,
+                        reason=f"PR not green: state={status.state} merge_state={status.merge_state}")
     if not url:
         return PrResult(ok=False, degraded=False, reason="no recorded PR url to merge")
-    # The status must be an actual inspection of this PR; a stale or untargeted
-    # result for another PR must never authorize this merge.
     if not status.available or not status.target:
-        return PrResult(
-            ok=False,
-            degraded=False,
-            reason="PR status carries no target; refusing to merge",
-        )
-    if status.target != url:
-        return PrResult(
-            ok=False,
-            degraded=False,
-            reason=(
-                "PR status was read from "
-                f"{status.target}, not {url}; refusing to merge"
-            ),
-        )
+        return PrResult(ok=False, degraded=False, reason="PR status carries no target; refusing to merge")
+    if status.target != url or (recorded and recorded != url):
+        return PrResult(ok=False, degraded=False,
+                        reason=f"PR status was read from {status.target}, not {recorded or url}; refusing to merge")
+    if status.merged or status.state == "MERGED":
+        if not _record_pr(paths, task, url, state="merged"):
+            return PrResult(ok=False, degraded=False, reason="tracked PR changed")
+        return PrResult(ok=True, degraded=False, reason="already merged")
+    if status.state == "CLOSED":
+        _record_pr(paths, task, url, state="closed")
+        return PrResult(ok=False, degraded=False, reason="PR closed without merging")
     if not status.head_oid:
         return PrResult(ok=False, degraded=False, reason="missing inspected PR head")
     # Persist intent before contacting GitHub, including across a process restart.
@@ -437,7 +475,8 @@ def merge_pr(
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return PrResult(ok=False, degraded=False, reason="cannot verify pending merge")
         if pr["state"] == "MERGED":
-            _record_pr(paths, task, url, state="merged")
+            if not _record_pr(paths, task, url, state="merged"):
+                return PrResult(ok=False, degraded=False, reason="tracked PR changed")
             return PrResult(ok=True, degraded=False, reason="already merged")
         if not _idle(pr) or _settling_seconds(meta) or pr.get("headRefOid") != status.head_oid:
             return PrResult(ok=False, degraded=False, reason="awaiting merge confirmation")
@@ -446,12 +485,17 @@ def merge_pr(
             _origin_target(paths, url, runner)
         except (ValueError, OSError):
             return _unverified_pr(url)
-    meta["pr_merge_requested"] = status.head_oid
-    meta["pr_merge_requested_at"] = time.time()
-    save_json(path, meta, raise_on_error=True)
+    with _pr_lock(paths, task):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        if meta.get("pr_url") not in (None, "", url):
+            return PrResult(ok=False, degraded=False, reason="tracked PR changed")
+        meta["pr_url"] = url
+        meta["pr_merge_requested"] = status.head_oid
+        meta["pr_merge_requested_at"] = time.time()
+        save_json(path, meta, raise_on_error=True)
     argv = ["gh", "pr", "merge", url, "--merge", "--match-head-commit", status.head_oid]
     try:
-        merged = runner(argv, cwd=worktree)
+        merged = runner(argv, cwd=paths.root)
     except (FileNotFoundError, OSError) as exc:
         return PrResult(ok=False, degraded=True, reason=f"gh pr merge failed: {exc}")
     if merged.returncode != 0:
@@ -460,8 +504,11 @@ def merge_pr(
             reason=f"gh pr merge failed: {merged.stderr.strip() or merged.stdout.strip()}",
         )
     # A successful command can mean only that the merge queue accepted the PR.
-    confirmed = poll_pr(paths, task, runner=runner)
+    if _recorded_pr_url(paths, task) != url:
+        return PrResult(ok=False, degraded=False, reason="tracked PR changed")
+    confirmed = poll_pr(paths, task, runner=runner, target=url)
     if not (confirmed.merged and confirmed.target == url and _recorded_pr_url(paths, task) == url):
         return PrResult(ok=False, degraded=False, reason="awaiting merge confirmation")
-    _record_pr(paths, task, url, state="merged")
+    if not _record_pr(paths, task, url, state="merged"):
+        return PrResult(ok=False, degraded=False, reason="tracked PR changed")
     return PrResult(ok=True, degraded=False, reason="merged")

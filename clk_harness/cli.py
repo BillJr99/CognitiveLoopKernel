@@ -386,6 +386,10 @@ def cmd_prompt(args: argparse.Namespace) -> int:
         prompts = _prompts_from_markdown(file_path.read_text(encoding="utf-8"))
     elif not args.prompts and not sys.stdin.isatty():
         piped = sys.stdin.read().strip()
+        if piped.startswith("/"):
+            from .tui.commands import run_headless_slash
+
+            return run_headless_slash(project_paths(), piped.splitlines())
         if piped:
             prompts = [piped]
     else:
@@ -1778,6 +1782,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 def cmd_resume_or_tui() -> int:
     """Handle bare `clk`: resume cwd project, create from piped stdin, or open TUI prompt."""
 
+    # Read piped stdin once: either it is a batch of slash commands or the prompt.
+    piped_text = None
+    if not sys.stdin.isatty():
+        piped_text = sys.stdin.read()
+    if piped_text is not None and piped_text.strip().startswith("/"):
+        from .tui.commands import run_headless_slash
+
+        return run_headless_slash(project_paths(), piped_text.splitlines())
+
     # Check if we're in an initialized CLK project
     paths = project_paths()
     if is_initialized(paths) and (paths.root / ".clk").exists():
@@ -1787,14 +1800,13 @@ def cmd_resume_or_tui() -> int:
         return tui_run()
 
     # Piped stdin with no prompt argument: treat it as the prompt.
-    if not sys.stdin.isatty():
-        piped = sys.stdin.read().strip()
-        if piped:
-            print("Creating project from piped prompt...", file=sys.stderr)
-            ns = argparse.Namespace(
-                file=None, name=None, headless=False, separate=False, prompts=[piped]
-            )
-            return cmd_prompt(ns)
+    if piped_text is not None and piped_text.strip():
+        piped = piped_text.strip()
+        print("Creating project from piped prompt...", file=sys.stderr)
+        ns = argparse.Namespace(
+            file=None, name=None, headless=False, separate=False, prompts=[piped]
+        )
+        return cmd_prompt(ns)
 
     # No project initialized - open TUI prompt
     print("Opening TUI prompt...", file=sys.stderr)
