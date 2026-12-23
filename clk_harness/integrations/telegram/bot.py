@@ -543,6 +543,31 @@ def _load_seen(path: Path) -> Dict[int, Set[str]]:
     return seen
 
 
+#: The seen log is read back on a restart to skip old wakes; keep it bounded.
+_SEEN_LOG_MAX_LINES = 2_000
+
+
+def _trim_wake_seen_log(path: Path) -> None:
+    """Keep the newest `_SEEN_LOG_MAX_LINES` lines, rewriting atomically."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        log.warning("crew wake seen-log read failed for %s: %s", path, exc)
+        return
+    if len(lines) <= _SEEN_LOG_MAX_LINES:
+        return
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        tmp.write_text("\n".join(lines[-_SEEN_LOG_MAX_LINES:]) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("crew wake seen-log trim failed for %s: %s", path, exc)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def _record_seen(path: Path, chat_id: int, event_id: str) -> None:
     """Remember one delivered event durably; a failed write only risks a repeat."""
     try:
@@ -551,7 +576,6 @@ def _record_seen(path: Path, chat_id: int, event_id: str) -> None:
             handle.flush()
     except OSError as exc:
         log.warning("crew wake seen-log write failed for %s: %s", path, exc)
-    # Trim the wake seen log to prevent unbounded growth
     _trim_wake_seen_log(path)
 
 async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no cover
@@ -562,9 +586,11 @@ async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no 
     replayed. The loop polls once before its first sleep, then every two seconds.
     """
     seen_by_root: Dict[Path, Dict[int, Set[str]]] = {}
+    failures: Dict[int, int] = {}
+    dead: Set[int] = set()
     while True:
         for chat_id, root in sorted(_wake_targets(state).items()):
-            if root is None:
+            if root is None or chat_id in dead:
                 continue
             try:
                 paths = Paths(root=root)
@@ -597,13 +623,14 @@ async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no 
                     await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
                 except Exception as exc:
                     # Leave the event unseen so the next poll (or a restart) retries it.
-                    log.warning("send_message to %s failed: %s", chat_id, exc)
-                    # After 5 failed attempts, stop retrying to avoid infinite loop
-                    attempt += 1
-                    if attempt >= 4:
-                        log.warning("give up retrying send for %s after 5 attempts", chat_id)
-                        break
+                    n = failures.get(chat_id, 0) + 1
+                    failures[chat_id] = n
+                    log.warning("send_message to %s failed (attempt %s): %s", chat_id, n, exc)
+                    if n >= 5:
+                        log.warning("give up retrying send for %s after %s attempts", chat_id, n)
+                        dead.add(chat_id)
                     continue
+                failures.pop(chat_id, None)
                 seen_for_chat.add(event_id)
                 _record_seen(_seen_path(root), chat_id, event_id)
         await asyncio.sleep(2.0)
