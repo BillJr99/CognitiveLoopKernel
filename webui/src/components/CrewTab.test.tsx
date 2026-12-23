@@ -55,9 +55,13 @@ it("dates stale cards when a refresh fails", () => {
   expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(true);
 });
 
-it("warns when GitHub has not confirmed withdrawal", async () => {
-  cancel.mockRejectedValueOnce(new ApiError("merge_pending", "GitHub may still merge this pull request.", 409));
+it.each([
+  ["merge_pending", "GitHub may still merge this pull request."],
+  ["pr_merged", "GitHub already merged this pull request."],
+  ["serial_running", "This task is already running on the main tree."],
+])("shows the reason cancellation was refused for %s", async (code, message) => {
+  cancel.mockRejectedValueOnce(new ApiError(code, message, 409));
   render(<CrewTab />);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  expect((await screen.findByRole("alert")).textContent).toContain("GitHub may still merge");
+  expect((await screen.findByRole("alert")).textContent).toContain(message);
 });

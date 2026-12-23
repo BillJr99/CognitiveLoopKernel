@@ -142,7 +142,7 @@ export function CrewTab() {
     try {
       await cancel.mutateAsync(taskId);
     } catch (error) {
-      setCancelError(error instanceof ApiError && error.code === "merge_pending"
+      setCancelError(error instanceof ApiError && ["merge_pending", "pr_merged", "serial_running"].includes(error.code)
         ? error.message
         : `Could not cancel ${taskId}. Refresh the task list and try again.`);
     } finally {

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol, Sequence
@@ -127,6 +128,7 @@ def _record_pr(paths: Paths, task: Any, url: str, *, state: str = "open") -> Non
     if not isinstance(raw, dict):
         raw = {}
     raw.pop("pr_merge_requested", None)
+    raw.pop("pr_merge_requested_at", None)
     raw["pr_url"] = url
     raw["pr_state"] = state
     save_json(path, raw)
@@ -245,52 +247,81 @@ def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
     )
 
 
-def withdraw_merge(paths: Paths, task: Any) -> bool:
-    """Confirm withdrawal before accepting a local cancel. Caller holds the task lock."""
+_GRAPHQL = ["gh", "api", "graphql", "--hostname", "github.com"]
+
+
+def _inspect_merge(paths: Paths, url: str, runner: Runner) -> Dict[str, Any]:
+    """Read the recorded PR on its own host. Incomplete replies never mean idle."""
+    match = re.fullmatch(r"https://github[.]com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)", url)
+    if not match:
+        raise ValueError("unsupported PR URL")
+    owner, repo, number = match.groups()
+    query = (
+        "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
+        "pullRequest(number:$number){id state headRefOid isInMergeQueue autoMergeRequest{enabledAt}}}}"
+    )
+    result = runner([*_GRAPHQL, "-f", "query=" + query, "-f", "owner=" + owner,
+                     "-f", "repo=" + repo, "-F", "number=" + number], cwd=paths.root)
+    if result.returncode:
+        raise ValueError("PR lookup failed")
+    data = json.loads(result.stdout)
+    if data.get("errors"):
+        raise ValueError("PR query failed")
+    pr = data["data"]["repository"]["pullRequest"]
+    if not pr["id"] or pr["state"] not in {"OPEN", "MERGED", "CLOSED"}:
+        raise ValueError("unknown PR state")
+    if pr["state"] == "OPEN" and (
+        not isinstance(pr["isInMergeQueue"], bool) or "autoMergeRequest" not in pr
+    ):
+        raise ValueError("unknown merge state")
+    return dict(pr)
+
+
+def _idle(pr: Dict[str, Any]) -> bool:
+    return pr["state"] == "OPEN" and not pr["isInMergeQueue"] and pr["autoMergeRequest"] is None
+
+
+def _live_merge(paths: Paths, url: str, meta: Dict[str, Any], runner: Runner) -> Dict[str, Any]:
+    pr = _inspect_merge(paths, url, runner)
+    # A newly accepted request can take a moment to appear in the queue.
+    if _idle(pr) and meta.get("pr_merge_requested") and time.time() - meta.get("pr_merge_requested_at", 0) < 10:
+        time.sleep(0.5)
+        current = _inspect_merge(paths, url, runner)
+        if current["id"] != pr["id"]:
+            raise ValueError("PR changed during lookup")
+        return current
+    return pr
+
+
+def withdraw_merge(paths: Paths, task: Any) -> str:
+    """Reconcile even older PRs that have no intent marker. Caller holds the task lock."""
     try:
         meta = json.loads((task_dir(paths, task.id) / META_FILE).read_text(encoding="utf-8"))
-        head = meta.get("pr_merge_requested")
-        if not head:
-            return True
-        match = re.fullmatch(r"https://github[.]com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)", meta["pr_url"])
-        if not match:
-            return False
-        owner, repo, number = match.groups()
-
-        def inspect_pr() -> Dict[str, Any]:
-            query = (
-                "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
-                "pullRequest(number:$number){id state headRefOid isInMergeQueue autoMergeRequest{enabledAt}}}}"
-            )
-            result = run_command(["gh", "api", "graphql", "-f", "query=" + query, "-f", "owner=" + owner,
-                                  "-f", "repo=" + repo, "-F", "number=" + number], cwd=paths.root)
-            if result.returncode:
-                return {}
-            data = json.loads(result.stdout)
-            if data.get("errors"):
-                return {}
-            pr = data["data"]["repository"]["pullRequest"]
-            if pr["state"] != "OPEN" or pr["headRefOid"] != head:
-                return {}
-            return dict(pr)
-
-        pr = inspect_pr()
-        if pr["isInMergeQueue"] is True:
-            action = "dequeuePullRequest(input:{id:$id})"
-        elif pr["autoMergeRequest"] is not None:
-            action = "disablePullRequestAutoMerge(input:{pullRequestId:$id})"
-        else:
-            return False
-        mutation = "mutation($id:ID!){" + action + "{clientMutationId}}"
-        result = run_command(["gh", "api", "graphql", "-f", "query=" + mutation,
-                              "-f", "id=" + pr["id"]], cwd=paths.root)
-        if result.returncode or json.loads(result.stdout).get("errors"):
-            return False
-        current = inspect_pr()
-        return (current["id"] == pr["id"] and current["isInMergeQueue"] is False
-                and current["autoMergeRequest"] is None)
+        url = meta.get("pr_url") or meta.get("pr")
+        if not url:
+            return "unknown" if meta.get("pr_merge_requested") else "clear"
+        pr = _live_merge(paths, url, meta, run_command)
+        if pr["state"] == "OPEN" and not _idle(pr):
+            if pr["isInMergeQueue"]:
+                action = "dequeuePullRequest(input:{id:$id})"
+            else:
+                action = "disablePullRequestAutoMerge(input:{pullRequestId:$id})"
+            mutation = "mutation($id:ID!){" + action + "{clientMutationId}}"
+            # Even a failed reply may have taken effect. Verify on GitHub.
+            run_command([*_GRAPHQL, "-f", "query=" + mutation, "-f", "id=" + pr["id"]], cwd=paths.root)
+            current = _inspect_merge(paths, url, run_command)
+            if current["id"] != pr["id"]:
+                return "unknown"
+            pr = current
+        if pr["state"] == "MERGED":
+            _record_pr(paths, task, url, state="merged")
+            return "merged"
+        if pr["state"] == "CLOSED" or _idle(pr):
+            _record_pr(paths, task, url, state=pr["state"].lower())
+            return "clear"
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
-        return False
+        return "unknown"
+    return "unknown"
 
 
 def merge_pr(
@@ -361,17 +392,24 @@ def merge_pr(
     path = task_dir(paths, task.id) / META_FILE
     meta = json.loads(path.read_text(encoding="utf-8"))
     if meta.get("pr_merge_requested"):
-        return PrResult(ok=False, degraded=False, reason="awaiting merge confirmation")
+        try:
+            pr = _live_merge(paths, url, meta, runner)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return PrResult(ok=False, degraded=False, reason="cannot verify pending merge")
+        if pr["state"] == "MERGED":
+            _record_pr(paths, task, url, state="merged")
+            return PrResult(ok=True, degraded=False, reason="already merged")
+        if not _idle(pr) or pr.get("headRefOid") != status.head_oid:
+            return PrResult(ok=False, degraded=False, reason="awaiting merge confirmation")
     meta["pr_merge_requested"] = status.head_oid
+    meta["pr_merge_requested_at"] = time.time()
     save_json(path, meta, raise_on_error=True)
     argv = ["gh", "pr", "merge", url, "--merge", "--match-head-commit", status.head_oid]
     try:
         merged = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError) as exc:
-        _record_pr(paths, task, url)
         return PrResult(ok=False, degraded=True, reason=f"gh pr merge failed: {exc}")
     if merged.returncode != 0:
-        _record_pr(paths, task, url)
         return PrResult(
             ok=False, degraded=False,
             reason=f"gh pr merge failed: {merged.stderr.strip() or merged.stdout.strip()}",
