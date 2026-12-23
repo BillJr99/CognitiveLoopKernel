@@ -499,3 +499,38 @@ def test_a_failing_poll_does_not_end_the_push_task(ws, monkeypatch):
     telegram = Telegram()
     drive(make_state(1), telegram)
     assert len(telegram.sent) == 1
+
+
+# A message Telegram rejects for its content
+
+
+def test_a_rejected_notice_is_dropped_and_later_ones_arrive(ws, caplog):
+    queue(ws, wake(1, message="bad"), wake(2))
+
+    def hook(_n, _chat, text):
+        if "bad" in text:
+            raise BadRequest(f"Message rejected {LEAK}")
+
+    telegram = Telegram(hook)
+    state = make_state(1)
+    with caplog.at_level(logging.DEBUG):
+        drive(state, telegram)
+    texts = [text for _, text in telegram.sent]
+    assert texts == ["A crew notice could not be shown.", "Crew blocked: t2"]
+    assert telegram.calls == 4, "the bad one twice, the notice, the good one"
+    assert "BadRequest" in caplog.text and LEAK not in caplog.text
+    again = Telegram(hook)
+    drive(state, again)
+    assert again.calls == 0, "a dropped notice is not tried again"
+
+
+def test_a_rejected_notice_is_retried_once_as_plain_text(ws):
+    queue(ws, wake(1, message="odd\x00\x1b text"))
+
+    def hook(_n, _chat, text):
+        if "\x00" in text:
+            raise BadRequest("Text must be encoded in UTF-8")
+
+    telegram = Telegram(hook)
+    drive(make_state(1), telegram)
+    assert telegram.sent == [(1, "Crew blocked: t1\nodd text")]
