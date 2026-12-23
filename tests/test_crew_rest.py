@@ -311,6 +311,8 @@ async def test_cancel_pending_merge(client: AsyncClient, monkeypatch, queued, co
     mutations = []
 
     def run(argv, cwd=None):
+        if argv[0] == "git":
+            return prmode.CommandResult(0, "https://github.com/acme/repo.git", "")
         if argv[1] == "pr":
             return prmode.CommandResult(0, '{"state":"OPEN"}', "")
         assert argv[argv.index("--hostname") + 1] == "github.com"
@@ -417,6 +419,8 @@ async def test_cancel_reconciles_live_pr(client: AsyncClient, monkeypatch, scena
     reads, mutations = [], []
 
     def run(argv, cwd=None):
+        if argv[0] == "git":
+            return prmode.CommandResult(0, "https://github.com/acme/repo.git", "")
         if argv[1] == "pr":
             return prmode.CommandResult(int(scenario == "lost_reply"), '{"state":"OPEN"}', "")
         if scenario == "unavailable":
@@ -486,6 +490,8 @@ async def test_idle_merge_window(client: AsyncClient, monkeypatch, timestamp) ->
     calls = []
 
     def run(argv, cwd=None):
+        if argv[0] == "git":
+            return prmode.CommandResult(0, "https://github.com/acme/repo.git", "")
         calls.append(argv[2])
         pr = {"id": "node", "headRefOid": "abc", "state": "OPEN",
               "isInMergeQueue": False, "autoMergeRequest": None}

@@ -38,6 +38,8 @@ class FakeRunner:
         self.calls: List[Tuple[List[str], Optional[Path]]] = []
         self.missing = set(missing)
         self.results: Dict[Tuple[str, ...], CommandResult] = dict(results or {})
+        self.results.setdefault(("git", "remote", "get-url", "origin"),
+                                CommandResult(0, "https://github.com/acme/repo.git", ""))
 
     def __call__(self, argv: Sequence[str], cwd: Optional[Path] = None) -> CommandResult:
         args = [str(part) for part in argv]
@@ -428,6 +430,8 @@ def test_abandoned_merge_intent_allows_retry_only_after_live_check(tmp_path: Pat
     calls = []
 
     def run(argv, cwd=None):
+        if argv[0] == "git":
+            return CommandResult(0, "git@github.com:acme/repo.git", "")
         calls.append(argv[2])
         if argv[1] == "api":
             assert argv[argv.index("--hostname") + 1] == "github.com"
@@ -451,6 +455,8 @@ def test_withdraw_on_recorded_enterprise_host(tmp_path: Path, monkeypatch) -> No
     calls = []
 
     def run(argv, cwd=None):
+        if argv[:2] == ["git", "remote"]:
+            return CommandResult(0, "ssh://git@git.example.org/acme/repo.git", "")
         if argv[1] != "api":
             return CommandResult(0, url, "")
         calls.append(argv)
@@ -462,3 +468,21 @@ def test_withdraw_on_recorded_enterprise_host(tmp_path: Path, monkeypatch) -> No
     assert open_pr(paths, task, ShipPolicy(mode="direct-pr"), runner=run).url == url
     assert prmode.withdraw_merge(paths, task) == "clear"
     assert len(calls) == 3 and any("dequeuePullRequest" in arg for arg in calls[1])
+
+
+def test_mismatched_pr_host_refused_at_creation_and_on_restart(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew import prmode
+
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://other.example.org/acme/repo/pull/7"
+
+    def run(argv, cwd=None):
+        assert argv[1] != "api"
+        return CommandResult(0, "git@git.example.org:acme/repo.git" if argv[0] == "git" else url, "")
+
+    monkeypatch.setattr(prmode, "run_command", run)
+    assert not open_pr(paths, task, ShipPolicy(mode="direct-pr"), runner=run).ok
+    assert not prmode._recorded_pr_url(paths, task)
+    _record_pr(paths, task, url)
+    assert prmode.withdraw_merge(paths, task) == "unknown"
