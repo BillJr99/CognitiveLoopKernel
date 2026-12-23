@@ -379,6 +379,10 @@ async def test_cancel_during_conflict_recovery(client: AsyncClient, monkeypatch,
             assert entered.wait(2)
             cancel = pool.submit(crew_api.crew_cancel, wid, task.id)
             if phase == "serial":
+                from clk_harness.orchestration.crew.watcher import Watcher
+
+                Watcher(paths, alive_fn=lambda _: False).start()
+                assert crew_state.fold_status(paths, task.id)["status"] == "SERIAL"
                 with pytest.raises(HTTPException) as refused:
                     cancel.result(timeout=1)
                 assert refused.value.status_code == 409
@@ -389,14 +393,14 @@ async def test_cancel_during_conflict_recovery(client: AsyncClient, monkeypatch,
             release.set()
         assert result.result(timeout=2) == (True if phase == "serial" else "cancelled")
     assert len(attempts) == 1
-    assert crew_state.fold_status(paths, task.id)["status"] == ("SERIAL" if phase == "serial" else "CANCELLED")
+    assert crew_state.fold_status(paths, task.id)["status"] == ("DONE" if phase == "serial" else "CANCELLED")
 
 
 @pytest.mark.parametrize("scenario", [
     "legacy", "unavailable", "merged", "closed", "stale", "delayed", "lost_reply", "merged_during_cancel",
 ])
 async def test_cancel_reconciles_live_pr(client: AsyncClient, monkeypatch, scenario) -> None:
-    from time import monotonic
+    from types import SimpleNamespace
 
     from clk_harness.orchestration.crew import prmode
 
@@ -408,6 +412,8 @@ async def test_cancel_reconciles_live_pr(client: AsyncClient, monkeypatch, scena
     path = crew_state.task_dir(paths, task.id) / "meta.json"
     if scenario in {"closed", "stale"}:
         path.write_text(json.dumps({**json.loads(path.read_text()), "pr_merge_requested": "abc"}))
+    now = 100.0
+    monkeypatch.setattr(prmode, "time", SimpleNamespace(time=lambda: now, sleep=lambda _: None))
     reads, mutations = [], []
 
     def run(argv, cwd=None):
@@ -418,7 +424,7 @@ async def test_cancel_reconciles_live_pr(client: AsyncClient, monkeypatch, scena
         if any("mutation" in arg for arg in argv):
             mutations.append(argv)
             return prmode.CommandResult(0, '{"data":{}}', "")
-        reads.append(monotonic())
+        reads.append(now)
         state = "OPEN"
         if scenario == "merged" or (scenario == "merged_during_cancel" and mutations):
             state = "MERGED"
@@ -438,6 +444,12 @@ async def test_cancel_reconciles_live_pr(client: AsyncClient, monkeypatch, scena
         assert json.loads(path.read_text())["pr_merge_requested"] == "abc"
     crew_state.append_status(paths, task.id, "PR_WAITING", "")
     response = await client.post(f"/api/workspaces/{wid}/crew/waiting/cancel")
+    if scenario == "delayed":
+        assert response.status_code == 409 and "still settling" in response.text
+        assert "10 seconds" in response.text and not mutations
+        assert json.loads(path.read_text())["pr_merge_requested"] == "abc"
+        now += 10
+        response = await client.post(f"/api/workspaces/{wid}/crew/waiting/cancel")
     final = crew_state.fold_status(paths, task.id)["status"]
     if scenario == "unavailable":
         assert response.status_code == 409 and "GitHub may still merge" in response.text
@@ -452,4 +464,59 @@ async def test_cancel_reconciles_live_pr(client: AsyncClient, monkeypatch, scena
     assert "pr_merge_requested" not in json.loads(path.read_text())
     assert len(mutations) == int(scenario in {"legacy", "lost_reply", "delayed", "merged_during_cancel"})
     if scenario == "delayed":
-        assert len(reads) == 3 and reads[1] - reads[0] >= 0.05
+        assert reads == [100, 110, 110]
+
+
+@pytest.mark.parametrize("timestamp", [100, 101, "bad", None])
+async def test_idle_merge_window(client: AsyncClient, monkeypatch, timestamp) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.crew import prmode
+
+    wid = await _make_workspace(client)
+    paths = _paths(wid)
+    task = crew_state.create_task(paths, "idle", title="Idle", worktree=str(paths.root))
+    url = "https://github.com/acme/repo/pull/7"
+    prmode._record_pr(paths, task, url)
+    path = crew_state.task_dir(paths, task.id) / "meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "pr_merge_requested": "abc",
+                                "pr_merge_requested_at": timestamp}))
+    now = 100.0
+    monkeypatch.setattr(prmode, "time", SimpleNamespace(time=lambda: now, sleep=lambda _: None))
+    calls = []
+
+    def run(argv, cwd=None):
+        calls.append(argv[2])
+        pr = {"id": "node", "headRefOid": "abc", "state": "OPEN",
+              "isInMergeQueue": False, "autoMergeRequest": None}
+        return prmode.CommandResult(0, json.dumps({"data": {"repository": {"pullRequest": pr}}}), "")
+
+    monkeypatch.setattr(prmode, "run_command", run)
+    if timestamp == 100:
+        now = 109.25
+        status = prmode.PrStatus(state="OPEN", available=True, merge_state="CLEAN", target=url, head_oid="abc")
+        assert prmode.merge_pr(paths, task, status, runner=run).reason == "awaiting merge confirmation"
+        assert calls == ["graphql"]
+        response = await client.post(f"/api/workspaces/{wid}/crew/idle/cancel")
+        assert response.status_code == 409 and "1 second" in response.text
+        assert json.loads(path.read_text())["pr_merge_requested_at"] == 100
+        now = 110
+    response = await client.post(f"/api/workspaces/{wid}/crew/idle/cancel")
+    assert response.status_code == 200
+    assert "pr_merge_requested" not in json.loads(path.read_text())
+
+
+async def test_restart_recovers_interrupted_serial(client: AsyncClient) -> None:
+    from clk_harness.orchestration.crew.watcher import Watcher
+
+    wid = await _make_workspace(client)
+    paths = _paths(wid)
+    task = crew_state.create_task(paths, "serial", title="Serial")
+    crew_state.append_status(paths, task.id, "SERIAL", "conflict fell back to serial")
+    Watcher(paths).start()
+    Watcher(paths, alive_fn=lambda _: False).start()
+    assert crew_state.fold_status(paths, task.id)["status"] == "FAILED"
+    log = (crew_state.task_dir(paths, task.id) / "status.log").read_text()
+    assert log.count("FAILED interrupted during serial fallback") == 1
+    response = await client.post(f"/api/workspaces/{wid}/crew/serial/cancel")
+    assert response.status_code == 200

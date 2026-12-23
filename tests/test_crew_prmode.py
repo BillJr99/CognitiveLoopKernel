@@ -440,3 +440,25 @@ def test_abandoned_merge_intent_allows_retry_only_after_live_check(tmp_path: Pat
     assert not merge_pr(paths, task, status, runner=run).ok
     assert merge_pr(paths, task, status, runner=run).ok
     assert calls == ["graphql", "graphql", "merge", "view"]
+
+
+def test_withdraw_on_recorded_enterprise_host(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew import prmode
+
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://git.example.org/acme/repo/pull/7"
+    calls = []
+
+    def run(argv, cwd=None):
+        if argv[1] != "api":
+            return CommandResult(0, url, "")
+        calls.append(argv)
+        assert argv[argv.index("--hostname") + 1] == "git.example.org"
+        pr = {"id": "node", "state": "OPEN", "isInMergeQueue": len(calls) == 1, "autoMergeRequest": None}
+        return CommandResult(0, json.dumps({"data": {"repository": {"pullRequest": pr}}}), "")
+
+    monkeypatch.setattr(prmode, "run_command", run)
+    assert open_pr(paths, task, ShipPolicy(mode="direct-pr"), runner=run).url == url
+    assert prmode.withdraw_merge(paths, task) == "clear"
+    assert len(calls) == 3 and any("dequeuePullRequest" in arg for arg in calls[1])
