@@ -131,6 +131,17 @@ class FakeLauncher:
         return handle
 
 
+class SlowFirstLauncher(FakeLauncher):
+    """Delays one slice before it registers, so a late thread hides the overlap."""
+
+    def launch(self, task, *, backend, paths=None, brief_path=None, policy=None):  # noqa: ANN001
+        if task.id == "alpha":
+            time.sleep(0.2)
+        return super().launch(
+            task, backend=backend, paths=paths, brief_path=brief_path, policy=policy
+        )
+
+
 def _runner(repo: Path, paths: Paths, launcher, **kw) -> runner.CrewRunner:  # noqa: ANN001
     return runner.CrewRunner(
         paths, None, launcher=launcher, backend=kw.pop("backend", FakeBackend()),
@@ -277,6 +288,26 @@ def test_e2e_parallel_two_slices_merge(repo: Path) -> None:
     assert {event["task_id"] for event in done} == {"alpha", "beta"}
     finished = {entry["id"] for entry in digest.bearings(paths).recently_done}
     assert {"alpha", "beta"} <= finished
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
+def test_e2e_parallel_overlap_survives_a_late_thread(repo: Path) -> None:
+    """The two slices overlap even when one launch thread registers late.
+
+    ``max_active`` is a timing sample, so a slice that starts after the other
+    has already finished reads 1. The launcher's barrier makes the overlap a
+    guarantee instead of a race.
+    """
+    paths = _paths(repo)
+    launcher = SlowFirstLauncher(repo, paths)
+    r = _runner(repo, paths, launcher, max_parallel=2)
+    _write_plan(paths, [
+        {"id": "alpha", "objective": "alpha", "files": ["a.txt"]},
+        {"id": "beta", "objective": "beta", "files": ["b.txt"]},
+    ])
+    out = r.maybe_run()
+    assert launcher.max_active == 2
+    assert out == ["merged", "merged"]
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git needed")
