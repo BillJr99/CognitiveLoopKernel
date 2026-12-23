@@ -15,7 +15,7 @@ import os
 import socket
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from ...config import Paths
@@ -105,8 +105,10 @@ class Workspace:
         crew = root / ".clk" / "state" / "crew"
         self.queue = crew / "wake_queue.jsonl"
         self.receipts = crew / "wake_seen.jsonl"
-        #: Events now in the queue, oldest first.
+        #: Queued events that some chat may still need, oldest first.
         self.events: Dict[str, Dict[str, Any]] = {}
+        #: Ids of every event now in the queue, released ones included.
+        self.queued: Set[str] = set()
         #: Delivered event ids per chat, oldest first.
         self.seen: Dict[int, Dict[str, None]] = {}
         #: (chat, event id) -> next part to send, or REPLACEMENT_DUE.
@@ -115,10 +117,21 @@ class Workspace:
         self._last = b""  # the last line read, to notice a rewritten queue
         self._loaded = False
 
-    def read(self) -> None:
-        """Take in what is new in the queue; start over if it was rewritten."""
+    def read(self, chats: Iterable[int] = ()) -> None:
+        """Take in what is new in the queue; start over if it was rewritten.
+
+        A chat in ``chats`` that still needs a released event, such as a new
+        subscriber, has the whole queue read again.
+        """
         if not self._loaded:
             self._load_receipts()
+        self._read_new()
+        released = self.queued - self.events.keys()
+        if any(released - self.seen.get(chat, {}).keys() for chat in chats):
+            self._reset()
+            self._read_new()
+
+    def _read_new(self) -> None:
         try:
             with self.queue.open("rb") as handle:
                 handle.seek(self._offset - len(self._last))
@@ -140,9 +153,17 @@ class Workspace:
             event_id = str(item.get("id") or item.get("event_id") or "")
             if event_id:
                 self.events[event_id] = item
+                self.queued.add(event_id)
 
     def _reset(self) -> None:
-        self.events, self._offset, self._last = {}, 0, b""
+        self.events, self.queued, self._offset, self._last = {}, set(), 0, b""
+
+    def release(self, chats: Iterable[int]) -> None:
+        """Forget the content of events that every one of ``chats`` has seen."""
+        seen = [self.seen.get(chat, {}) for chat in chats]
+        for event_id in list(self.events):
+            if all(event_id in ids for ids in seen):
+                del self.events[event_id]
 
     def _load_receipts(self) -> None:
         try:
@@ -183,13 +204,13 @@ class Workspace:
         """Drop old receipts, never one whose event is still queued."""
         dropped = False
         for ids in self.seen.values():
-            gone = [event_id for event_id in ids if event_id not in self.events]
+            gone = [event_id for event_id in ids if event_id not in self.queued]
             for event_id in gone[:-SEEN_PER_CHAT]:
                 del ids[event_id]
                 dropped = True
         if not dropped:
             return
-        self.progress = {key: n for key, n in self.progress.items() if key[1] in self.events}
+        self.progress = {key: n for key, n in self.progress.items() if key[1] in self.queued}
         receipts: list = [
             {"chat": chat, "id": event_id} for chat, ids in self.seen.items() for event_id in ids
         ]
@@ -262,9 +283,10 @@ class CrewPusher:
         for root, chats in targets.items():
             try:
                 workspace = self.workspaces.setdefault(root, Workspace(root))
-                await asyncio.to_thread(workspace.read)
+                await asyncio.to_thread(workspace.read, chats)
                 for chat_id in chats:
                     await self._deliver(chat_id, workspace)
+                workspace.release(chats)
                 await asyncio.to_thread(workspace.compact)
             except Exception as exc:  # one bad workspace must not stop the rest
                 log.warning("crew push for %s failed: %s", root, safe_error(exc))
