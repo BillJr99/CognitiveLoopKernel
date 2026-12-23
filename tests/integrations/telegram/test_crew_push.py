@@ -726,17 +726,28 @@ def test_a_notice_leaves_memory_once_every_chat_has_it(ws):
     assert loaded(state) == ["e7"]  # held back by quiet, so still needed
 
 
-def test_a_chat_that_joins_later_still_gets_released_notices(ws):
+def test_a_chat_that_joins_later_still_gets_released_notices(ws, monkeypatch):
     queue(ws, wake(0), wake(1))
     state, telegram = make_state(1), Telegram()
     pusher = crew_push.CrewPusher(state, telegram)
+    reads = []
+    real_open = Path.open
+
+    def spy(self, *args, **kwargs):
+        if self.name == "wake_queue.jsonl" and args == ("rb",):
+            reads.append(self)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
 
     async def main():
         await pusher.poll()
         assert pusher.workspaces[ws].events == {}
         state.subscribers.add(2)
         queue(ws, wake(2))
+        reads.clear()
         await pusher.poll()
+        assert len(reads) == 1, "one read of the queue per poll, also for a late chat"
         await pusher.poll()
 
     asyncio.run(main())
