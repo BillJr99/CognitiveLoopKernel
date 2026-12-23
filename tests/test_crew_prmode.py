@@ -476,13 +476,34 @@ def test_mismatched_pr_host_refused_at_creation_and_on_restart(tmp_path: Path, m
     paths = _paths(tmp_path)
     task = _task(paths, tmp_path)
     url = "https://other.example.org/acme/repo/pull/7"
+    calls = []
 
     def run(argv, cwd=None):
         assert argv[1] != "api"
-        return CommandResult(0, "git.example.org:acme/repo.git" if argv[0] == "git" else url, "")
+        calls.append(argv)
+        return CommandResult(0, "github-work:acme/repo.git" if argv[0] == "git" else url, "")
 
     monkeypatch.setattr(prmode, "run_command", run)
-    assert not open_pr(paths, task, ShipPolicy(mode="direct-pr"), runner=run).ok
-    assert not prmode._recorded_pr_url(paths, task)
-    _record_pr(paths, task, url)
+    for _ in range(2):
+        result = open_pr(paths, task, ShipPolicy(mode="direct-pr"), runner=run)
+        assert not result.ok and not result.degraded
+        assert prmode._recorded_pr_url(paths, task) == url
+        assert result.url == url and url in result.reason
+    assert sum(args[1] == "push" for args in calls) == 1
+    assert sum(args[:3] == ["gh", "pr", "create"] for args in calls) == 1
+    status = PrStatus(state="OPEN", available=True, merge_state="CLEAN", target=url, head_oid="abc")
+    assert not merge_pr(paths, task, status, runner=run).ok
+    assert not any(args[:3] == ["gh", "pr", "merge"] for args in calls)
     assert prmode.withdraw_merge(paths, task) == "unknown"
+
+
+def test_open_reuses_recorded_pr_without_push_or_create(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url)
+    fake = FakeRunner()
+    result = open_pr(paths, task, ShipPolicy(mode="direct-pr"), runner=fake)
+    assert result.ok and result.url == url
+    assert not fake.subcommands("git", "push")
+    assert not fake.subcommands("gh", "create")
