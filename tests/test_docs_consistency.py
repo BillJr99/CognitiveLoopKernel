@@ -410,15 +410,27 @@ def test_readme_has_no_em_dash() -> None:
     assert "—" not in README_TEXT, "README uses an em dash; use plain words or a hyphen"
 
 
+def _deprecated_alias_sentence(text: str) -> str:
+    """The deprecated-alias paragraph with whitespace normalized.
+
+    The sentence wraps across lines, so the check must read the whole
+    paragraph, not only the line that happens to hold the phrase.
+    """
+    for paragraph in text.split("\n\n"):
+        if "thin aliases" in paragraph:
+            return " ".join(paragraph.split())
+    return ""
+
+
 def test_readme_deprecated_aliases_are_real() -> None:
     """The README's deprecated-alias sentence names only real aliases.
 
     `--setup` is the live `clk kickoff` wizard flag (cli.py), not a deprecated
     alias, so the sentence must not list it.
     """
-    sentence = [line for line in README_TEXT.splitlines() if "thin aliases" in line]
+    sentence = _deprecated_alias_sentence(README_TEXT)
     assert sentence, "README lost the deprecated-alias sentence"
-    assert "`--setup`" not in sentence[0], (
+    assert "`--setup`" not in sentence, (
         "README calls --setup a deprecated alias; it is the live wizard flag"
     )
 
