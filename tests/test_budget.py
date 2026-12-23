@@ -344,3 +344,29 @@ def test_budget_saves_merge_only_unsaved_charges(tmp_path):
     workers[1].charge(tokens=10)
     workers[1].save()
     assert load_budget(paths.root).used == {"usd": 2, "tokens": 220, "iterations": 5}
+
+
+@pytest.mark.parametrize("panel", [False, True])
+def test_critic_at_cap_prevents_revision(tmp_path, monkeypatch, panel):
+    from clk_harness.orchestration.workflow.engine import WorkflowRunner
+    from clk_harness.orchestration.workflow.stages import Workflow, WorkflowStage
+
+    paths = _paths(tmp_path)
+    load_budget(paths.root, limits=_huge_limits(max_tokens=200)).save()
+    runner = FakeRunner()
+    runner.agents_cfg = {"agents": {"critic": {}}}
+    runner._observer_log = lambda *args: None
+    wr = WorkflowRunner(paths, runner)
+    stage = WorkflowStage(id="a", agent="engineer", objective="work")
+    workflow = Workflow(name="w", description="", stages=[stage])
+
+    def critique(*args):
+        runner.run("critic", "review")
+        return ("revise", 0.1, "revise")
+
+    monkeypatch.setattr(wr, "_dispatch_critic", critique)
+    monkeypatch.setattr(wr, "_dispatch_lens_critic", lambda *args: ("quality", *critique(*args)))
+    monkeypatch.setattr(wr, "_debate_lenses", lambda stage: ["quality"])
+    review = wr._debate_loop if panel else wr._refine_loop
+    review(workflow, stage, runner.run("engineer", "work"), "", False)
+    assert runner.calls == ["engineer", "critic"]
