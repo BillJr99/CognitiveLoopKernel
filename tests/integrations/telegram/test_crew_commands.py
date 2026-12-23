@@ -204,3 +204,89 @@ def test_a_failed_send_is_retried_on_the_next_start(tmp_path: Path, monkeypatch)
     sent = []
     asyncio.run(_drive_pushes(bot_mod, state, _stub_app(sent), 3, 0.05))
     assert len(sent) == 1, f"the failed wake was not retried: {sent}"
+
+
+def test_record_seen_appends_one_line_per_event(tmp_path: Path) -> None:
+    """`_record_seen` records one delivered event per chat without raising."""
+    from clk_harness.integrations.telegram import bot as bot_mod
+
+    path = tmp_path / "wake_seen.jsonl"
+    bot_mod._record_seen(path, 7, "e1")
+    bot_mod._record_seen(path, 7, "e2")
+    bot_mod._record_seen(path, 8, "e1")
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert json.loads(lines[0]) == {"chat": 7, "id": "e1"}
+    assert json.loads(lines[1]) == {"chat": 7, "id": "e2"}
+    assert json.loads(lines[2]) == {"chat": 8, "id": "e1"}
+
+
+def test_record_seen_trims_the_log_to_a_bounded_size(tmp_path: Path, monkeypatch) -> None:
+    """The seen log is capped so it cannot grow without limit."""
+    from clk_harness.integrations.telegram import bot as bot_mod
+
+    monkeypatch.setattr(bot_mod, "_SEEN_LOG_MAX_LINES", 5)
+    path = tmp_path / "wake_seen.jsonl"
+    for i in range(8):
+        bot_mod._record_seen(path, 1, f"e{i}")
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 5
+    assert json.loads(lines[0])["id"] == "e3"
+    assert json.loads(lines[-1])["id"] == "e7"
+
+
+def test_a_permanently_failing_chat_is_not_retried_forever(tmp_path: Path, monkeypatch) -> None:
+    """After repeated failures the chat is given up on instead of retried every poll."""
+    import asyncio
+
+    from clk_harness.integrations.telegram import bot as bot_mod
+
+    base = tmp_path / "workspaces"
+    ws = base / "ws1"
+    ws.mkdir(parents=True)
+    monkeypatch.setenv("CLK_WORKSPACES_DIR", str(base))
+    queue = ws / ".clk" / "state" / "crew"
+    queue.mkdir(parents=True)
+    (queue / "wake_queue.jsonl").write_text(
+        json.dumps({"id": "e1", "kind": "WEDGE", "task": "t1", "from_state": "RUNNING"}) + "\n",
+        encoding="utf-8",
+    )
+    from clk_harness.orchestration.crew.digest import set_mode
+
+    set_mode(Paths(root=ws), afk=True, quiet=False)
+    state = bot_mod.BotState(None, {1}, workspace=None, activity_log=None, token="t")
+    state.subscribers = {1}
+    state.chat_workspace = {1: "ws1"}
+
+    calls = 0
+
+    class DeadBot:
+        async def send_message(self, chat_id, text):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("telegram down")
+
+    class DeadApp:
+        bot = DeadBot()
+
+    real_sleep = asyncio.sleep
+
+    async def _no_sleep(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", _no_sleep)
+
+    async def main():
+        task = asyncio.create_task(bot_mod._push_crew_wakes(DeadApp(), state))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(main())
+    assert calls == 5, calls
