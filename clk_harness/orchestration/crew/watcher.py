@@ -34,6 +34,7 @@ from .state import (
     crew_dir,
     fold_status,
     list_tasks,
+    operation_lock,
     task_dir,
 )
 from .state import reconcile as reconcile_tasks
@@ -488,27 +489,30 @@ class Watcher:
         except Exception:  # noqa: BLE001 - a bad policy must not stop the sweep
             yolo = self.pr_yolo
         pr_status = poll_pr(self.paths, task, runner=self.pr_runner)
-        if pr_status.merged or pr_status.state == "MERGED":
-            merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
-            if status != MARK_PR_MERGED:
-                append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
-            self._cleanup_pr_worktree(task)
-            return
-        if yolo:
-            merged = merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
-            if merged.ok:
-                append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
+        with operation_lock(self.paths, task.id):
+            if fold_status(self.paths, task.id).get("status") != status:
+                return
+            if pr_status.merged or pr_status.state == "MERGED":
+                merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
+                if status != MARK_PR_MERGED:
+                    append_status(self.paths, task.id, MARK_PR_MERGED, "already merged")
                 self._cleanup_pr_worktree(task)
-            elif pr_status.state == "CLOSED":
-                # Terminal: a closed PR never merges; record once and leave the poll set.
-                if status != MARK_PR_CLOSED:
-                    append_status(self.paths, task.id, MARK_PR_CLOSED, merged.reason)
-            elif not _last_line_is(self.paths, task.id, "PR_WAITING", merged.reason):
-                append_status(self.paths, task.id, "PR_WAITING", merged.reason)
-            return
-        if status == MARK_PR_OPENED:
-            # Non-yolo: one poll for visibility, then leave the poll set.
-            append_status(self.paths, task.id, "PR_POLLED", pr_status.state or "unavailable")
+                return
+            if yolo:
+                merged = merge_pr(self.paths, task, pr_status, runner=self.pr_runner)
+                if merged.ok:
+                    append_status(self.paths, task.id, MARK_PR_MERGED, merged.reason)
+                    self._cleanup_pr_worktree(task)
+                elif pr_status.state == "CLOSED":
+                    # Terminal: a closed PR never merges; record once and leave the poll set.
+                    if status != MARK_PR_CLOSED:
+                        append_status(self.paths, task.id, MARK_PR_CLOSED, merged.reason)
+                elif not _last_line_is(self.paths, task.id, "PR_WAITING", merged.reason):
+                    append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+                return
+            if status == MARK_PR_OPENED:
+                # Non-yolo: one poll for visibility, then leave the poll set.
+                append_status(self.paths, task.id, "PR_POLLED", pr_status.state or "unavailable")
 
     def tick(self) -> List[Dict[str, Any]]:
         """One poll: classify every task, log benign ticks and queue wakes."""

@@ -27,7 +27,7 @@ from ...config import Paths
 from ...log import get_logger
 from .modes import MODE_DIRECT_PR, ShipPolicy, effective_policy
 from .prmode import MARK_PR_DEGRADED, MARK_PR_MERGED, MARK_PR_OPENED, merge_pr, open_pr, poll_pr
-from .state import META_FILE, append_status, create_task, save_json, task_dir
+from .state import META_FILE, append_status, create_task, fold_status, operation_lock, save_json, task_dir
 from .watcher import drain_wakes
 from .worktrees import DEFAULT_BRANCH_PREFIX, WorktreeError, wt_dir
 
@@ -297,29 +297,36 @@ class CrewRunner:
         the merge to a later poll. With ``yolo`` it polls once here and merges
         only when the PR is green, else records ``PR_WAITING``.
         """
-        result = open_pr(self.paths, task, policy)
-        if result.degraded:
-            append_status(self.paths, task.id, MARK_PR_DEGRADED, result.reason)
-            logger.warning("crew: %s degrades to local-only: %s", task.id, result.reason)
-            append_status(self.paths, task.id, "PR_LOCAL_MERGE", "local merge in place of PR")
-            return self._merge_local(task)
-        if not result.ok:
-            append_status(self.paths, task.id, "FAILED", result.reason)
-            logger.warning("crew: %s could not open a PR: %s", task.id, result.reason)
-            return "failed"
-        append_status(self.paths, task.id, MARK_PR_OPENED, result.url or result.reason)
-        logger.info("crew: opened PR for %s: %s", task.id, result.url)
-        if not policy.yolo:
-            return "pr-open"
+        with operation_lock(self.paths, task.id):
+            if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                return "cancelled"
+            result = open_pr(self.paths, task, policy)
+            if result.degraded:
+                append_status(self.paths, task.id, MARK_PR_DEGRADED, result.reason)
+                logger.warning("crew: %s degrades to local-only: %s", task.id, result.reason)
+                append_status(self.paths, task.id, "PR_LOCAL_MERGE", "local merge in place of PR")
+                return self._merge_local(task)
+            if not result.ok:
+                append_status(self.paths, task.id, "FAILED", result.reason)
+                logger.warning("crew: %s could not open a PR: %s", task.id, result.reason)
+                return "failed"
+            append_status(self.paths, task.id, MARK_PR_OPENED, result.url or result.reason)
+            logger.info("crew: opened PR for %s: %s", task.id, result.url)
+            if not policy.yolo:
+                return "pr-open"
         status = poll_pr(self.paths, task)
-        merged = merge_pr(self.paths, task, status)
-        if merged.ok:
-            append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
-            self._cleanup_merged_slice(task)
-            return "merged"
-        append_status(self.paths, task.id, "PR_WAITING", merged.reason)
-        logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
-        return "pr-waiting"
+        with operation_lock(self.paths, task.id):
+            current = fold_status(self.paths, task.id).get("status")
+            if current != MARK_PR_OPENED:
+                return str(current).lower()
+            merged = merge_pr(self.paths, task, status)
+            if merged.ok:
+                append_status(self.paths, task.id, MARK_PR_MERGED, result.url)
+                self._cleanup_merged_slice(task)
+                return "merged"
+            append_status(self.paths, task.id, "PR_WAITING", merged.reason)
+            logger.info("crew: PR for %s not green yet: %s", task.id, merged.reason)
+            return "pr-waiting"
 
     def _merge_local(self, task: Any) -> Any:
         """Merge one finished slice locally; a conflict gets one repair, then the serial fallback."""

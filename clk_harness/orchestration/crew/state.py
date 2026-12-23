@@ -158,20 +158,24 @@ def list_tasks(paths: Paths) -> List[CrewTask]:
 
 
 @contextlib.contextmanager
-def status_lock(paths: Paths, task_id: str):
-    """Serialise a task's ``status.log`` reads and appends.
-
-    The web cancel reads the folded status and then appends ``CANCELLED``; without this a
-    runner could append ``MERGED`` in between and the last marker would be ``CANCELLED``.
-    """
+def _task_lock(paths: Paths, task_id: str, filename: str):
     directory = task_dir(paths, task_id)
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / ".status.lock").open("a+", encoding="utf-8") as handle:
+    with (directory / filename).open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def status_lock(paths: Paths, task_id: str):
+    return _task_lock(paths, task_id, ".status.lock")
+
+
+def operation_lock(paths: Paths, task_id: str):
+    """Serialize cancellation with merge authorization through terminal status publication."""
+    return _task_lock(paths, task_id, ".operation.lock")
 
 
 def append_status(

@@ -65,6 +65,7 @@ class PrStatus:
     available: bool = False
     #: The PR url this status was read from, so a merge cannot act on another PR.
     target: str = ""
+    head_oid: str = ""
 
 
 @dataclass
@@ -148,30 +149,30 @@ def open_pr(
     try:
         probe = runner(["gh", "--version"], cwd=worktree)
     except (FileNotFoundError, OSError) as exc:
-        return PrResult(ok=False, degraded=True, reason=f"gh not available: {exc}")
+        return PrResult(ok=False, degraded=isinstance(exc, FileNotFoundError), reason=f"gh not available: {exc}")
     if probe.returncode != 0:
         return PrResult(
-            ok=False, degraded=True,
+            ok=False, degraded=probe.returncode == 127,
             reason=f"gh not available: {probe.stderr.strip() or probe.stdout.strip()}",
         )
 
     try:
         remote = runner(["git", "remote", "get-url", "origin"], cwd=worktree)
     except (FileNotFoundError, OSError) as exc:
-        return PrResult(ok=False, degraded=True, reason=f"{NO_REMOTE}: {exc}")
+        return PrResult(ok=False, degraded=False, reason=f"{NO_REMOTE}: {exc}")
     if remote.returncode != 0:
         return PrResult(
-            ok=False, degraded=True,
+            ok=False, degraded="no such remote" in remote.stderr.lower(),
             reason=f"{NO_REMOTE}: {remote.stderr.strip() or remote.stdout.strip()}",
         )
 
     try:
         pushed = runner(["git", "push", "-u", "origin", f"HEAD:{branch}"], cwd=worktree)
     except (FileNotFoundError, OSError) as exc:
-        return PrResult(ok=False, degraded=True, reason=f"push failed: {exc}")
+        return PrResult(ok=False, degraded=False, reason=f"push failed: {exc}")
     if pushed.returncode != 0:
         return PrResult(
-            ok=False, degraded=True,
+            ok=False, degraded=False,
             reason=f"push failed: {pushed.stderr.strip() or pushed.stdout.strip()}",
         )
 
@@ -182,7 +183,7 @@ def open_pr(
             cwd=worktree,
         )
     except (FileNotFoundError, OSError) as exc:
-        return PrResult(ok=False, degraded=True, reason=f"gh pr create failed: {exc}")
+        return PrResult(ok=False, degraded=False, reason=f"gh pr create failed: {exc}")
     if created.returncode != 0:
         return PrResult(
             ok=False, degraded=False,
@@ -217,7 +218,7 @@ def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
     argv = ["gh", "pr", "view"]
     if url:
         argv.append(url)
-    argv.extend(["--json", "state,mergeStateStatus"])
+    argv.extend(["--json", "state,mergeStateStatus,headRefOid"])
     try:
         result = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError):
@@ -238,6 +239,7 @@ def poll_pr(paths: Paths, task: Any, runner: Runner = run_command) -> PrStatus:
         merged=(state == "MERGED"),
         available=True,
         target=url,
+        head_oid=str(payload.get("headRefOid") or "").strip(),
     )
 
 
@@ -303,7 +305,9 @@ def merge_pr(
                 f"{status.target}, not {url}; refusing to merge"
             ),
         )
-    argv = ["gh", "pr", "merge", url, "--merge"]
+    if not status.head_oid:
+        return PrResult(ok=False, degraded=False, reason="missing inspected PR head")
+    argv = ["gh", "pr", "merge", url, "--merge", "--match-head-commit", status.head_oid]
     try:
         merged = runner(argv, cwd=worktree)
     except (FileNotFoundError, OSError) as exc:
