@@ -88,7 +88,7 @@ def run_command(argv: Sequence[str], cwd: Optional[Path] = None) -> CommandResul
             text=True,
         )
     except OSError as exc:
-        return CommandResult(127, "", str(exc))
+        return CommandResult(127 if isinstance(exc, FileNotFoundError) else 126, "", str(exc))
     return CommandResult(proc.returncode, proc.stdout, proc.stderr)
 
 

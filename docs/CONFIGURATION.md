@@ -181,13 +181,19 @@ In `direct-pr` mode a finished slice is pushed (`git push -u origin <branch>`)
 and a PR is opened with `gh pr create`. The title and body come from the task,
 or from `PR_TITLE.md` and `PR_BODY.md` in the task folder when `pr=manual`. The
 PR url is recorded as `pr_url` in the task's `meta.json`, and the status log
-gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). With `+yolo` the runner
-polls `gh pr view --json state,mergeStateStatus` and merges through
-`gh pr merge --merge` once the state is `OPEN` and the merge status is `CLEAN`,
-recording `PR_MERGED`; until then it reports `PR_WAITING` and leaves the PR
-alone. Without `yolo` it opens the PR and stops at `pr-open`. A missing `gh`
-binary or a repo with no `origin` remote degrades to the normal local merge
-with a `PR_DEGRADED` line, so the slice still lands on the machine.
+gets `PR_OPENED` (or `PR_DEGRADED` when it falls back). Only a missing
+`gh` binary or an absent `origin` permits a local merge. A rejected push or
+failed PR creation stops the operation and records the failure.
+
+The watcher checks open PRs until it sees a merge or closure. Without
+`+yolo`, you merge the PR yourself. With `+yolo`, the runner and watcher
+read `state,mergeStateStatus,headRefOid` together. For an open, clean PR,
+`gh pr merge --merge --match-head-commit` pins the merge to that commit.
+If the head changes, the watcher checks again before another attempt.
+A successful cancellation prevents a pending poll from merging the PR.
+After a verified merge, the watcher removes the clean worktree and
+archives the branch so another plan can reuse the slice ID.
+
 ## Prompt startup
 
 Set `CLK_PROVIDER` to choose a provider explicitly. Otherwise CLK checks
