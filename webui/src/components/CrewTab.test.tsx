@@ -1,16 +1,24 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import { CrewTab } from "./CrewTab";
+
+const failure = vi.hoisted(() => ({ isError: false, dataUpdatedAt: 0 }));
+afterEach(() => {
+  cleanup();
+  failure.isError = false;
+  failure.dataUpdatedAt = 0;
+});
 
 vi.mock("../state/activeWorkspace", () => ({
   useActiveWorkspace: () => ({ activeId: "project" }),
 }));
 vi.mock("../api/hooks", () => ({
   useCrewTasks: () => ({
-    data: { tasks: [{ id: "nightly", state: "RUNNING", open_decisions: [] }] },
+    ...failure,
+    data: failure.isError && !failure.dataUpdatedAt ? undefined : { tasks: [{ id: "nightly", state: "RUNNING", open_decisions: [] }] },
   }),
-  useCrewMode: () => ({}),
-  useCrewBearings: () => ({}),
+  useCrewMode: () => failure,
+  useCrewBearings: () => failure,
   useSetCrewMode: () => ({}),
   useCancelCrewTask: () => ({
     mutateAsync: vi.fn().mockRejectedValue(new Error("409 task_busy")),
@@ -23,4 +31,23 @@ it("reports a refused cancellation and enables retry", async () => {
   fireEvent.click(button);
   expect((await screen.findByRole("alert")).textContent).toMatch(/cancel.*nightly/i);
   expect(button.hasAttribute("disabled")).toBe(false);
+});
+
+it("distinguishes initial load failures from empty crew data", () => {
+  failure.isError = true;
+  render(<CrewTab />);
+  for (const name of ["Tasks", "Mode", "Bearings"]) {
+    expect(screen.getByText(new RegExp(name + " unavailable"))).toBeTruthy();
+  }
+  expect(screen.queryByText(/No crew tasks yet|Quiet off|AFK off|No bearings yet/)).toBeNull();
+});
+
+it("dates stale cards when a refresh fails", () => {
+  failure.isError = true;
+  failure.dataUpdatedAt = Date.UTC(2026, 0, 1);
+  render(<CrewTab />);
+  expect(screen.getByText(/Tasks.*stale/i).textContent).toContain(
+    new Date(failure.dataUpdatedAt).toLocaleString(),
+  );
+  expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(true);
 });
