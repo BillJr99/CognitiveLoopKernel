@@ -159,6 +159,9 @@ def test_yolo_merges_only_when_green(tmp_path: Path) -> None:
     assert already.ok is True
     assert fake.subcommands("gh", "merge") == []
 
+    fake.results[("gh", "pr", "view", url, "--json", "state,mergeStateStatus,headRefOid")] = CommandResult(
+        0, '{"state":"MERGED"}', ""
+    )
     green = merge_pr(
         paths,
         task,
@@ -335,9 +338,13 @@ def test_poll_and_merge_use_recorded_pr_url(tmp_path: Path) -> None:
     assert opened.ok is True
     status = poll_pr(paths, task, runner=fake)
     assert status.state == "OPEN"
+    fake.results[("gh", "pr", "view", url, "--json", "state,mergeStateStatus,headRefOid")] = CommandResult(
+        0, '{"state":"MERGED"}', ""
+    )
     merged = merge_pr(paths, task, status, runner=fake)
     assert merged.ok is True
-    assert fake.subcommands("gh", "view") == [["gh", "pr", "view", url, "--json", "state,mergeStateStatus,headRefOid"]]
+    view = ["gh", "pr", "view", url, "--json", "state,mergeStateStatus,headRefOid"]
+    assert fake.subcommands("gh", "view") == [view, view]
     assert fake.subcommands("gh", "merge") == [["gh", "pr", "merge", url, "--merge", "--match-head-commit", "abc"]]
 
 
@@ -357,6 +364,9 @@ def test_merge_pr_records_merged_state(tmp_path: Path) -> None:
 
     opened = open_pr(paths, task, policy, runner=fake)
     assert opened.ok is True
+    fake.results[("gh", "pr", "view", url, "--json", "state,mergeStateStatus,headRefOid")] = CommandResult(
+        0, '{"state":"MERGED"}', ""
+    )
     merged = merge_pr(
         paths,
         task,

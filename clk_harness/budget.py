@@ -188,6 +188,13 @@ class Budget:
         return None
 
     def save(self, root: Optional[Path] = None) -> Path:
+        return self._sync(root, write=True)
+
+    def refresh(self) -> None:
+        """Read shared spending under the save lock without publishing local charges."""
+        self._sync(self.root, write=False)
+
+    def _sync(self, root: Optional[Path], *, write: bool) -> Path:
         root = root or self.root or Path.cwd()
         target = budget_path(root)
         if not self.persist:
@@ -211,6 +218,11 @@ class Budget:
                     used[key] = current.used[key] + (used[key] - self._saved_used[key])
                 self.started_at = current.started_at
                 self.limits = current.limits
+                if not write:
+                    self._saved_used = current.used
+                    self.used.update(used)
+            if not write:
+                return target
             payload = {"limits": self.limits, "used": used, "started_at": self.started_at}
             _atomic_write(target, json.dumps(payload, indent=2, sort_keys=True) + "\n")
             self.used.update(used)

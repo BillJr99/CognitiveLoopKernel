@@ -191,6 +191,8 @@ read `state,mergeStateStatus,headRefOid` together. For an open, clean PR,
 `gh pr merge --merge --match-head-commit` pins the merge to that commit.
 If the head changes, the watcher checks again before another attempt.
 A successful cancellation prevents a pending poll from merging the PR.
+A queued merge stays pending until the recorded PR reports `MERGED`.
+A local merge also checks for cancellation after the worktree checks.
 After a verified merge, the watcher removes the clean worktree and
 archives the branch so another plan can reuse the slice ID.
 

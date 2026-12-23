@@ -162,6 +162,8 @@ def test_pr_opened_task_polled_on_tick(tmp_path: Path) -> None:
     def runner(argv, cwd=None):
         calls.append(list(argv))
         if argv[:3] == ["gh", "pr", "view"]:
+            if any(call[2] == "merge" for call in calls):
+                return CommandResult(0, '{"state":"MERGED"}', "")
             return CommandResult(0, '{"state":"OPEN","mergeStateStatus":"CLEAN","headRefOid":"abc"}', "")
         if argv[:3] == ["gh", "pr", "merge"]:
             return CommandResult(0, "", "")

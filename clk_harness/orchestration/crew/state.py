@@ -158,10 +158,10 @@ def list_tasks(paths: Paths) -> List[CrewTask]:
 
 
 @contextlib.contextmanager
-def _task_lock(paths: Paths, task_id: str, filename: str):
-    directory = task_dir(paths, task_id)
+def crew_file_lock(path: Path):
+    directory = path.parent
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / filename).open("a+", encoding="utf-8") as handle:
+    with path.open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -170,12 +170,12 @@ def _task_lock(paths: Paths, task_id: str, filename: str):
 
 
 def status_lock(paths: Paths, task_id: str):
-    return _task_lock(paths, task_id, ".status.lock")
+    return crew_file_lock(task_dir(paths, task_id) / ".status.lock")
 
 
 def operation_lock(paths: Paths, task_id: str):
     """Serialize cancellation with merge authorization through terminal status publication."""
-    return _task_lock(paths, task_id, ".operation.lock")
+    return crew_file_lock(task_dir(paths, task_id) / ".operation.lock")
 
 
 def append_status(

@@ -317,5 +317,9 @@ def merge_pr(
             ok=False, degraded=False,
             reason=f"gh pr merge failed: {merged.stderr.strip() or merged.stdout.strip()}",
         )
+    # A successful command can mean only that the merge queue accepted the PR.
+    confirmed = poll_pr(paths, task, runner=runner)
+    if not (confirmed.merged and confirmed.target == url and _recorded_pr_url(paths, task) == url):
+        return PrResult(ok=False, degraded=False, reason="awaiting merge confirmation")
     _record_pr(paths, task, url, state="merged")
     return PrResult(ok=True, degraded=False, reason="merged")

@@ -109,6 +109,8 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 )
                 self._charged_totals = totals
                 self.budget.save()
+            else:
+                self.budget.refresh()
             return self.budget.exhausted()
 
     def run(self, workflow: Workflow, *, dry_run: Optional[bool] = None) -> List[StageResult]:
@@ -155,7 +157,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 logger.info(f"workflow {workflow.name}: graceful cancel requested; stopping after cycle {cycle - 1}")
                 break
 
-            reason = self.budget.exhausted()
+            reason = self._charge_budget()
             if reason:
                 logger.warning(f"workflow {workflow.name}: budget exhausted ({reason}); stopping")
                 break
@@ -220,7 +222,7 @@ class WorkflowRunner(ReviewMixin, RecoveryMixin, ValidationMixin):
                 )
                 if no_progress >= self.max_consecutive_no_progress:
                     if self.stall_rescue_enabled and not rescue_attempted and not dry_run:
-                        reason = self.budget.exhausted()
+                        reason = self._charge_budget()
                         if reason:
                             logger.warning(
                                 f"workflow {workflow.name}: budget exhausted ({reason}); "

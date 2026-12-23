@@ -288,14 +288,17 @@ class CrewRunner:
             policy = effective_policy(dict(self.clk_cfg or {}), task)
             if policy.mode == MODE_DIRECT_PR:
                 return self._ship_direct_pr(task, policy)
-            return self._merge_local(task)
+            with operation_lock(self.paths, task.id):
+                if fold_status(self.paths, task.id).get("status") == "CANCELLED":
+                    return "cancelled"
+                return self._merge_local(task)
 
     def _ship_direct_pr(self, task: Any, policy: ShipPolicy) -> Any:
         """Push the branch and open a PR; degrade to the local merge when gh or a remote is absent.
 
         Without ``yolo`` the runner opens the PR and returns ``pr-open``, leaving
-        the merge to a later poll. With ``yolo`` it polls once here and merges
-        only when the PR is green, else records ``PR_WAITING``.
+        the merge to a later poll. With ``yolo`` it requests a merge for a green
+        PR and records ``PR_WAITING`` until a poll confirms the merge.
         """
         with operation_lock(self.paths, task.id):
             if fold_status(self.paths, task.id).get("status") == "CANCELLED":
@@ -329,7 +332,7 @@ class CrewRunner:
             return "pr-waiting"
 
     def _merge_local(self, task: Any) -> Any:
-        """Merge one finished slice locally; a conflict gets one repair, then the serial fallback."""
+        """Merge under the caller’s operation lock. Try one repair before serial fallback."""
         if self._merge_in_progress():
             append_status(self.paths, task.id, "FAILED", "merge already in progress")
             return "failed"
