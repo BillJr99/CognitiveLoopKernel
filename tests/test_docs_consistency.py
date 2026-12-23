@@ -23,6 +23,7 @@ documented there to ensure the docs-parity pass covers them too.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from clk_harness.config import DEFAULT_CLK_CONFIG
@@ -350,3 +351,94 @@ def test_run_loop_header_links_robustness_section() -> None:
         "scripts/run_loop.sh should cross-reference the README's "
         "Robustness-loops section so callers know what wraps each iteration."
     )
+
+
+# ---------------------------------------------------------------------------
+# README coverage: every CLI flag, subcommand and slash command is documented
+# ---------------------------------------------------------------------------
+# Slice 8: the README is the front door. A flag or a slash command a user cannot
+# find there might as well not exist, so the source of truth is parsed and each
+# name must appear in README.md.
+
+CLI_SOURCE = (REPO / "clk_harness" / "cli.py").read_text(encoding="utf-8")
+TUI_COMMANDS = (REPO / "clk_harness" / "tui" / "commands.py").read_text(encoding="utf-8")
+README_TEXT = (REPO / "README.md").read_text(encoding="utf-8")
+
+
+def _cli_flags() -> set:
+    flags = set(re.findall(r'add_argument\(\s*"(--[a-z0-9-]+)"', CLI_SOURCE))
+    flags |= set(re.findall(r'add_argument\(\s*"(-[a-zA-Z])"', CLI_SOURCE))
+    return flags
+
+
+def _cli_subcommands() -> set:
+    names = set(re.findall(r'add_parser\(\s*"([a-z]+)"', CLI_SOURCE))
+    names |= set(re.findall(r'add_parser\(\s*\n\s*"([a-z]+)"', CLI_SOURCE))
+    for alias_block in re.findall(r'aliases=\[([^\]]+)\]', CLI_SOURCE):
+        names |= set(re.findall(r'"([a-z]+)"', alias_block))
+    return names
+
+
+def _slash_commands() -> set:
+    block = TUI_COMMANDS.split("SLASH_COMMANDS = {", 1)[1].split("}", 1)[0]
+    commands = set(re.findall(r'"([a-z]+)"', block))
+    commands |= set(re.findall(r'cmd == "([a-z]+)"', TUI_COMMANDS))
+    return commands
+
+
+def test_readme_documents_every_cli_flag() -> None:
+    missing = sorted(f for f in _cli_flags() if f not in README_TEXT)
+    assert not missing, f"README does not mention these CLI flags: {missing}"
+
+
+def test_readme_documents_every_cli_subcommand() -> None:
+    missing = sorted(c for c in _cli_subcommands() if c not in README_TEXT)
+    assert not missing, f"README does not mention these subcommands: {missing}"
+
+
+def test_readme_documents_every_slash_command() -> None:
+    missing = sorted(c for c in _slash_commands() if f"/{c}" not in README_TEXT)
+    assert not missing, f"README does not mention these slash commands: {missing}"
+
+
+def test_readme_documents_both_run_scripts() -> None:
+    for script in ("scripts/clk-run.sh", "scripts/clk-docker.sh"):
+        assert script in README_TEXT, f"README does not document {script}"
+
+
+def test_readme_has_no_em_dash() -> None:
+    assert "—" not in README_TEXT, "README uses an em dash; use plain words or a hyphen"
+
+
+def _deprecated_alias_sentence(text: str) -> str:
+    """The deprecated-alias paragraph with whitespace normalized.
+
+    The sentence wraps across lines, so the check must read the whole
+    paragraph, not only the line that happens to hold the phrase.
+    """
+    for paragraph in text.split("\n\n"):
+        if "thin aliases" in paragraph:
+            return " ".join(paragraph.split())
+    return ""
+
+
+def test_readme_deprecated_aliases_are_real() -> None:
+    """The README's deprecated-alias sentence names only real aliases.
+
+    `--setup` is the live `clk kickoff` wizard flag (cli.py), not a deprecated
+    alias, so the sentence must not list it.
+    """
+    sentence = _deprecated_alias_sentence(README_TEXT)
+    assert sentence, "README lost the deprecated-alias sentence"
+    assert "`--setup`" not in sentence, (
+        "README calls --setup a deprecated alias; it is the live wizard flag"
+    )
+
+
+def test_deprecated_alias_sentence_joins_wrapped_lines() -> None:
+    """A wrapped alias line is checked, not only the line holding the phrase."""
+    wrapped = (
+        "The old entry points stay for one release: `kickoff.sh`, `clk kickoff`, `--setup`\n"
+        "are thin aliases that print a deprecation notice."
+    )
+    assert "`--setup`" in _deprecated_alias_sentence(wrapped)
