@@ -30,6 +30,9 @@ BACKOFF_MAX_S = 300.0
 SEEN_PER_CHAT = 2_000
 #: Notices that /quiet holds back. Every other kind is urgent.
 ROUTINE_KINDS = frozenset({"done", "stale"})
+#: Progress of a rejected notice whose replacement has not gone out yet.
+REPLACEMENT_DUE = -1
+REPLACEMENT = "A crew notice could not be shown."
 
 
 def workspace_root(workspace: Optional[str]) -> Optional[Path]:
@@ -57,6 +60,20 @@ def api_is_local(client: Any) -> bool:
     except ValueError:
         return False
     return address.is_loopback or address.is_unspecified
+
+
+def note_rate_limit(state: Any, exc: Exception, now: float) -> bool:
+    """Record Telegram's wait time on the state every sender shares.
+
+    True when ``exc`` is a rate limit.
+    """
+    retry_after = getattr(exc, "retry_after", None)
+    if retry_after is None:
+        return False
+    total = getattr(retry_after, "total_seconds", None)
+    seconds = float(total() if total else retry_after)
+    state.rate_limited_until = max(state.rate_limited_until, now + seconds)
+    return True
 
 
 def _kind(item: Dict[str, Any]) -> str:
@@ -92,6 +109,8 @@ class Workspace:
         self.events: Dict[str, Dict[str, Any]] = {}
         #: Delivered event ids per chat, oldest first.
         self.seen: Dict[int, Dict[str, None]] = {}
+        #: (chat, event id) -> next part to send, or REPLACEMENT_DUE.
+        self.progress: Dict[Tuple[int, str], int] = {}
         self._offset = 0
         self._last = b""  # the last line read, to notice a rewritten queue
         self._loaded = False
@@ -133,16 +152,30 @@ class Workspace:
         for line in data.splitlines():
             item = _json_dict(line)
             chat, event_id = item.get("chat"), item.get("id")
-            if isinstance(chat, int) and isinstance(event_id, str) and event_id:
+            if not (isinstance(chat, int) and isinstance(event_id, str) and event_id):
+                continue
+            if isinstance(item.get("next"), int):
+                self.progress[(chat, event_id)] = item["next"]
+            else:
                 self.seen.setdefault(chat, {})[event_id] = None
+                self.progress.pop((chat, event_id), None)
         self._loaded = True
 
     def record(self, chat_id: int, event_id: str) -> None:
         """Remember one delivered event; a failed write only risks a repeat."""
         self.seen.setdefault(chat_id, {})[event_id] = None
+        self.progress.pop((chat_id, event_id), None)
+        self._append({"chat": chat_id, "id": event_id})
+
+    def record_progress(self, chat_id: int, event_id: str, next_part: int) -> None:
+        """Remember how far a notice got, so a restart does not repeat it."""
+        self.progress[(chat_id, event_id)] = next_part
+        self._append({"chat": chat_id, "id": event_id, "next": next_part})
+
+    def _append(self, receipt: Dict[str, Any]) -> None:
         try:
             with self.receipts.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"chat": chat_id, "id": event_id}) + "\n")
+                handle.write(json.dumps(receipt) + "\n")
         except OSError as exc:
             log.warning("crew receipt write failed for %s: %s", self.root, safe_error(exc))
 
@@ -156,15 +189,16 @@ class Workspace:
                 dropped = True
         if not dropped:
             return
+        self.progress = {key: n for key, n in self.progress.items() if key[1] in self.events}
+        receipts: list = [
+            {"chat": chat, "id": event_id} for chat, ids in self.seen.items() for event_id in ids
+        ]
+        receipts += [
+            {"chat": chat, "id": event_id, "next": n}
+            for (chat, event_id), n in self.progress.items()
+        ]
         tmp = self.receipts.with_suffix(".tmp")
-        tmp.write_text(
-            "".join(
-                json.dumps({"chat": chat, "id": event_id}) + "\n"
-                for chat, ids in self.seen.items()
-                for event_id in ids
-            ),
-            encoding="utf-8",
-        )
+        tmp.write_text("".join(json.dumps(r) + "\n" for r in receipts), encoding="utf-8")
         os.replace(tmp, self.receipts)
 
 
@@ -195,9 +229,7 @@ class CrewPusher:
         self.bot = bot
         self.clock = clock
         self.workspaces: Dict[Path, Workspace] = {}
-        self._pause_until = 0.0  # Telegram rate limit, all chats
         self._backoff: Dict[int, Tuple[float, float]] = {}  # chat -> (until, delay)
-        self._parts_sent: Dict[Tuple[int, str], int] = {}
 
     async def run(self) -> None:
         while True:
@@ -221,9 +253,12 @@ class CrewPusher:
         """One pass: each workspace is read once, however many chats share it."""
         targets: Dict[Path, list] = {}
         for chat_id in sorted(self.state.subscribers):
-            root = workspace_root(self.state.workspace_for(chat_id))
-            if root is not None and self._mode(chat_id, root):
-                targets.setdefault(root, []).append(chat_id)
+            try:
+                root = workspace_root(self.state.workspace_for(chat_id))
+                if root is not None and self._mode(chat_id, root):
+                    targets.setdefault(root, []).append(chat_id)
+            except Exception as exc:  # one bad workspace must not stop the rest
+                log.warning("crew push for chat %s failed: %s", chat_id, safe_error(exc))
         for root, chats in targets.items():
             try:
                 workspace = self.workspaces.setdefault(root, Workspace(root))
@@ -235,30 +270,34 @@ class CrewPusher:
                 log.warning("crew push for %s failed: %s", root, safe_error(exc))
 
     async def _deliver(self, chat_id: int, workspace: Workspace) -> None:
-        if self.clock() < max(self._pause_until, self._backoff.get(chat_id, (0.0, 0.0))[0]):
+        if self.clock() < self._backoff.get(chat_id, (0.0, 0.0))[0]:
             return
         for event_id, item in list(workspace.events.items()):
             if event_id in workspace.seen.get(chat_id, ()):
                 continue
             parts = chunk(redact_token(format_wake(item), self.state.token), TELEGRAM_MAX)
-            key = (chat_id, event_id)
+            done = workspace.progress.get((chat_id, event_id), 0)
             result = "sent"
-            for index in range(self._parts_sent.get(key, 0), len(parts)):
-                result = await self._send(chat_id, workspace.root, item, parts[index])
-                if result != "sent":
-                    break
-                self._parts_sent[key] = index + 1
+            if done != REPLACEMENT_DUE:
+                for index in range(done, len(parts)):
+                    result = await self._send(chat_id, workspace.root, item, parts[index])
+                    if result != "sent":
+                        break
+                    if index + 1 < len(parts):
+                        await asyncio.to_thread(
+                            workspace.record_progress, chat_id, event_id, index + 1
+                        )
+                if result == "rejected":
+                    log.warning("crew notice to %s dropped: BadRequest", chat_id)
+                    done = REPLACEMENT_DUE
+                    await asyncio.to_thread(workspace.record_progress, chat_id, event_id, done)
+            if done == REPLACEMENT_DUE:
+                # Seen only once this has gone out (or is itself rejected).
+                result = await self._send(chat_id, workspace.root, item, REPLACEMENT)
             if result == "stop":
                 return
-            if result == "held":
-                continue
-            workspace.record(chat_id, event_id)
-            self._parts_sent.pop(key, None)
-            if result == "rejected":
-                log.warning("crew notice to %s dropped: BadRequest", chat_id)
-                notice = "A crew notice could not be shown."
-                if await self._send(chat_id, workspace.root, item, notice) == "stop":
-                    return
+            if result != "held":
+                await asyncio.to_thread(workspace.record, chat_id, event_id)
 
     async def _send(self, chat_id: int, root: Path, item: Dict[str, Any], text: str) -> str:
         """Send one message: "sent", "held" (quiet), "rejected" or "stop".
@@ -267,7 +306,7 @@ class CrewPusher:
         """
         for attempt in (text, _plain(text)):
             mode = self._mode(chat_id, root)
-            if mode is None:
+            if mode is None or self.clock() < self.state.rate_limited_until:
                 return "stop"
             if mode.quiet and _kind(item).lower() in ROUTINE_KINDS:
                 return "held"  # until quiet is off
@@ -285,11 +324,9 @@ class CrewPusher:
     def _failed(self, chat_id: int, exc: Exception) -> None:
         """Back off, or turn the chat off. The notice stays unseen."""
         log.warning("crew notice to %s failed: %s", chat_id, safe_error(exc))
-        retry_after = getattr(exc, "retry_after", None)
-        if retry_after is not None:
-            total = getattr(retry_after, "total_seconds", None)
-            self._pause_until = self.clock() + float(total() if total else retry_after)
-        elif _is_definite(exc):
+        if note_rate_limit(self.state, exc, self.clock()):
+            return
+        if _is_definite(exc):
             self.state.subscribers.discard(chat_id)
             log.warning("chat %s cannot be reached; unsubscribed until it subscribes again", chat_id)
         else:

@@ -29,7 +29,7 @@ from typing import Any, Optional, Set
 from ...config import Paths
 from .auth import is_allowed, load_allowlist
 from .clk_client import CLKClient, default_base_url
-from .crew_push import CrewPusher, api_is_local, workspace_root
+from .crew_push import CrewPusher, api_is_local, note_rate_limit, workspace_root
 from .formatters import (
     TELEGRAM_MAX,
     chunk,
@@ -108,6 +108,7 @@ class BotState:
         self.activity_log = activity_log
         self.token = token
         self.subscribers: Set[int] = set()
+        self.rate_limited_until = 0.0  # time.monotonic(); shared by both senders
         self.chat_workspace: dict[int, str] = {}
         self.last_task_id: Optional[str] = None
 
@@ -398,7 +399,8 @@ async def cmd_ahoy(update, context) -> None:  # pragma: no cover
         return
     from ...orchestration.crew.digest import ahoy
 
-    await _reply(update, code_block(ahoy(paths).text.rstrip()), token=state.token)
+    recap = await asyncio.to_thread(ahoy, paths)
+    await _reply(update, code_block(recap.text.rstrip()), token=state.token)
 
 
 async def cmd_bearings(update, context) -> None:  # pragma: no cover
@@ -410,12 +412,12 @@ async def cmd_bearings(update, context) -> None:  # pragma: no cover
 
     arg = context.args[0] if context.args else ""
     if arg == "file":
-        path = write_bearings_file(paths)
+        path = await asyncio.to_thread(write_bearings_file, paths)
         await _reply(update, f"Bearings written to `{path}`.", token=state.token)
     elif arg:
         await _reply(update, "Usage: /bearings [file]", token=state.token)
     else:
-        text = format_bearings(bearings(paths), token=state.token)
+        text = format_bearings(await asyncio.to_thread(bearings, paths), token=state.token)
         await _reply(update, text, token=state.token)
 
 
@@ -430,7 +432,7 @@ async def cmd_quiet(update, context) -> None:  # pragma: no cover
     if arg not in ("", "on", "off"):
         await _reply(update, "Usage: /quiet [off]", token=state.token)
         return
-    mode = set_mode(paths, quiet=arg != "off")
+    mode = await asyncio.to_thread(set_mode, paths, quiet=arg != "off")
     await _reply(update, f"quiet={'on' if mode.quiet else 'off'}", token=state.token)
 
 
@@ -445,7 +447,7 @@ async def cmd_afk(update, context) -> None:  # pragma: no cover
     if arg not in ("", "on", "off"):
         await _reply(update, "Usage: /afk [off]", token=state.token)
         return
-    mode = set_mode(paths, afk=arg != "off")
+    mode = await asyncio.to_thread(set_mode, paths, afk=arg != "off")
     await _reply(update, f"afk={'on' if mode.afk else 'off'}", token=state.token)
 
 
@@ -456,13 +458,15 @@ async def cmd_crew(update, context) -> None:  # pragma: no cover
         return
     from ...orchestration.crew.digest import bearings
 
-    fleet = bearings(paths).fleet
+    def read_fleet():
+        return [(e, _crew_pr(paths, str(e["id"]))) for e in bearings(paths).fleet]
+
+    fleet = await asyncio.to_thread(read_fleet)
     if not fleet:
         await _reply(update, "crew: no tasks", token=state.token)
         return
     lines = [f"crew: {len(fleet)} task(s)"]
-    for entry in fleet:
-        pr = _crew_pr(paths, str(entry["id"]))
+    for entry, pr in fleet:
         suffix = f" pr={pr}" if pr else ""
         lines.append(
             f"- {entry['id']} {entry['title']} [{entry['status']}] "
@@ -535,12 +539,19 @@ async def _push_loop(application, state: BotState) -> None:  # pragma: no cover
             continue
         body = redact_token(msg, state.token)
         for chat_id in list(state.subscribers):
-            if chat_id not in state.subscribers or chat_id not in state.allowlist:
-                continue
-            try:
-                await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
-            except Exception as exc:
-                log.warning("send_message to %s failed: %s", chat_id, safe_error(exc))
+            # A rate limit holds this notice, and the log is read no further.
+            while chat_id in state.subscribers and chat_id in state.allowlist:
+                wait = state.rate_limited_until - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                    continue
+                try:
+                    await application.bot.send_message(chat_id=chat_id, text=body[:TELEGRAM_MAX])
+                except Exception as exc:
+                    log.warning("send_message to %s failed: %s", chat_id, safe_error(exc))
+                    if note_rate_limit(state, exc, time.monotonic()):
+                        continue
+                break
 
 
 async def _push_crew_wakes(application, state: BotState) -> None:

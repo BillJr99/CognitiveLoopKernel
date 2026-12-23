@@ -212,12 +212,14 @@ every message.
 
 - `/quiet` holds back `done` and `stale` notices until `/quiet off`. Blocked,
   decision, dead and wedge notices still arrive.
-- A long notice arrives in several messages.
+- A long notice arrives in several messages. After a restart the bot goes on
+  from the first part it had not sent.
 - If Telegram rejects a notice's content, the bot tries once more without
   control characters. Then it drops the notice and sends "A crew notice could
   not be shown." Later notices still arrive.
 - After a network error or a Telegram rate limit the bot waits and tries
-  again. It honors the wait time Telegram asks for.
+  again. It honors the wait time Telegram asks for, and activity pushes wait
+  too.
 - If you block the bot, or Telegram says the chat does not exist, the bot
   unsubscribes that chat. Send `/subscribe` to turn it on again.
 - Delivered notices are recorded in the workspace, so a restart does not
