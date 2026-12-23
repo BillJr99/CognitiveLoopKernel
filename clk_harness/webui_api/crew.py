@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from ..config import load_json
 from ..log import get_logger
-from ..orchestration.crew import digest
+from ..orchestration.crew import digest, prmode
 from ..orchestration.crew.state import (
     append_status_if,
     fold_status,
@@ -159,6 +159,10 @@ def crew_cancel(workspace_id: str, task_id: str) -> Dict[str, Any]:
         state = str(fold_status(paths, task_id).get("status") or "")
         if state in _TERMINAL:
             raise _api()._err("task_finished", f"Task {task_id!r} is {state}; cancel is a no-op.", 409)
+        if not prmode.withdraw_merge(paths, task):
+            raise _api()._err(
+                "merge_pending", "Cancellation unconfirmed. GitHub may still merge this pull request.", 409,
+            )
         if not append_status_if(
             paths, task_id, CANCELLED, "cancelled from the web console", state
         ):

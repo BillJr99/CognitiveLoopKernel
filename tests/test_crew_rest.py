@@ -318,7 +318,7 @@ async def test_cancel_pending_merge(client: AsyncClient, monkeypatch, queued, co
             mutations.append(query)
             return prmode.CommandResult(0, '{"data":{}}', "")
         pending = not mutations or not confirmed
-        pr = {"id": "node", "state": "OPEN", "isInMergeQueue": queued and pending,
+        pr = {"id": "node", "headRefOid": "abc", "state": "OPEN", "isInMergeQueue": queued and pending,
               "autoMergeRequest": {} if pending and not queued else None}
         return prmode.CommandResult(0, json.dumps({"data": {"repository": {"pullRequest": pr}}}), "")
 
@@ -338,7 +338,8 @@ async def test_cancel_pending_merge(client: AsyncClient, monkeypatch, queued, co
 
 
 @pytest.mark.asyncio
-async def test_cancel_while_repair_blocked(client: AsyncClient, monkeypatch) -> None:
+@pytest.mark.parametrize("phase", ["repair", "recheck", "serial"])
+async def test_cancel_during_conflict_recovery(client: AsyncClient, monkeypatch, phase) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -350,15 +351,22 @@ async def test_cancel_while_repair_blocked(client: AsyncClient, monkeypatch) -> 
     entered, release = Event(), Event()
     attempts = []
 
-    def repair(task):
+    def block(task):
         entered.set()
         return release.wait(5)
+
+    def gauntlet(worktree):
+        if attempts and phase == "recheck":
+            block(task)
+            return ["failed after repair"]
+        return []
 
     def merge(argv):
         attempts.append(argv)
         raise MergeConflict("conflict")
 
-    runner = CrewRunner(paths, repair=repair)
+    runner = CrewRunner(paths, gauntlet=gauntlet, serial=block,
+                        repair=block if phase == "repair" else lambda task: phase == "recheck")
     monkeypatch.setattr(runner, "_worktree_dirty", lambda directory: False)
     monkeypatch.setattr(runner, "_merge_in_progress", lambda: bool(attempts))
     monkeypatch.setattr(runner, "_git", merge)

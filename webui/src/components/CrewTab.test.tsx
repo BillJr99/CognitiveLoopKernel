@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { ApiError } from "../api/client";
 import { CrewTab } from "./CrewTab";
 
+const cancel = vi.hoisted(() => vi.fn());
 const failure = vi.hoisted(() => ({ isError: false, dataUpdatedAt: 0 }));
 afterEach(() => {
   cleanup();
@@ -21,11 +23,12 @@ vi.mock("../api/hooks", () => ({
   useCrewBearings: () => failure,
   useSetCrewMode: () => ({}),
   useCancelCrewTask: () => ({
-    mutateAsync: vi.fn().mockRejectedValue(new Error("409 task_busy")),
+    mutateAsync: cancel,
   }),
 }));
 
 it("reports a refused cancellation and enables retry", async () => {
+  cancel.mockRejectedValueOnce(new Error("409 task_busy"));
   render(<CrewTab />);
   const button = screen.getByRole("button", { name: "Cancel" });
   fireEvent.click(button);
@@ -50,4 +53,11 @@ it("dates stale cards when a refresh fails", () => {
     new Date(failure.dataUpdatedAt).toLocaleString(),
   );
   expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(true);
+});
+
+it("warns when GitHub has not confirmed withdrawal", async () => {
+  cancel.mockRejectedValueOnce(new ApiError("merge_pending", "GitHub may still merge this pull request.", 409));
+  render(<CrewTab />);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("GitHub may still merge");
 });

@@ -192,7 +192,12 @@ read `state,mergeStateStatus,headRefOid` together. For an open, clean PR,
 If the head changes, the watcher checks again before another attempt.
 A successful cancellation prevents a pending poll from merging the PR.
 A queued merge stays pending until the recorded PR reports `MERGED`.
-A local merge also checks for cancellation after the worktree checks.
+When you cancel a pending merge, the crew removes the PR from the merge queue
+or disables auto-merge. It checks that the same head is still open with both
+options off. If it cannot confirm withdrawal, the console warns that GitHub
+may still merge the PR. Check the PR on GitHub before taking further action.
+You can also cancel during local checks, conflict repair, or serial fallback.
+Cancellation prevents a merge retry but does not stop a running callback.
 After a verified merge, the watcher removes the clean worktree and
 archives the branch so another plan can reuse the slice ID.
 

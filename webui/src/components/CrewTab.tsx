@@ -7,6 +7,7 @@ import {
   useCrewTasks,
   useSetCrewMode,
 } from "../api/hooks";
+import { ApiError } from "../api/client";
 import { useActiveWorkspace } from "../state/activeWorkspace";
 import type { CrewTask } from "../api/types";
 import { Badge, EmptyState, Spinner } from "./common/ui";
@@ -140,8 +141,10 @@ export function CrewTab() {
     setBusyId(taskId);
     try {
       await cancel.mutateAsync(taskId);
-    } catch {
-      setCancelError(`Could not cancel ${taskId}. Refresh the task list and try again.`);
+    } catch (error) {
+      setCancelError(error instanceof ApiError && error.code === "merge_pending"
+        ? error.message
+        : `Could not cancel ${taskId}. Refresh the task list and try again.`);
     } finally {
       setBusyId(null);
     }
