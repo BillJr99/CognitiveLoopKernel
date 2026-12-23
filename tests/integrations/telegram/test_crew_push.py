@@ -698,3 +698,59 @@ def test_crew_commands_touch_task_files_off_the_event_loop(ws, monkeypatch, name
     asyncio.run(getattr(bot_mod, name)(update, context_for(make_state())))
     assert replies
     assert threading.main_thread() not in threads
+
+
+# Delivered notices do not stay in memory
+
+
+def loaded(state) -> list:
+    """Drive one pusher for a few polls; the notices it still holds in memory."""
+    pusher = crew_push.CrewPusher(state, state.telegram)
+
+    async def main():
+        for _ in range(3):
+            await pusher.poll()
+
+    asyncio.run(main())
+    return [event_id for w in pusher.workspaces.values() for event_id in w.events]
+
+
+def test_a_notice_leaves_memory_once_every_chat_has_it(ws):
+    queue(ws, *[wake(n) for n in range(5)], wake(5, kind="done"))
+    state = make_state(1, 2)
+    state.telegram = Telegram()
+    assert loaded(state) == []
+    assert len(state.telegram.sent) == 12
+    set_mode(Paths(root=ws), quiet=True)
+    queue(ws, wake(6), wake(7, kind="done"))
+    assert loaded(state) == ["e7"]  # held back by quiet, so still needed
+
+
+def test_a_chat_that_joins_later_still_gets_released_notices(ws):
+    queue(ws, wake(0), wake(1))
+    state, telegram = make_state(1), Telegram()
+    pusher = crew_push.CrewPusher(state, telegram)
+
+    async def main():
+        await pusher.poll()
+        assert pusher.workspaces[ws].events == {}
+        state.subscribers.add(2)
+        queue(ws, wake(2))
+        await pusher.poll()
+        await pusher.poll()
+
+    asyncio.run(main())
+    heads = [(chat, text.split(": ")[1]) for chat, text in telegram.sent]
+    assert [h for h in heads if h[0] == 1] == [(1, "t0"), (1, "t1"), (1, "t2")]
+    assert [h for h in heads if h[0] == 2] == [(2, "t0"), (2, "t1"), (2, "t2")]
+    assert pusher.workspaces[ws].events == {}
+
+
+def test_receipts_outlive_a_released_notice_that_is_still_queued(ws, monkeypatch):
+    monkeypatch.setattr(crew_push, "SEEN_PER_CHAT", 1)
+    queue(ws, *[wake(n) for n in range(6)])
+    state = make_state(1)
+    state.telegram = Telegram()
+    assert loaded(state) == []
+    assert loaded(state) == []  # a restarted bot
+    assert len(state.telegram.sent) == 6
