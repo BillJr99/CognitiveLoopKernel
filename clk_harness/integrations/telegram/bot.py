@@ -625,10 +625,11 @@ async def _push_crew_wakes(application, state: BotState) -> None:  # pragma: no 
                     # Leave the event unseen so the next poll (or a restart) retries it.
                     n = failures.get(chat_id, 0) + 1
                     failures[chat_id] = n
-                    log.warning("send_message to %s failed (attempt %s): %s", chat_id, n, exc)
+                    log.warning("send_message to %s failed (attempt %s/5): %s", chat_id, n, exc)
                     if n >= 5:
-                        log.warning("give up retrying send for %s after %s attempts", chat_id, n)
+                        log.warning("give up retrying send for %s after 5 failed attempts", chat_id)
                         dead.add(chat_id)
+                        break
                     continue
                 failures.pop(chat_id, None)
                 seen_for_chat.add(event_id)
