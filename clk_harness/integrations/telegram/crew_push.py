@@ -168,6 +168,16 @@ class Workspace:
         os.replace(tmp, self.receipts)
 
 
+def _is_rejected(exc: Exception) -> bool:
+    """True when Telegram refuses this message's content, so it never goes through."""
+    return type(exc).__name__ == "BadRequest" and not _is_definite(exc)
+
+
+def _plain(text: str) -> str:
+    """The text without control characters, for one more try."""
+    return "".join(c for c in text if c.isprintable() or c in "\n\t")
+
+
 def _is_definite(exc: Exception) -> bool:
     """True when this recipient can never receive: blocked, or no such chat.
 
@@ -232,22 +242,45 @@ class CrewPusher:
                 continue
             parts = chunk(redact_token(format_wake(item), self.state.token), TELEGRAM_MAX)
             key = (chat_id, event_id)
+            result = "sent"
             for index in range(self._parts_sent.get(key, 0), len(parts)):
-                mode = self._mode(chat_id, workspace.root)
-                if mode is None:
-                    return
-                if mode.quiet and _kind(item).lower() in ROUTINE_KINDS:
-                    break  # held until quiet is off
-                try:
-                    await self.bot.send_message(chat_id=chat_id, text=parts[index])
-                except Exception as exc:
-                    self._failed(chat_id, exc)
-                    return
-                self._backoff.pop(chat_id, None)
+                result = await self._send(chat_id, workspace.root, item, parts[index])
+                if result != "sent":
+                    break
                 self._parts_sent[key] = index + 1
-            else:
-                workspace.record(chat_id, event_id)
-                self._parts_sent.pop(key, None)
+            if result == "stop":
+                return
+            if result == "held":
+                continue
+            workspace.record(chat_id, event_id)
+            self._parts_sent.pop(key, None)
+            if result == "rejected":
+                log.warning("crew notice to %s dropped: BadRequest", chat_id)
+                notice = "A crew notice could not be shown."
+                if await self._send(chat_id, workspace.root, item, notice) == "stop":
+                    return
+
+    async def _send(self, chat_id: int, root: Path, item: Dict[str, Any], text: str) -> str:
+        """Send one message: "sent", "held" (quiet), "rejected" or "stop".
+
+        A rejected message gets one more try as plain text.
+        """
+        for attempt in (text, _plain(text)):
+            mode = self._mode(chat_id, root)
+            if mode is None:
+                return "stop"
+            if mode.quiet and _kind(item).lower() in ROUTINE_KINDS:
+                return "held"  # until quiet is off
+            try:
+                await self.bot.send_message(chat_id=chat_id, text=attempt)
+            except Exception as exc:
+                if _is_rejected(exc):
+                    continue
+                self._failed(chat_id, exc)
+                return "stop"
+            self._backoff.pop(chat_id, None)
+            return "sent"
+        return "rejected"
 
     def _failed(self, chat_id: int, exc: Exception) -> None:
         """Back off, or turn the chat off. The notice stays unseen."""

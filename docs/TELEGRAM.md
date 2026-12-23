@@ -109,6 +109,16 @@ docker run -d --name clk-telegram-bot \
   --entrypoint clk-telegram-bot clk
 ```
 
+**Crew commands are off in this two-container setup.** The API address is
+`clk-api`, which is not this computer, so `/ahoy`, `/bearings`, `/quiet`,
+`/afk` and `/crew` answer:
+
+> Crew commands read files on this computer, but the CLK API is on another one, so they are off.
+
+Crew notices are not sent either. The other commands work as usual. To use
+the crew features, run the bot and `clk-api` on the same computer with a
+loopback API address.
+
 The bot makes **outbound** HTTPS calls to `api.telegram.org`, so no
 inbound port forwarding is needed. The default Docker bridge network is
 enough.
@@ -203,6 +213,9 @@ every message.
 - `/quiet` holds back `done` and `stale` notices until `/quiet off`. Blocked,
   decision, dead and wedge notices still arrive.
 - A long notice arrives in several messages.
+- If Telegram rejects a notice's content, the bot tries once more without
+  control characters. Then it drops the notice and sends "A crew notice could
+  not be shown." Later notices still arrive.
 - After a network error or a Telegram rate limit the bot waits and tries
   again. It honors the wait time Telegram asks for.
 - If you block the bot, or Telegram says the chat does not exist, the bot
