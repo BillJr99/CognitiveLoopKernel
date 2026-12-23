@@ -273,7 +273,8 @@ async def test_cannot_cancel_merged_pr(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_gauntlet_prevents_local_merge(client: AsyncClient, monkeypatch) -> None:
+@pytest.mark.parametrize("problems", [[], ["failed"]])
+async def test_cancel_during_gauntlet_prevents_local_merge(client: AsyncClient, monkeypatch, problems) -> None:
     from clk_harness.orchestration.crew.runner import CrewRunner
 
     wid = await _make_workspace(client)
@@ -283,7 +284,7 @@ async def test_cancel_during_gauntlet_prevents_local_merge(client: AsyncClient, 
 
     def gauntlet(worktree):
         assert crew_api.crew_cancel(wid, task.id)["ok"]
-        return []
+        return problems
 
     calls = []
     runner = CrewRunner(paths, gauntlet=gauntlet)
@@ -293,4 +294,83 @@ async def test_cancel_during_gauntlet_prevents_local_merge(client: AsyncClient, 
     result = runner.merge_task(task)
     assert not calls
     assert result == "cancelled"
+    assert crew_state.fold_status(paths, task.id)["status"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued,confirmed", [(True, False), (True, True), (False, True)])
+async def test_cancel_pending_merge(client: AsyncClient, monkeypatch, queued, confirmed) -> None:
+    from clk_harness.orchestration.crew import prmode
+
+    wid = await _make_workspace(client)
+    paths = _paths(wid)
+    task = crew_state.create_task(paths, "queue", title="Queue", worktree=str(paths.root))
+    url = "https://github.com/acme/repo/pull/7"
+    prmode._record_pr(paths, task, url)
+    status = prmode.PrStatus(state="OPEN", available=True, merge_state="CLEAN", target=url, head_oid="abc")
+    mutations = []
+
+    def run(argv, cwd=None):
+        if argv[1] == "pr":
+            return prmode.CommandResult(0, '{"state":"OPEN"}', "")
+        query = next(arg for arg in argv if arg.startswith("query="))
+        if "mutation" in query:
+            mutations.append(query)
+            return prmode.CommandResult(0, '{"data":{}}', "")
+        pending = not mutations or not confirmed
+        pr = {"id": "node", "state": "OPEN", "isInMergeQueue": queued and pending,
+              "autoMergeRequest": {} if pending and not queued else None}
+        return prmode.CommandResult(0, json.dumps({"data": {"repository": {"pullRequest": pr}}}), "")
+
+    monkeypatch.setattr(prmode, "run_command", run)
+    assert not prmode.merge_pr(paths, task, status, runner=run).ok
+    crew_state.append_status(paths, task.id, "PR_WAITING", "")
+    response = await client.post(f"/api/workspaces/{wid}/crew/queue/cancel")
+    if confirmed:
+        assert response.status_code == 200
+        assert crew_state.fold_status(paths, task.id)["status"] == "CANCELLED"
+    else:
+        assert response.status_code == 409
+        assert "GitHub may still merge" in response.json()["error"]["message"]
+        assert crew_state.fold_status(paths, task.id)["status"] == "PR_WAITING"
+    assert len(mutations) == 1
+    assert ("dequeuePullRequest" if queued else "disablePullRequestAutoMerge") in mutations[0]
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_repair_blocked(client: AsyncClient, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from clk_harness.orchestration.crew.runner import CrewRunner, MergeConflict
+
+    wid = await _make_workspace(client)
+    paths = _paths(wid)
+    task = crew_state.create_task(paths, "repair", title="repair", mode="local-only", worktree=str(paths.root))
+    entered, release = Event(), Event()
+    attempts = []
+
+    def repair(task):
+        entered.set()
+        return release.wait(5)
+
+    def merge(argv):
+        attempts.append(argv)
+        raise MergeConflict("conflict")
+
+    runner = CrewRunner(paths, repair=repair)
+    monkeypatch.setattr(runner, "_worktree_dirty", lambda directory: False)
+    monkeypatch.setattr(runner, "_merge_in_progress", lambda: bool(attempts))
+    monkeypatch.setattr(runner, "_git", merge)
+    monkeypatch.setattr(runner, "_conflicted_files", lambda: [])
+    monkeypatch.setattr(runner, "_abort_merge", lambda: True)
+    with ThreadPoolExecutor(2) as pool:
+        result = pool.submit(runner.merge_task, task)
+        try:
+            assert entered.wait(2)
+            assert pool.submit(crew_api.crew_cancel, wid, task.id).result(timeout=1)["ok"]
+        finally:
+            release.set()
+        assert result.result(timeout=2) == "cancelled"
+    assert len(attempts) == 1
     assert crew_state.fold_status(paths, task.id)["status"] == "CANCELLED"
