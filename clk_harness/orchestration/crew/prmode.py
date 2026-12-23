@@ -304,7 +304,7 @@ def _idle(pr: Dict[str, Any]) -> bool:
 def _settling_seconds(meta: Dict[str, Any]) -> int:
     """An idle queue may not yet reflect an in-flight merge request."""
     stamp = meta.get("pr_merge_requested_at")
-    if not meta.get("pr_merge_requested") or type(stamp) not in (int, float):
+    if not meta.get("pr_merge_requested") or isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
         return 0
     now = time.time()
     if not now - 10 < stamp <= now:
