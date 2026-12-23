@@ -391,3 +391,16 @@ def test_clean_status_without_head_cannot_merge(tmp_path: Path) -> None:
     status = PrStatus(state="OPEN", merge_state="CLEAN", available=True, target=url)
     assert not merge_pr(paths, task, status, runner=fake).ok
     assert not fake.subcommands("gh", "merge")
+
+
+def test_permission_error_is_not_a_missing_cli(tmp_path: Path, monkeypatch) -> None:
+    from clk_harness.orchestration.crew import prmode
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("access denied")
+
+    paths = _paths(tmp_path)
+    task = _task(paths, tmp_path)
+    monkeypatch.setattr(prmode.subprocess, "run", refuse)
+    result = open_pr(paths, task, ShipPolicy(mode="direct-pr"))
+    assert not result.ok and not result.degraded
