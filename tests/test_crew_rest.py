@@ -313,6 +313,7 @@ async def test_cancel_pending_merge(client: AsyncClient, monkeypatch, queued, co
     def run(argv, cwd=None):
         if argv[1] == "pr":
             return prmode.CommandResult(0, '{"state":"OPEN"}', "")
+        assert argv[argv.index("--hostname") + 1] == "github.com"
         query = next(arg for arg in argv if arg.startswith("query="))
         if "mutation" in query:
             mutations.append(query)
@@ -376,9 +377,79 @@ async def test_cancel_during_conflict_recovery(client: AsyncClient, monkeypatch,
         result = pool.submit(runner.merge_task, task)
         try:
             assert entered.wait(2)
-            assert pool.submit(crew_api.crew_cancel, wid, task.id).result(timeout=1)["ok"]
+            cancel = pool.submit(crew_api.crew_cancel, wid, task.id)
+            if phase == "serial":
+                with pytest.raises(HTTPException) as refused:
+                    cancel.result(timeout=1)
+                assert refused.value.status_code == 409
+                assert "already running on the main tree" in str(refused.value.detail)
+            else:
+                assert cancel.result(timeout=1)["ok"]
         finally:
             release.set()
-        assert result.result(timeout=2) == "cancelled"
+        assert result.result(timeout=2) == (True if phase == "serial" else "cancelled")
     assert len(attempts) == 1
-    assert crew_state.fold_status(paths, task.id)["status"] == "CANCELLED"
+    assert crew_state.fold_status(paths, task.id)["status"] == ("SERIAL" if phase == "serial" else "CANCELLED")
+
+
+@pytest.mark.parametrize("scenario", [
+    "legacy", "unavailable", "merged", "closed", "stale", "delayed", "lost_reply", "merged_during_cancel",
+])
+async def test_cancel_reconciles_live_pr(client: AsyncClient, monkeypatch, scenario) -> None:
+    from time import monotonic
+
+    from clk_harness.orchestration.crew import prmode
+
+    wid = await _make_workspace(client)
+    paths = _paths(wid)
+    task = crew_state.create_task(paths, "waiting", title="Waiting", worktree=str(paths.root))
+    url = "https://github.com/acme/repo/pull/7"
+    prmode._record_pr(paths, task, url)
+    path = crew_state.task_dir(paths, task.id) / "meta.json"
+    if scenario in {"closed", "stale"}:
+        path.write_text(json.dumps({**json.loads(path.read_text()), "pr_merge_requested": "abc"}))
+    reads, mutations = [], []
+
+    def run(argv, cwd=None):
+        if argv[1] == "pr":
+            return prmode.CommandResult(int(scenario == "lost_reply"), '{"state":"OPEN"}', "")
+        if scenario == "unavailable":
+            return prmode.CommandResult(1, "", "offline")
+        if any("mutation" in arg for arg in argv):
+            mutations.append(argv)
+            return prmode.CommandResult(0, '{"data":{}}', "")
+        reads.append(monotonic())
+        state = "OPEN"
+        if scenario == "merged" or (scenario == "merged_during_cancel" and mutations):
+            state = "MERGED"
+        elif scenario == "closed":
+            state = "CLOSED"
+        queued = scenario in {"legacy", "lost_reply", "merged_during_cancel"} or (
+            scenario == "delayed" and len(reads) > 1
+        )
+        pr = {"id": "node", "headRefOid": "abc", "state": state,
+              "isInMergeQueue": queued and not mutations, "autoMergeRequest": None}
+        return prmode.CommandResult(0, json.dumps({"data": {"repository": {"pullRequest": pr}}}), "")
+
+    monkeypatch.setattr(prmode, "run_command", run)
+    if scenario in {"lost_reply", "delayed"}:
+        status = prmode.PrStatus(state="OPEN", available=True, merge_state="CLEAN", target=url, head_oid="abc")
+        assert not prmode.merge_pr(paths, task, status, runner=run).ok
+        assert json.loads(path.read_text())["pr_merge_requested"] == "abc"
+    crew_state.append_status(paths, task.id, "PR_WAITING", "")
+    response = await client.post(f"/api/workspaces/{wid}/crew/waiting/cancel")
+    final = crew_state.fold_status(paths, task.id)["status"]
+    if scenario == "unavailable":
+        assert response.status_code == 409 and "GitHub may still merge" in response.text
+        assert final == "PR_WAITING"
+        return
+    if scenario.startswith("merged"):
+        assert response.status_code == 409 and "merged" in response.text.lower()
+        assert final == "PR_MERGED"
+    else:
+        assert response.status_code == 200 and final == "CANCELLED"
+    assert reads
+    assert "pr_merge_requested" not in json.loads(path.read_text())
+    assert len(mutations) == int(scenario in {"legacy", "lost_reply", "delayed", "merged_during_cancel"})
+    if scenario == "delayed":
+        assert len(reads) == 3 and reads[1] - reads[0] >= 0.05

@@ -414,3 +414,29 @@ def test_permission_error_is_not_a_missing_cli(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(prmode.subprocess, "run", refuse)
     result = open_pr(paths, task, ShipPolicy(mode="direct-pr"))
     assert not result.ok and not result.degraded
+
+
+def test_abandoned_merge_intent_allows_retry_only_after_live_check(tmp_path: Path) -> None:
+    from clk_harness.orchestration.crew.state import create_task, task_dir
+
+    paths = Paths(tmp_path)
+    task = create_task(paths, "retry", title="Retry", worktree=str(tmp_path))
+    url = "https://github.com/acme/repo/pull/7"
+    _record_pr(paths, task, url)
+    path = task_dir(paths, task.id) / "meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "pr_merge_requested": "abc"}))
+    calls = []
+
+    def run(argv, cwd=None):
+        calls.append(argv[2])
+        if argv[1] == "api":
+            assert argv[argv.index("--hostname") + 1] == "github.com"
+            pr = {"id": "node", "headRefOid": "abc", "state": "OPEN",
+                  "isInMergeQueue": len(calls) == 1, "autoMergeRequest": None}
+            return CommandResult(0, json.dumps({"data": {"repository": {"pullRequest": pr}}}), "")
+        return CommandResult(0, '{"state":"MERGED"}', "")
+
+    status = PrStatus(state="OPEN", available=True, merge_state="CLEAN", target=url, head_oid="abc")
+    assert not merge_pr(paths, task, status, runner=run).ok
+    assert merge_pr(paths, task, status, runner=run).ok
+    assert calls == ["graphql", "graphql", "merge", "view"]
