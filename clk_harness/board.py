@@ -154,6 +154,13 @@ class Board:
             raise BoardError(f"no such card: {cid}")
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def show_card_or_none(self, cid: str) -> Optional[Dict[str, Any]]:
+        """The card when it exists, else None."""
+        try:
+            return self.show(cid)
+        except BoardError:
+            return None
+
     def list_cards(self, *, column: Optional[str] = None) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for path in sorted(cards_dir(self.paths).glob("*.json")):
@@ -193,7 +200,7 @@ class Board:
         with board_lock(self.paths):
             if _card_path(self.paths, cid).exists():
                 raise BoardError(f"card already exists: {cid}")
-            card = {
+            card: Dict[str, Any] = {
                 "id": cid,
                 "title": title,
                 "goal": goal,
@@ -209,7 +216,7 @@ class Board:
                 "updated": _now(),
             }
             self._write(card)
-            self._sync(f"new card {cid}", card["title"])
+            self._sync(f"new card {cid}", str(card["title"]))
             return card
 
     def set_parent(self, cid: str, goal: str) -> Dict[str, Any]:

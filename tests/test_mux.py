@@ -102,12 +102,16 @@ def test_herdr_backend_fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     handle = mux.open_worker("w3", ["claude"], cwd=tmp_path)
     assert handle.target == "w3"
     mux.send(handle, "go")
-    assert "out:pane read" in mux.read(handle)
+    assert "out:herdr-fake pane" in mux.read(handle)
     assert mux.is_idle(handle) is True
     mux.close(handle)
-    kinds = {tuple(c[:2]) for c in runner.calls}
-    assert ("pane", "send-text") in kinds
-    assert ("tab", "close") in kinds
+    # Every call goes through the configured binary, never a bare subcommand.
+    assert all(c[0] == "herdr-fake" for c in runner.calls), runner.calls
+    kinds = {" ".join(c[1:3]) for c in runner.calls}
+    assert "pane send-text" in kinds
+    assert "pane read" in kinds
+    assert "agent wait" in kinds
+    assert "tab close" in kinds
 
 
 def test_missing_binary_is_unavailable() -> None:

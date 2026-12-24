@@ -47,14 +47,18 @@ class HerdrMux:
             return False
         return result.returncode == 0
 
+    def _cmd(self, *args: str) -> List[str]:
+        """A herdr invocation, always through the configured binary."""
+        return [self.binary, *args]
+
     def open_worker(self, name: str, command: Sequence[str], cwd: Path) -> WorkerHandle:
         try:
             self.runner.run(
-                ["tab", "create", name, "--cwd", str(cwd)],
+                self._cmd("tab", "create", name, "--cwd", str(cwd)),
                 capture_output=True, text=True, check=True,
             )
             self.runner.run(
-                ["pane", "run", name, "--", *command],
+                self._cmd("pane", "run", name, "--", *command),
                 capture_output=True, text=True, check=True,
             )
         except (OSError, subprocess.CalledProcessError) as exc:
@@ -65,7 +69,7 @@ class HerdrMux:
     def send(self, handle: WorkerHandle, text: str) -> None:
         try:
             self.runner.run(
-                ["pane", "send-text", handle.target or handle.name, text],
+                self._cmd("pane", "send-text", handle.target or handle.name, text),
                 capture_output=True, text=True, check=True,
             )
         except (OSError, subprocess.CalledProcessError) as exc:
@@ -74,7 +78,7 @@ class HerdrMux:
     def read(self, handle: WorkerHandle, lines: int = TAIL_LINES) -> str:
         try:
             result = self.runner.run(
-                ["pane", "read", handle.target or handle.name, "--lines", str(int(lines))],
+                self._cmd("pane", "read", handle.target or handle.name, "--lines", str(int(lines))),
                 capture_output=True, text=True,
             )
         except OSError as exc:
@@ -85,7 +89,7 @@ class HerdrMux:
         """Idle when the agent reports no pending prompt."""
         try:
             result = self.runner.run(
-                ["agent", "wait", handle.target or handle.name, "--idle"],
+                self._cmd("agent", "wait", handle.target or handle.name, "--idle"),
                 capture_output=True, text=True,
             )
         except OSError:
@@ -95,7 +99,7 @@ class HerdrMux:
     def close(self, handle: WorkerHandle) -> None:
         try:
             self.runner.run(
-                ["tab", "close", handle.target or handle.name],
+                self._cmd("tab", "close", handle.target or handle.name),
                 capture_output=True, text=True,
             )
         except OSError as exc:

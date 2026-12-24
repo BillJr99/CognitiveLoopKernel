@@ -1020,7 +1020,7 @@ class Worker(threading.Thread):
         try:
             board = board_mod.Board(self.paths)
             if not args:
-                self.state.add_system_message(board.print_view())
+                board.print_view()
                 return
             card = board.show(args[0])
         except board_mod.BoardError as exc:

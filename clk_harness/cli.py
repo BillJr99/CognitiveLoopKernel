@@ -1387,7 +1387,10 @@ def cmd_board(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
 
     if action == "list":
-        print(board.to_json() if as_json else board.print_view())
+        if as_json:
+            print(board.to_json())
+        else:
+            board.print_view()
         return 0
     if as_json:
         print(board.to_json())
