@@ -72,3 +72,39 @@ def test_brief_template_has_one_slice_sections(paths: Paths) -> None:
 
     for heading in ("Target", "Change", "Acceptance"):
         assert heading in BRIEF_TEMPLATE, heading
+
+
+def test_existing_rule_file_is_reported_not_overwritten(paths: Paths, tmp_path: Path) -> None:
+    from clk_harness import team_rules
+
+    team_rules.write_rules(paths)
+    wt = tmp_path / "wt-existing"
+    wt.mkdir()
+    (wt / "CLAUDE.md").write_text("# the project's own rules\n", encoding="utf-8")
+    names = team_rules.link_into_worktree(paths, wt, cli="claude")
+    assert "CLAUDE.md" not in names
+    assert (wt / "CLAUDE.md").read_text(encoding="utf-8") == "# the project's own rules\n"
+    # The caller learns which name already exists so the brief can carry rules.
+    assert team_rules.conflicting_names(wt, "claude") == ["CLAUDE.md"]
+
+
+def test_linked_names_are_excluded_from_git(paths: Paths, tmp_path: Path) -> None:
+    import subprocess
+
+    from clk_harness import team_rules
+
+    team_rules.write_rules(paths)
+    wt = tmp_path / "wt-exclude"
+    wt.mkdir()
+    subprocess.run(["git", "init", "-q", str(wt)], check=True)
+    for key, value in (("user.email", "clk@example.invalid"), ("user.name", "clk")):
+        subprocess.run(["git", "-C", str(wt), "config", key, value], check=True)
+    (wt / "tracked.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "base"], check=True)
+
+    team_rules.link_into_worktree(paths, wt, cli="claude")
+    status = subprocess.run(
+        ["git", "-C", str(wt), "status", "--short"], capture_output=True, text=True, check=True
+    )
+    assert status.stdout.strip() == "", status.stdout

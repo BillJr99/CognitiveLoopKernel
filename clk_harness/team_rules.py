@@ -8,10 +8,13 @@ which tool drives it and an edit to the source reaches every worktree.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from .config import Paths
+from .log import get_logger
 from .templates import template_dir
+
+logger = get_logger(__name__)
 
 RULES_DIR = "rules"
 RULES_NAME = "AGENTS.md"
@@ -48,13 +51,56 @@ def link_names(cli: Optional[str]) -> List[str]:
     return [RULES_NAME]
 
 
+def conflicting_names(worktree: Path, cli: Optional[str] = None) -> List[str]:
+    """Link names a project already owns, so it keeps its own file."""
+    out: List[str] = []
+    for name in link_names(cli):
+        link = Path(worktree) / name
+        if link.is_symlink():
+            continue
+        if link.exists():
+            out.append(name)
+    return out
+
+
+def _exclude_from_git(worktree: Path, names: Sequence[str]) -> None:
+    """Keep the linked rule files out of the worktree's commits.
+
+    The links point at an absolute path outside the worktree; recording them
+    would store a machine-specific target, so they go in ``info/exclude``.
+    """
+    git_dir = Path(worktree) / ".git"
+    if git_dir.is_file():  # a linked worktree holds a pointer file
+        pointer = git_dir.read_text(encoding="utf-8").strip()
+        git_dir = Path(pointer.split(":", 1)[1].strip())
+    if not git_dir.is_dir():
+        return
+    info = git_dir / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    exclude = info / "exclude"
+    existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    lines = [line for line in existing.splitlines() if line.strip()]
+    for name in names:
+        entry = f"/{name}"
+        if entry not in lines:
+            lines.append(entry)
+    exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def link_into_worktree(paths: Paths, worktree: Path, *, cli: Optional[str] = None) -> List[str]:
-    """Symlink the rule book into ``worktree`` under each name ``cli`` reads."""
+    """Symlink the rule book into ``worktree`` under each name ``cli`` reads.
+
+    A name the project already has is left alone (see
+    :func:`conflicting_names`); the caller puts the rules text in the brief
+    instead. Names that are created are excluded from that worktree's git.
+    """
+    wt = Path(worktree)
     source = write_rules(paths)
     created: List[str] = []
     for name in link_names(cli):
-        link = Path(worktree) / name
+        link = wt / name
         if link.is_symlink() or link.exists():
+            logger.info("team_rules: %s already exists in %s, leaving it alone", name, wt)
             continue
         link.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -63,6 +109,8 @@ def link_into_worktree(paths: Paths, worktree: Path, *, cli: Optional[str] = Non
             # A filesystem without symlink support still gets a copy of the rules.
             link.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
         created.append(name)
+    if created:
+        _exclude_from_git(wt, created)
     return created
 
 

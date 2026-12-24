@@ -15,6 +15,7 @@ verdict names the field and not its content.
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -41,25 +42,101 @@ SECRET_PATH_PARTS = (
 )
 
 #: Destructive command shapes. Each entry matches anywhere in the command text.
-DESTRUCTIVE_PATTERNS: tuple = (
-    r"\bgit\s+push\b[^\n|;]*--force\b",
-    r"\bgit\s+push\b[^\n|;]*-f\b",
-    r"\bgit\s+reset\s+--hard\b",
-    r"\bgit\s+clean\b[^\n|;]*-f\b",
-    r"\bgit\s+branch\s+(-D|--delete)\b",
-    r"\bsudo\b",
-    r"\brm\s+-[a-z]*r[a-z]*f\b",
-    r"\bshutil\.rmtree\b",
-)
+#: Words that make a shell command destructive.
+FORCE_FLAGS = {"--force", "-f", "--delete", "-D", "--delete-branch"}
+REWRITE_SUBCOMMANDS = {("git", "reset"), ("git", "checkout"), ("git", "clean")}
+RM_RECURSIVE = {"-r", "-R", "--recursive"}
+
+_SPLIT_RE = re.compile(r"[;|&]+|&&|\|\|")
 
 
-# A credential written out: the field name, then an assignment operator, then a
-# value. A header such as ``Authorization: Bearer x`` does not match, because
-# there is no secret-looking field name followed by ``=``.
-_KEY_VALUE_RE = re.compile(
-    r"(?<![\w.-])([A-Z][A-Z0-9_]*(?:SECRET|PASSWORD|PASS|TOKEN|_KEY|APIKEY)[A-Z0-9_]*)"
-    r"\s*=\s*\S+"
+def _command_segments(target: str) -> List[List[str]]:
+    """Split a shell line into simple commands, on ; | & and && ||."""
+    out: List[List[str]] = []
+    for chunk in _SPLIT_RE.split(target):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            out.append(shlex.split(chunk, comments=False, posix=True))
+        except ValueError:
+            # An unbalanced quote is still worth judging; fall back to words.
+            out.append(chunk.split())
+    return [seg for seg in out if seg]
+
+
+def is_destructive(target: str) -> str:
+    """Why ``target`` is destructive, or "" when it is not.
+
+    Flags are compared as flags rather than matched by a regex, so
+    ``rm -fr``, ``rm -r -f`` and ``rm --recursive --force`` all count, and
+    ``grep -rf pattern file`` does not.
+    """
+    for seg in _command_segments(target):
+        head = seg[0].lower() if seg else ""
+        args = seg[1:]
+        lowered = {a.lower() for a in args}
+        flags = {a.lower() for a in args if a.startswith("-")}
+
+        if head == "sudo":
+            return "uses sudo"
+        if head == "rm":
+            rm_joined = "".join(a.lstrip("-").lower() for a in args if a.startswith("-"))
+            recursive = bool(lowered & RM_RECURSIVE) or "r" in rm_joined or "R" in rm_joined
+            forceful = bool(flags & FORCE_FLAGS) or "f" in rm_joined
+            if recursive and forceful:
+                return "removes recursively and forcefully"
+            if lowered & {"--no-preserve-root"}:
+                return "can remove the root filesystem"
+        if head == "shutil.rmtree" or "shutil.rmtree" in target:
+            return "deletes a whole tree in code"
+        joined = "".join(a.lstrip("-").lower() for a in args if a.startswith("-"))
+        if head == "git" and args:
+            sub = args[0].lower()
+            if sub == "push":
+                # Combined short flags such as -fdf carry force too.
+                if "force" in joined or any(a.startswith("+") for a in args):
+                    return "force pushes"
+                if "forcewithlease" in joined:
+                    return "force pushes with a lease"
+                if "delete" in joined or any(a.startswith(":") for a in args):
+                    return "deletes a remote ref"
+            elif sub == "reset" and "hard" in joined:
+                return "rewrites history"
+            elif sub == "clean" and "f" in joined and ("x" in joined or "d" in joined):
+                return "cleans untracked files forcefully"
+            elif sub in {"branch", "tag"}:
+                if "d" in joined or "delete" in joined:
+                    return f"deletes a {sub}"
+    return ""
+
+
+# A credential written out: a name that ends in a secret word, then ``=``,
+# then a value. Case-insensitive, so ``export api_key=x`` and ``password=y``
+# count; plain names such as ``max_tokens`` and ``key`` do not.
+_SECRET_SUFFIX = (
+    "SECRET", "PASSWORD", "PASSWD", "PASS", "TOKEN", "APIKEY",
+    "KEY", "ACCESS_KEY", "PRIVATE_KEY",
 )
+_KEY_VALUE_RE = re.compile(r"(?<![\w.])(--?)?([A-Za-z][A-Za-z0-9_]*)\s*=\s*\S+", re.IGNORECASE)
+
+
+def _is_secret_name(name: str) -> bool:
+    """Whether ``name`` reads as a credential name.
+
+    Only a name that ends in a secret word counts, so ``api_key`` and
+    ``password`` are caught while ``max_tokens`` and ``key`` are not.
+    """
+    upper = name.upper().rstrip("_")
+    for word in _SECRET_SUFFIX:
+        target = word.strip("_")
+        # A bare ``key`` is not a credential name; ``api_key`` and ``_KEY``
+        # suffixes are.
+        if upper == target and target != "KEY":
+            return True
+        if upper.endswith("_" + target):
+            return True
+    return False
 
 
 @dataclass
@@ -78,7 +155,6 @@ class Verdict:
     def value_leaked(self, secret: str) -> bool:
         """True when this verdict's own text carries the secret value."""
         return bool(secret) and secret in self.reason
-
 
 @dataclass
 class Policy:
@@ -128,18 +204,19 @@ class Policy:
             return self._check_delete(target)
         if action == "shell":
             return self._check_shell(target)
-        return Verdict(reason=f"unknown action: {action}")
+        # Fail closed: an action this module does not know stops and asks.
+        return Verdict(allowed=False, ask=True, reason=f"unknown action: {action}")
 
     def _check_path(self, target: str) -> Verdict:
         if self._is_secret_path(target):
             return Verdict(allowed=False, denied=True, reason=f"refusing a secret path: {target}")
         match = _KEY_VALUE_RE.search(target)
-        if match:
+        if match and _is_secret_name(match.group(2)):
             return Verdict(
                 allowed=False,
                 denied=True,
-                field=match.group(1),
-                reason=f"refusing a possible key value for {match.group(1)}",
+                field=match.group(2),
+                reason=f"refusing a possible key value for {match.group(2)}",
             )
         return Verdict()
 
@@ -147,19 +224,19 @@ class Policy:
         # A shell command can carry a credential inline (an -e flag, an export).
         # Refuse the value here rather than echoing it into a log or transcript.
         match = _KEY_VALUE_RE.search(target)
-        if match:
+        if match and _is_secret_name(match.group(2)):
             return Verdict(
                 allowed=False,
                 denied=True,
-                field=match.group(1),
-                reason=f"refusing a possible key value for {match.group(1)}",
+                field=match.group(2),
+                reason=f"refusing a possible key value for {match.group(2)}",
             )
         verdict = self._check_path(target)
         if verdict.denied:
             return verdict
-        for pattern in DESTRUCTIVE_PATTERNS:
-            if re.search(pattern, target):
-                return Verdict(allowed=False, ask=True, reason=f"asks before running: {target}")
+        why = is_destructive(target)
+        if why:
+            return Verdict(allowed=False, ask=True, reason=f"{why}: {target}")
         return Verdict()
 
     def _check_delete(self, target: str) -> Verdict:
@@ -200,7 +277,7 @@ class Policy:
 def scan_text(text: str) -> Optional[str]:
     """Name of the first secret-looking field in ``text``, or None. Never the value."""
     match = _KEY_VALUE_RE.search(text or "")
-    return match.group(1) if match else None
+    return match.group(2) if match and _is_secret_name(match.group(2)) else None
 
 
 def policy_for_config(config: Dict[str, Any], environ: Optional[Mapping[str, str]] = None) -> Policy:

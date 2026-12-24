@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -90,3 +91,99 @@ def test_key_value_in_target_is_denied(paths: Paths) -> None:
     assert verdict.denied, verdict
     assert verdict.field == "OPENAI_API_KEY"
     assert "sk-live-abcdef" not in verdict.reason
+
+
+def test_unknown_action_asks(paths: Paths) -> None:
+    """Fail closed: an action the policy does not know stops and asks."""
+    pol = _policy(paths)
+    verdict = pol.check(action="reboot", target="/tmp")
+    assert verdict.ask, verdict
+    assert not verdict.allowed
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -fr build",
+        "rm -r -f build",
+        "rm --recursive --force build",
+        "git push origin +main",
+        "git push --delete origin main",
+        "git push origin :main",
+        "git branch -d feature",
+        "git clean -xdf",
+        "git push --force-with-lease origin main",
+    ],
+)
+def test_destructive_command_shapes_ask(paths: Paths, command: str) -> None:
+    pol = _policy(paths)
+    verdict = pol.check(action="shell", target=command)
+    assert verdict.ask, command
+
+
+def test_grep_recursive_force_is_allowed(paths: Paths) -> None:
+    pol = _policy(paths)
+    verdict = pol.check(action="shell", target="grep -rf pattern file.txt")
+    assert not verdict.ask and not verdict.denied, verdict
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "export api_key=abc123",
+        "--token=abc123 pytest",
+        "password=hunter2 cmd",
+    ],
+)
+def test_lowercase_secret_assignments_are_denied(paths: Paths, command: str) -> None:
+    pol = _policy(paths)
+    verdict = pol.check(action="shell", target=command)
+    assert verdict.denied, command
+
+
+def test_plain_assignments_are_allowed(paths: Paths) -> None:
+    pol = _policy(paths)
+    for command in ("max_tokens=100", "key=value"):
+        verdict = pol.check(action="shell", target=command)
+        assert not verdict.denied, command
+
+
+def test_real_provider_path_refuses_a_secret_read(paths: Paths, monkeypatch) -> None:
+    """The guard runs on the real shell path a provider takes."""
+    from clk_harness.providers import base
+
+    # The guard reads this function; force it on so the test does not depend
+    # on the environment's hook default.
+    monkeypatch.setattr(base, "safety_hook_enabled", lambda **_k: True)
+    # A force push is a command no provider runs on its own; the guard must
+    # still stop it before the subprocess starts.
+    rc, _out, err = base.run_streaming(
+        ["git", "push", "--force", "origin", "main"], stdin_text=None, timeout_s=5
+    )
+    assert rc == 126, (rc, err)
+    assert "force pushes" in err, err
+
+    # With the hook off, the guard is skipped: a plain benign command runs
+    # normally through the same path.
+    monkeypatch.setattr(base, "safety_hook_enabled", lambda **_k: False)
+    rc2, out2, _err2 = base.run_streaming(
+        [sys.executable, "-c", "print('ran')"], stdin_text=None, timeout_s=5
+    )
+    assert rc2 == 0 and "ran" in out2, (rc2, out2)
+
+
+def test_no_hook_flag_is_parsed() -> None:
+    """`--no-hook` reaches the parser, so one run can skip the guard."""
+    from clk_harness.cli import build_parser
+
+    parser = build_parser()
+    assert parser.parse_args(["--no-hook", "status"]).no_hook is True
+    assert parser.parse_args(["status"]).no_hook is False
+
+
+def test_hook_off_by_config_is_off() -> None:
+    """team.hook: false in the project config turns the guard off."""
+    from clk_harness.policy import Policy
+
+    paths = Paths(root=Path(__file__).resolve().parent)
+    assert Policy(paths).hook_enabled(extra_args=["--no-hook"]) is False

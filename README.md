@@ -133,6 +133,27 @@ The dashboard and the headless stdin both take slash commands. Type `/help` in t
 The older commands stay: `/abort`, `/undo`, `/doctor`, `/gauntlet`, `/help`, `/install`,
 `/configure`, `/loop`, `/watch`, `/web`, `/run`, `/overnight`, `/workspaces`, `/tutorial`.
 
+## Team rules and the safety hook
+
+`.clk/rules/AGENTS.md` holds the rule book for every worker: terse replies between
+agents, smallest-change coding with tests still required. Each worktree gets symlinks to
+it under the names its CLI reads (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`). A name the
+project already owns is left alone, and those links are written into that worktree's
+`info/exclude` so they never reach a commit.
+
+The permission policy is fail-closed. Reading a credential path (`.ssh`, `.aws`,
+`.gnupg`, `.netrc`, `.config/gh`, `.env`) or writing a credential assignment such as
+`API_KEY=value` or a `--token=value` flag is refused outright. Destructive commands are
+parsed as real command lines rather than pattern matched, so `rm -fr`, `rm -r -f`,
+`rm --recursive --force`, `git push --force`, `git push --delete`, `git reset --hard`,
+`git clean -xdf` and `sudo` all stop and ask while `grep -rf pattern file` passes. An
+action the policy does not recognize also asks, rather than passing silently.
+
+A plain file delete moves to `.clk/recycle/` and appends a provenance line naming what
+moved where. The safety hook defaults to ON for native runs and OFF inside the container;
+`clk --no-hook` turns it off for one invocation and `team.hook: false` in
+`.clk/config/clk.config.json` sets the project default.
+
 ## MCP
 
 CLK reads a standard `mcpServers` block, the shape Claude Code's `.mcp.json` uses:
@@ -190,27 +211,8 @@ arrives with phase 2.
 
 ## CLI reference
 
-Global flags: `--version`, `--no-api`, `--no-hook`, `--gauntlet`, `--no-gauntlet`,
+Global flags: `--version`, `--no-hook`, `--no-api`, `--gauntlet`, `--no-gauntlet`,
 `--gauntlet-preset`, `--gauntlet-rounds`, `--gauntlet-max-dispatches`.
-
-## Team rules and the safety hook
-
-`.clk/rules/AGENTS.md` holds the rule book for every worker. It carries two short
-style blocks (terse replies between agents, smallest-change coding with tests still
-required) and is linked into each worktree under the name its CLI reads:
-`CLAUDE.md` for Claude Code, `GEMINI.md` for Gemini CLI, `AGENTS.md` otherwise.
-
-The permission policy is fail-closed. Reading a secret path (`.ssh`, `.aws`,
-`.gnupg`, `.netrc`, `.config/gh`, `.env`) or writing a key value is refused outright.
-Destructive commands (force push, history rewrite, `sudo`, recursive forced delete,
-branch deletion) stop and ask. A plain file delete moves to `.clk/recycle/` and appends
-a provenance line naming what moved where.
-
-The safety hook defaults to ON for native runs and OFF inside the container, where the
-container boundary already isolates the run. `clk --no-hook` turns it off for one
-invocation; `team.hook: false` in `.clk/config/clk.config.json` sets the project
-default, and `team.hook: true` forces it on.
-
 
 | Subcommand | Flags |
 | --- | --- |

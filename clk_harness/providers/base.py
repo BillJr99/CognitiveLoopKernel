@@ -9,6 +9,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -160,6 +161,24 @@ def run_streaming(
     """
     progress = on_progress or (lambda kind, msg: None)
     cmd_display = shlex.join(cmd)
+
+    # The safety hook judges the command before it runs. With the hook off
+    # (`--no-hook` or `team.hook: false`) the policy is skipped entirely.
+    from ..config import project_paths
+    from ..container import safety_hook_enabled
+
+    if safety_hook_enabled(environ=os.environ):
+        from ..policy import Policy
+
+        verdict = Policy(project_paths(Path(cwd) if cwd else Path.cwd())).check(
+            action="shell", target=cmd_display
+        )
+        if verdict.denied:
+            return 126, "", verdict.reason
+        if verdict.ask and not sys.stdin.isatty():
+            # A non-interactive run refuses rather than blocking on a prompt.
+            return 126, "", f"{verdict.reason} (not confirmed)"
+
     executable = cmd[0] if cmd else ""
     resolved_executable = shutil.which(executable) or executable
     env_snapshot = {
