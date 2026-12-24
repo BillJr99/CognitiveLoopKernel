@@ -98,6 +98,16 @@ def test_check_shards_rejects_a_short_or_failed_run(tmp_path: Path):
     assert check_shards(tmp_path, 2, 9) == "ran 2 tests, collected 9"
 
 
+def test_image_cache_warm_is_only_shard_zero():
+    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert text.count("cache-to: type=gha,scope=clk-image,mode=max,ignore-error=true") == 1
+    assert "if: matrix.shard == 0 && matrix.python-version == '3.11'" in text
+    assert "if: matrix.shard == 0 && matrix.python-version != '3.11'" in text
+    assert "if: matrix.shard == 0\n        id: buildx" in text
+    shard_job = text.split("  test-mission:", 1)[0]
+    assert shard_job.count("if: matrix.shard == 0\n") == 2
+
+
 def test_junit_totals_reads_a_testsuites_root(tmp_path: Path):
     path = tmp_path / "shard-results.xml"
     path.write_text(
