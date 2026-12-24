@@ -47,11 +47,11 @@ jobs:
       - name: Mypy (lenient type check)
         run: mypy clk_harness/
 
-  # The unit suite is one pytest process. Four shards run it at once, on 3.11 and 3.12.
-  # Shard 0 is only the docker image test, and only that shard warms the image
-  # cache. Only 3.11 writes it. "test (3.11)" and "test (3.12)" stay the
-  # summary names so the old checks still mean the suite passed. The mission e2e
-  # runs beside the shards, once per Python, and the summary waits for it.
+  # Two shards run the unit suite at once, on 3.11 and 3.12. Shard 0 is only
+  # the docker image test, so only shard 0 warms the image cache. Only 3.11
+  # shard 0 writes that cache. "test (3.11)" and "test (3.12)" stay the summary
+  # names. The mission e2e runs on shard 1, beside shard 0. Four shards lost to
+  # the runner queue (run 51497109569, 11m01s).
   test-shard:
     name: test ${{ matrix.python-version }} shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
@@ -59,7 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
-        shard: [0, 1, 2, 3]
+        shard: [0, 1]
     steps:
       - uses: actions/checkout@v5
 
@@ -74,9 +74,10 @@ jobs:
           pip install -e ".[api,telegram,mcp]"
           pip install pytest pytest-asyncio httpx
 
-      # Shard 0 is the only job that runs `docker build`. This step fills the
-      # Buildx cache first (Actions cache across runs; the local builder for
-      # the test on this runner). Only 3.11 shard 0 writes the shared scope.
+      # The docker-marked unit test still runs `docker build`, and only shard 0
+      # runs that test. This step fills the Buildx cache first (Actions cache
+      # across runs; the local builder for the test on this runner). Only 3.11
+      # shard 0 writes the shared scope. The other shard does not build an image.
       - name: Set up Docker Buildx
         if: matrix.shard == 0
         id: buildx
@@ -108,7 +109,7 @@ jobs:
       - name: Load images from docker build
         if: matrix.shard == 0
         # A plain `docker build` on the container builder does not load the
-        # image, and the test then `docker run` that tag. Add --load only.
+        # image, and the tests then `docker run` that tag. Add --load only.
         env:
           BUILDER: ${{ steps.buildx.outputs.name }}
         run: |
@@ -127,7 +128,7 @@ jobs:
       - name: Run unit tests
         run: |
           set -euo pipefail
-          python scripts/ci_pytest_shards.py paths --shards 4 --shard ${{ matrix.shard }} > shard-paths.txt
+          python scripts/ci_pytest_shards.py paths --shards 2 --shard ${{ matrix.shard }} > shard-paths.txt
           mapfile -t paths < shard-paths.txt
           pytest -v --durations=20 --junitxml=shard-results.xml "${paths[@]}"
         env:
@@ -142,28 +143,8 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  test-mission:
-    name: test ${{ matrix.python-version }} mission
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12"]
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[api,telegram,mcp]"
-          pip install pytest pytest-asyncio httpx
-
       - name: Run offline autonomous-mission e2e (shell provider, no network)
+        if: success() && matrix.shard == 1
         # Exercises the single-prompt mission, the done-gate / no-op guard, the
         # charter-first ordering, and the commit trace end to end using the
         # shell provider — no API keys or network access required.
@@ -174,7 +155,7 @@ jobs:
 
   test:
     name: test (${{ matrix.python-version }})
-    needs: [test-shard, test-mission]
+    needs: test-shard
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
@@ -205,13 +186,9 @@ jobs:
         run: |
           set -euo pipefail
           pytest tests/ --collect-only -q > collect.txt
-          python scripts/ci_pytest_shards.py check --shards 4 --collected collect.txt shard-results
+          python scripts/ci_pytest_shards.py check --shards 2 --collected collect.txt shard-results
           if [ "${{ needs.test-shard.result }}" != "success" ]; then
             echo "a test shard failed"
-            exit 1
-          fi
-          if [ "${{ needs.test-mission.result }}" != "success" ]; then
-            echo "the mission e2e failed"
             exit 1
           fi
 
@@ -293,7 +270,7 @@ jobs:
         id: buildx
         uses: docker/setup-buildx-action@v3
 
-      # Read the cache 3.11 shard 0 wrote. This job does not write it.
+      # Read the cache shard 0 on 3.11 wrote. This job does not write it.
       - name: Warm the image cache
         uses: docker/build-push-action@v6
         with:

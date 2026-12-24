@@ -47,6 +47,16 @@ def test_real_tree_is_a_partition():
     assert SLOW_FILE in file_args
 
 
+def test_two_shards_keep_the_slow_node_alone():
+    files = list_test_files(ROOT)
+    expect = sorted(path.relative_to(ROOT).as_posix() for path in files)
+    args = shard_args(files, ROOT, 2)
+    assert len(args) == 2
+    assert args[0] == [SLOW_NODE]
+    assert args[1][0] == f"--deselect={SLOW_NODE}"
+    assert sorted(args[1][1:]) == expect
+
+
 def test_pytest_file_patterns_are_both_included(tmp_path: Path):
     tests = tmp_path / "tests"
     tests.mkdir()
