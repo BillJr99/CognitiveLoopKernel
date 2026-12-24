@@ -67,6 +67,54 @@ jobs:
           pip install -e ".[api,telegram,mcp]"
           pip install pytest pytest-asyncio httpx
 
+      # The docker-marked unit test still runs `docker build`. This step fills
+      # the Buildx cache first (Actions cache across runs; the local builder
+      # for the test on this runner). Only 3.11 writes the shared scope.
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Warm the image cache
+        if: matrix.python-version == '3.11'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          provenance: false
+          tags: clk-ci-cache:local
+          cache-from: type=gha,scope=clk-image
+          cache-to: type=gha,scope=clk-image,mode=max,ignore-error=true
+
+      - name: Warm the image cache
+        if: matrix.python-version != '3.11'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          provenance: false
+          tags: clk-ci-cache:local
+          cache-from: type=gha,scope=clk-image
+
+      - name: Load images from docker build
+        # A plain `docker build` on the container builder does not load the
+        # image, and the tests then `docker run` that tag. Add --load only.
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/docker" << EOF
+          #!/bin/sh
+          if [ "\$1" = "build" ]; then
+            shift
+            exec /usr/bin/docker buildx build --builder "$BUILDER" --load "\$@"
+          fi
+          exec /usr/bin/docker "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/docker"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Run unit tests
         run: pytest tests/ -v
         env:
@@ -157,7 +205,35 @@ jobs:
           pip install pytest pytest-asyncio
 
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@v3
+
+      # Read the cache the 3.11 test job wrote. This job does not write it.
+      - name: Warm the image cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          provenance: false
+          tags: clk-ci-cache:local
+          cache-from: type=gha,scope=clk-image
+
+      - name: Load images from docker build
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/docker" << EOF
+          #!/bin/sh
+          if [ "\$1" = "build" ]; then
+            shift
+            exec /usr/bin/docker buildx build --builder "$BUILDER" --load "\$@"
+          fi
+          exec /usr/bin/docker "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/docker"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Run Docker end-to-end tests
         run: pytest user_tests/test_docker_e2e.py -v
