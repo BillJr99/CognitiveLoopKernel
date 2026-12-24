@@ -171,12 +171,11 @@ class Policy:
             return Verdict(allowed=False, ask=True, reason=f"recycle handles files only: {target}")
         self.recycle.mkdir(parents=True, exist_ok=True)
         name = path.name
-        target = self.recycle / name
+        moved = self.recycle / name
         n = 1
-        while target.exists():
+        while moved.exists():
             n += 1
-            target = self.recycle / f"{name}.{n}"
-        moved = target
+            moved = self.recycle / f"{name}.{n}"
         try:
             shutil.move(str(path), str(moved))
         except OSError as exc:
@@ -206,9 +205,9 @@ def scan_text(text: str) -> Optional[str]:
 
 def policy_for_config(config: Dict[str, Any], environ: Optional[Mapping[str, str]] = None) -> Policy:
     """Build a policy whose hook default reads ``team.hook`` from ``config`` directly."""
-    from .config import find_project_root
+    from .config import Paths, find_project_root
 
-    policy = Policy(find_project_root(), environ=environ or {})
+    policy = Policy(Paths(root=find_project_root()), environ=environ or {})
     team = config.get("team") if isinstance(config, dict) else None
     if isinstance(team, dict) and isinstance(team.get("hook"), bool):
         policy.environ = {**dict(policy.environ), "_CLK_HOOK": str(bool(team["hook"]))}
