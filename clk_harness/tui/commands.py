@@ -77,6 +77,7 @@ SLASH_COMMANDS = {
     "model",
     "models",
     "mcp",
+    "board",
     "history",
     "keep",
     "discard",
@@ -986,6 +987,8 @@ class Worker(threading.Thread):
             self._do_model(["list"])
         elif cmd == "mcp":
             self._do_mcp(args)
+        elif cmd == "board":
+            self._do_board(args)
         elif cmd == "history":
             self._do_history()
         elif cmd == "keep":
@@ -1009,6 +1012,33 @@ class Worker(threading.Thread):
         elif cmd == "stop":
             self.state.request_stop()
             self.state.add_system_message("stop requested: the loop ends after the current cycle.")
+
+    def _do_board(self, args: List[str]) -> None:
+        """`/board` shows the columns; `/board <id>` shows one card."""
+        from .. import board as board_mod
+
+        try:
+            board = board_mod.Board(self.paths)
+            if not args:
+                self.state.add_system_message(board.print_view())
+                return
+            card = board.show(args[0])
+        except board_mod.BoardError as exc:
+            self.state.add_log(str(exc), level="WARN")
+            return
+        lines = [
+            f"{card['id']} [{card['status']}] {card['title']}",
+            f"goal: {card.get('goal') or '-'}  owner: {card.get('owner') or '-'}"
+            f"  provider: {card.get('provider') or '-'}",
+        ]
+        if card.get("depends_on"):
+            lines.append("waits on: " + ", ".join(card["depends_on"]))
+        for entry in card.get("notes") or []:
+            lines.append(f"note {entry['at']}: {entry['text']}")
+        evidence = card.get("evidence") or {}
+        if evidence:
+            lines.append(f"evidence: sha={evidence.get('sha')} reviewer={evidence.get('reviewer')}")
+        self.state.add_system_message("\n".join(lines))
 
     def _do_provider(self, args: List[str]) -> None:
         action = (args[0] if args else "list").lower()
