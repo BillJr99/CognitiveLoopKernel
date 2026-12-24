@@ -48,7 +48,8 @@ jobs:
         run: mypy clk_harness/
 
   # The unit suite is one pytest process. Four shards run it at once, on 3.11 and 3.12.
-  # Shard 0 is only the docker image test. "test (3.11)" and "test (3.12)" stay the
+  # Shard 0 is only the docker image test, and only that shard warms the image
+  # cache. Only 3.11 writes it. "test (3.11)" and "test (3.12)" stay the
   # summary names so the old checks still mean the suite passed. The mission e2e
   # runs beside the shards, once per Python, and the summary waits for it.
   test-shard:
@@ -73,15 +74,16 @@ jobs:
           pip install -e ".[api,telegram,mcp]"
           pip install pytest pytest-asyncio httpx
 
-      # The docker-marked unit test still runs `docker build`. This step fills
-      # the Buildx cache first (Actions cache across runs; the local builder
-      # for the test on this runner). Only 3.11 writes the shared scope.
+      # Shard 0 is the only job that runs `docker build`. This step fills the
+      # Buildx cache first (Actions cache across runs; the local builder for
+      # the test on this runner). Only 3.11 shard 0 writes the shared scope.
       - name: Set up Docker Buildx
+        if: matrix.shard == 0
         id: buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Warm the image cache
-        if: matrix.python-version == '3.11'
+        if: matrix.shard == 0 && matrix.python-version == '3.11'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -93,7 +95,7 @@ jobs:
           cache-to: type=gha,scope=clk-image,mode=max,ignore-error=true
 
       - name: Warm the image cache
-        if: matrix.python-version != '3.11'
+        if: matrix.shard == 0 && matrix.python-version != '3.11'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -104,8 +106,9 @@ jobs:
           cache-from: type=gha,scope=clk-image
 
       - name: Load images from docker build
+        if: matrix.shard == 0
         # A plain `docker build` on the container builder does not load the
-        # image, and the tests then `docker run` that tag. Add --load only.
+        # image, and the test then `docker run` that tag. Add --load only.
         env:
           BUILDER: ${{ steps.buildx.outputs.name }}
         run: |
@@ -290,7 +293,7 @@ jobs:
         id: buildx
         uses: docker/setup-buildx-action@v3
 
-      # Read the cache the 3.11 test job wrote. This job does not write it.
+      # Read the cache 3.11 shard 0 wrote. This job does not write it.
       - name: Warm the image cache
         uses: docker/build-push-action@v6
         with:
