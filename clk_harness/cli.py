@@ -1527,6 +1527,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument(
+        "--no-hook",
+        action="store_true",
+        help=(
+            "Run this invocation with the safety hook off. "
+            "Equivalent to setting team.hook: false for one run."
+        ),
+    )
+    p.add_argument(
         "--no-api",
         action="store_true",
         help=(
