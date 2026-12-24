@@ -58,6 +58,7 @@ class Paths:
     backups: Path = field(init=False)
     cache: Path = field(init=False)
     blackboard: Path = field(init=False)
+    board: Path = field(init=False)
     harness: Path = field(init=False)
     workspace: Path = field(init=False)
 
@@ -74,6 +75,7 @@ class Paths:
         self.backups = self.clk / "backups"
         self.cache = self.clk / "cache"
         self.blackboard = self.clk / "blackboard"
+        self.board = self.clk / "board"
         self.harness = self.clk / "harness"
         # Backward-compat alias: agents now operate at the project root,
         # so paths.workspace == paths.root. Old call sites keep working.
@@ -99,6 +101,7 @@ class Paths:
         inst.backups = paths.backups
         inst.cache = paths.cache
         inst.blackboard = paths.blackboard
+        inst.board = paths.board
         inst.harness = paths.harness
         inst.workspace = inst.root
         return inst
@@ -117,6 +120,7 @@ class Paths:
             self.backups,
             self.cache,
             self.blackboard,
+            self.board,
         ]:
             try:
                 p.mkdir(parents=True, exist_ok=True)
