@@ -95,9 +95,16 @@ def test_close_refused_without_evidence(board, tmp_path: Path) -> None:
         board.close(card["id"], sha="deadbeef", gate=None, reviewer="other")
 
 
+def _git_init(repo: Path) -> None:
+    """Init a repo with a local identity, so commits work on any machine."""
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for key, value in (("user.email", "clk@example.invalid"), ("user.name", "clk")):
+        subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+
+
 def test_close_refused_same_provider_review(board, paths: Paths) -> None:
     repo = paths.root
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _git_init(repo)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "base"], check=True)
     sha = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
@@ -113,7 +120,7 @@ def test_close_refused_same_provider_review(board, paths: Paths) -> None:
 
 def test_board_history_on_clk_board_ref(board, paths: Paths) -> None:
     repo = paths.root
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _git_init(repo)
     _slice_card(board)
     out = subprocess.run(
         ["git", "-C", str(repo), "log", "--format=%H", "refs/clk/board"],
