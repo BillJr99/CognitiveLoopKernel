@@ -38,7 +38,7 @@ include = ["clk_harness*"]
 [tool.setuptools.package-data]
 # Ship the built React web UI (emitted by `npm --prefix webui run build`)
 # inside the wheel so `clk web` can serve it without a Node toolchain.
-clk_harness = ["webui_dist/**/*"]
+clk_harness = ["webui_dist/**/*", "templates/*.md"]
 
 [tool.ruff]
 # Matches the prevailing style: most lines are <100 chars, with a small tail
