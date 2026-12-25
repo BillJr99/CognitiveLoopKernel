@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -159,3 +160,79 @@ def test_list_and_json_shape(board, capsys) -> None:
     assert "clk-l" in text
     payload = json.loads(board.to_json())
     assert "clk-l" in payload["columns"]["backlog"]
+
+
+# --- H1: the flock is released, so another process runs after this one ------
+
+
+def _flock_state(lock_path: str) -> str:
+    """Ask a second process whether it can take the board lock right now."""
+    code = (
+        "import fcntl,pathlib,sys\n"
+        "h=pathlib.Path(sys.argv[1]).open('a+')\n"
+        "try:\n"
+        "    fcntl.flock(h.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB)\n"
+        "    print('acquired')\n"
+        "except OSError:\n"
+        "    print('blocked')\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", code, lock_path], capture_output=True, text=True, timeout=30
+    ).stdout.strip()
+
+
+def test_a_second_process_waits_only_while_the_lock_is_held(paths: Paths) -> None:
+    from clk_harness.board import board_lock
+
+    paths.ensure()
+    lock = str(paths.board / ".board.lock")
+    with board_lock(paths):
+        assert _flock_state(lock) == "blocked"
+    # Leaving the outermost acquisition drops the flock: no process holds it.
+    assert _flock_state(lock) == "acquired"
+
+
+def test_a_nested_lock_does_not_release_the_flock_early(paths: Paths) -> None:
+    from clk_harness.board import board_lock
+
+    paths.ensure()
+    lock = str(paths.board / ".board.lock")
+    with board_lock(paths):
+        with board_lock(paths):
+            pass
+        # Still held by the outer acquisition.
+        assert _flock_state(lock) == "blocked"
+    assert _flock_state(lock) == "acquired"
+
+
+def test_an_exception_in_the_lock_releases_it(paths: Paths) -> None:
+    from clk_harness.board import board_lock
+
+    paths.ensure()
+    lock = str(paths.board / ".board.lock")
+    with pytest.raises(RuntimeError):
+        with board_lock(paths):
+            raise RuntimeError("boom")
+    assert _flock_state(lock) == "acquired"
+
+
+def test_two_processes_leave_and_take_in_turn(tmp_path: Path) -> None:
+    """First process leaves the lock and keeps running; the second then takes it."""
+    d = tmp_path / "b"
+    d.mkdir()
+    code = (
+        "import sys,types,pathlib\n"
+        "sys.path.insert(0,'.')\n"
+        "from clk_harness.board import board_lock\n"
+        "P=types.SimpleNamespace(board=pathlib.Path(sys.argv[1]))\n"
+        "with board_lock(P): pass\n"
+        "print('left')\n"
+    )
+    first = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(d)], capture_output=True, text=True, timeout=30
+    )
+    assert first.stdout.strip() == "left", first.stderr
+    second = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(d)], capture_output=True, text=True, timeout=30
+    )
+    assert second.stdout.strip() == "left", second.stderr

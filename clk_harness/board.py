@@ -55,20 +55,19 @@ class BoardError(Exception):
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
-#: One flock per lock path inside this process. A second ``flock`` from the
-#: same process on a different descriptor would block rather than nest, so the
-#: in-process lock keeps a nested acquisition from reaching ``flock`` again.
+#: One flock per lock path inside this process, with how many times this
+#: process holds it. A second ``flock`` from the same process on a different
+#: descriptor would block rather than nest, so the in-process lock covers
+#: re-entry and the depth decides when the flock is really taken or dropped.
 _PROCESS_LOCKS: Dict[str, threading.RLock] = {}
-_PROCESS_LOCKS_GUARD = threading.Lock()
-#: The open file description each path's flock lives on, so re-entry in this
-#: process reuses one descriptor instead of blocking on itself.
-_LOCK_HANDLES: Dict[str, Any] = {}
+_PROCESS_DEPTH: Dict[str, int] = {}
+_PROCESS_GUARD = threading.Lock()
 
 
 def _process_lock(lock_path: Path) -> threading.RLock:
     """The reentrant in-process lock for one board path."""
     key = str(lock_path)
-    with _PROCESS_LOCKS_GUARD:
+    with _PROCESS_GUARD:
         lock = _PROCESS_LOCKS.get(key)
         if lock is None:
             lock = threading.RLock()
@@ -76,33 +75,43 @@ def _process_lock(lock_path: Path) -> threading.RLock:
         return lock
 
 
-def _lock_handle(lock_path: Path) -> Any:
-    """The descriptor holding ``lock_path``'s flock in this process, or None."""
-    return _LOCK_HANDLES.get(str(lock_path))
-
-
 @contextmanager
 def board_lock(paths: Paths) -> Iterator[None]:
     """Serialize the board's single writer.
 
-    Other processes wait on one file lock; within this process a reentrant
-    lock covers re-entry, so a method that already holds it can call another.
+    Other processes wait on one file lock; within this process a reentrant lock
+    covers re-entry, so a method that already holds it can call another. The
+    flock is held only between the outermost acquisition and its release, and
+    it is released here rather than kept for the life of the process.
     """
     lock_path = paths.board / ".board.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path)
     with _process_lock(lock_path):
-        # The same open file description carries the flock, so a nested call
-        # in this process finds it already held and returns at once. Another
-        # process waits here as before.
-        handle = _lock_handle(lock_path)
-        if handle is None:
-            handle = lock_path.open("a+", encoding="utf-8")
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            _LOCK_HANDLES[str(lock_path)] = handle
+        with _PROCESS_GUARD:
+            depth = _PROCESS_DEPTH.get(key, 0)
+            if depth == 0:
+                handle = lock_path.open("a+", encoding="utf-8")
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            else:
+                handle = None
+            _PROCESS_DEPTH[key] = depth + 1
         try:
             yield
         finally:
-            pass
+            release = False
+            with _PROCESS_GUARD:
+                depth = _PROCESS_DEPTH.get(key, 1) - 1
+                if depth > 0:
+                    _PROCESS_DEPTH[key] = depth
+                else:
+                    _PROCESS_DEPTH.pop(key, None)
+                    release = True
+            if release and handle is not None:
+                # Drop the flock and the descriptor, so another process runs.
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle.close()
+
 
 def board_dir(paths: Paths) -> Path:
     return paths.board
