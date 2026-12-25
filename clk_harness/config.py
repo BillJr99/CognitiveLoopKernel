@@ -58,6 +58,7 @@ class Paths:
     backups: Path = field(init=False)
     cache: Path = field(init=False)
     blackboard: Path = field(init=False)
+    board: Path = field(init=False)
     harness: Path = field(init=False)
     workspace: Path = field(init=False)
 
@@ -74,6 +75,7 @@ class Paths:
         self.backups = self.clk / "backups"
         self.cache = self.clk / "cache"
         self.blackboard = self.clk / "blackboard"
+        self.board = self.clk / "board"
         self.harness = self.clk / "harness"
         # Backward-compat alias: agents now operate at the project root,
         # so paths.workspace == paths.root. Old call sites keep working.
@@ -99,6 +101,7 @@ class Paths:
         inst.backups = paths.backups
         inst.cache = paths.cache
         inst.blackboard = paths.blackboard
+        inst.board = paths.board
         inst.harness = paths.harness
         inst.workspace = inst.root
         return inst
@@ -117,6 +120,7 @@ class Paths:
             self.backups,
             self.cache,
             self.blackboard,
+            self.board,
         ]:
             try:
                 p.mkdir(parents=True, exist_ok=True)
@@ -418,6 +422,23 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
             "network": "clk-overnight",
         }
     },
+    # Team mode: which providers take which work, and the safety-hook default.
+    # Every key is optional; a project that sets none of them keeps the
+    # single-provider behaviour.
+    "team": {
+        "enabled": "auto",
+        "backend": "auto",
+        "max_workers": 4,
+        "wip_per_worker": 1,
+        "hook": True,
+    },
+    "routing": {
+        # cheapest capable provider first, or strongest for planning.
+        "code": "cheapest",
+        "plan": "strongest",
+        # A provider at or above this fraction of its allowance takes no work.
+        "hold_at": 0.95,
+    },
 }
 
 DEFAULT_PROVIDERS: Dict[str, Any] = {
@@ -469,6 +490,20 @@ DEFAULT_PROVIDERS: Dict[str, Any] = {
         },
     },
     "active": "shell",
+    # Optional routing fields (see PROVIDER_ROUTING_DEFAULTS); a provider block
+    # that sets none of them keeps the single-provider behaviour.
+}
+
+#: Optional per-provider routing fields. A provider block that sets none of
+#: them keeps the single-provider behaviour; ``data`` lists the classes it may
+#: receive and only a provider that names ``restricted`` ever gets that work.
+PROVIDER_ROUTING_DEFAULTS: Dict[str, Any] = {
+    "tier": "metered",
+    "cost_rank": None,
+    "data": ["public"],
+    "roles": ["code", "plan", "review"],
+    "hold_at": None,
+    "fallbacks": [],
 }
 
 DEFAULT_AGENTS: Dict[str, Any] = {

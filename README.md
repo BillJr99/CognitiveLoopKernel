@@ -120,6 +120,7 @@ The dashboard and the headless stdin both take slash commands. Type `/help` in t
 | `/provider add\|list\|remove` | Edit providers in the config file |
 | `/model add\|list\|use` | Edit models; `/models` is shorthand for `/model list` |
 | `/mcp add\|list\|remove` | Edit MCP servers |
+| `/board [id]` | Show the kanban columns, or one card's evidence |
 | `/history` | List experiments with score and outcome |
 | `/keep [n]` | Keep an experiment now (merges to `main`) |
 | `/discard [n]` | Discard an experiment now |
@@ -153,6 +154,32 @@ A plain file delete moves to `.clk/recycle/` and appends a provenance line namin
 moved where. The safety hook defaults to ON for native runs and OFF inside the container;
 `clk --no-hook` turns it off for one invocation and `team.hook: false` in
 `.clk/config/clk.config.json` sets the project default.
+
+## Kanban board
+
+One card per slice. Cards live in `.clk/board/cards/<id>.json`, and every write is
+committed to its own `refs/clk/board` ref so the board keeps a full history and never
+mixes with code commits. A goal (epic) groups the slices that deliver one prompt; a goal
+is done when all of its slices are done.
+
+```
+clk board list                 # cards grouped by column
+clk board show <id>            # one card, its notes and its evidence
+clk board new <id> "title" --goal <goal>
+clk board move <id> doing --owner w1
+clk board note <id> "text"
+clk board wait <id> <other-id>...
+clk board block <id> "reason"
+clk board close <id> --sha <sha> --gate gate.log --reviewer <provider>
+clk board --json              # machine-readable board
+```
+
+Columns are `backlog`, `doing`, `waiting`, `blocked` and `done`. `waiting` takes only
+card ids, and `blocked` takes an outside condition. Moves past a worker's WIP limit are
+refused unless `--force`; the limits come from `team.wip_per_worker` (default 1) and
+`team.max_workers` (default 4). A card reaches `done` only with a sha that exists, a
+gate log that shows a pass, and a review from a provider other than the author's.
+te-review
 
 ## MCP
 
@@ -232,6 +259,8 @@ Global flags: `--version`, `--no-hook`, `--no-api`, `--gauntlet`, `--no-gauntlet
 | `clk status` | |
 | `clk providers` | |
 | `clk configure` | `--set`, `--show` |
+| `clk board [list\|show\|new\|move\|note\|wait\|block\|close]` | `--json`, `--goal`, `--owner`, `--provider`, `--reason`, `--on`, `--force`, `--sha`, `--gate`, `--reviewer` |
+<longcat_arg_value>
 | `clk doctor` | `--fix` |
 | `clk diag` | |
 | `clk tui` | |
