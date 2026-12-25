@@ -55,20 +55,6 @@ SECRET_PATH_PARTS = (
 FORCE_FLAGS = {"--force", "-f", "--delete", "-D", "--delete-branch", "--mirror"}
 RM_RECURSIVE = {"-r", "-R", "--recursive"}
 
-#: Program prefixes stripped before the program name is read, with the options
-#: each one takes of its own, which carry no meaning here.
-STRIPPED_PREFIXES = {
-    "env": (),
-    "command": (),
-    "nohup": (),
-    "time": (),
-    "nice": ("-n", "--adjustment"),
-    "ionice": ("-c", "--class", "-n", "--classdata", "-p", "--pid", "-t", "--ignore"),
-    "stdbuf": ("-i", "-o", "-e", "--input", "--output", "--error"),
-    "timeout": ("-s", "--signal", "-k", "--kill-after", "--foreground"),
-    "setsid": ("-w", "--wait", "-f", "--fork", "-c", "--ctty"),
-}
-
 #: A credential written out: a name ending in a secret word, then ``=``, then a
 #: value. Case-insensitive, so ``api_key=x`` counts while ``max_tokens=7`` does
 #: not; a value of only digits is never a secret.
@@ -494,6 +480,16 @@ def _strip_git_globals(words: Sequence[str]) -> List[str]:
     return out
 
 
+def _expand_home(word: str) -> str:
+    """``~``, ``~/x`` and ``$HOME``/``${HOME}`` read as this user's home folder."""
+    if word in {"~", "$HOME", "${HOME}"}:
+        return str(Path.home())
+    for prefix in ("~/", "$HOME/", "${HOME}/"):
+        if word.startswith(prefix):
+            return str(Path.home() / word[len(prefix):])
+    return word
+
+
 def has_unreadable_syntax(target: str) -> bool:
     """Whether a line holds syntax this module cannot judge.
 
@@ -508,18 +504,19 @@ def has_unreadable_syntax(target: str) -> bool:
     lowered = target.lower()
     if re.search(r"\beval\s", lowered) or re.search(r"\bsource\s", lowered):
         return True
-    # Dotting a file runs it: the word must name a path, so ``. ./setup.sh``
-    # counts while a bare ``.`` or a fragment like ``-name '*.py'`` does not.
-    if re.search(r"(^|[;&|(\s])\./[^\s;)&|]*", lowered) or re.search(
-        r"(^|[;&|(\s])\.[A-Za-z0-9_][^\s;)&|]*\s+\S", lowered
-    ):
+    # Sourcing a file runs it, and only the dot command does that: ``. setup.sh``
+    # and ``. ~/x.sh`` source, while ``./gradlew`` is an ordinary program whose
+    # name merely starts with a dot.
+    # The sourced word must not be an option, so ``find . -name`` is a path and
+    # ``. setup.sh`` is sourcing.
+    if re.search(r"(^|[;&|(\s])\.\s+(?![\"']?-)[^\s;)&|]+", lowered):
         return True
     if re.search(r"\bxargs\b", lowered):
         return True
     # ``find`` only acts with these, as its own flag: a ``-name '*.py'`` value
     # that merely contains the text does not count.
     if re.search(
-        r"(?:^|[|;&\s])find\s[^|;&]*?\s-(?:exec|execdir|delete|ok)(?:\s|$)", lowered
+        r"(?:^|[|;&\s])find\s[^|;&]*?\s-(?:exec|execdir|delete|ok|okdir)(?:\s|$)", lowered
     ):
         return True
     for interpreter in ("sh", "bash", "zsh", "dash", "ksh"):
@@ -582,9 +579,9 @@ def is_destructive(target: str) -> str:
         if head.startswith("mkfs"):
             return "formats a filesystem"
         if head in {"chmod", "chown", "chgrp"} and ("r" in joined or "--recursive" in joined):
-            roots = {"/", "~", "$HOME", str(Path.home()).rstrip("/")}
-            paths = [a for a in args if not a.startswith("-")]
-            if any(a.strip("/") in {r.strip("/") for r in roots} or a == "$HOME" for a in paths):
+            roots = {"/", "~", "$HOME", "${HOME}", str(Path.home()).rstrip("/")}
+            paths = [_expand_home(a) for a in args if not a.startswith("-")]
+            if any(p.rstrip("/") in {r.rstrip("/") for r in roots} for p in paths):
                 return f"{head} changes the root or home tree recursively"
         if head in {"rm", "unlink", "shred"}:
             recursive = "r" in joined or "R" in joined
