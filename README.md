@@ -121,6 +121,8 @@ The dashboard and the headless stdin both take slash commands. Type `/help` in t
 | `/model add\|list\|use` | Edit models; `/models` is shorthand for `/model list` |
 | `/mcp add\|list\|remove` | Edit MCP servers |
 | `/board [id]` | Show the kanban columns, or one card's evidence |
+| `/prompts` | Show the queued prompts and the run order |
+| `/prompt add \|drop \|priority` | Add, drop or reprioritize one prompt |
 | `/history` | List experiments with score and outcome |
 | `/keep [n]` | Keep an experiment now (merges to `main`) |
 | `/discard [n]` | Discard an experiment now |
@@ -172,6 +174,22 @@ clk board wait <id> <other-id>...
 clk board block <id> "reason"
 clk board close <id> --sha <sha> --gate gate.log --reviewer <provider>
 clk board --json              # machine-readable board
+
+## Orchestrator
+
+Queue several prompts and run them as goals. In shared mode every prompt uses one
+folder named after the first prompt; `--separate` makes one folder and git repo per
+prompt under the same base directory. Goals that write a common file are serialized,
+and kept experiments merge one at a time while the rest rebase onto each tip.
+
+```
+clk prompts                                # queued prompts, highest priority first
+clk prompts add "add a greeting" --priority 10 --files src/a.py --acceptance "pytest -q"
+clk prompts order                          # the run order, with file overlaps resolved
+clk prompts drop <id>
+clk prompts priority <id> <n>
+```
+
 ```
 
 Columns are `backlog`, `doing`, `waiting`, `blocked` and `done`. `waiting` takes only

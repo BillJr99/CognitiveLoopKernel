@@ -77,6 +77,8 @@ SLASH_COMMANDS = {
     "model",
     "models",
     "mcp",
+    "prompt",
+    "prompts",
     "board",
     "history",
     "keep",
@@ -989,6 +991,8 @@ class Worker(threading.Thread):
             self._do_mcp(args)
         elif cmd == "board":
             self._do_board(args)
+        elif cmd in ("prompt", "prompts"):
+            self._do_prompt(args)
         elif cmd == "history":
             self._do_history()
         elif cmd == "keep":
@@ -1012,6 +1016,39 @@ class Worker(threading.Thread):
         elif cmd == "stop":
             self.state.request_stop()
             self.state.add_system_message("stop requested: the loop ends after the current cycle.")
+
+    def _do_prompt(self, args: List[str]) -> None:
+        """`/prompt add ...`, `/prompts`, `/prompt drop <n>`, `/prompt priority`."""
+        from ..orchestrator import Orchestrator
+
+        action = args[0] if args else "list"
+        try:
+            orch = Orchestrator(self.paths)
+            if action == "add":
+                item = orch.add_prompt(" ".join(args[1:]))
+                self.state.add_system_message(f"queued {item['id']}: {item['prompt']}")
+                return
+            if action == "drop":
+                target = args[1]
+                remaining = orch.drop_prompt(target)
+                self.state.add_system_message(
+                    f"dropped {target}; {len(remaining)} prompt(s) remain"
+                )
+                return
+            if action == "priority":
+                item = orch.set_priority(args[1], int(args[2]))
+                self.state.add_system_message(f"{item['id']} priority {item['priority']}")
+                return
+            for index, goal in enumerate(orch.schedule(), start=1):
+                self.state.add_system_message(
+                    f"{index}. {goal['id']} [{', '.join(goal['files']) or '-'}]"
+                )
+            for item in orch.prompts():
+                self.state.add_system_message(
+                    f"{item['id']} p{item['priority']} {item['folder']} :: {item['prompt']}"
+                )
+        except Exception as exc:  # noqa: BLE001 - a slash command reports, never crashes
+            self.state.add_log(str(exc), level="WARN")
 
     def _do_board(self, args: List[str]) -> None:
         """`/board` shows the columns; `/board <id>` shows one card."""

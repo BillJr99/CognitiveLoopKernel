@@ -81,6 +81,7 @@ KNOWN_SUBCMDS = frozenset({
     "prompt", "init", "kickoff", "idea", "cast", "roles", "plan",
     "run", "mission", "auto", "loop", "tui", "web", "watch",
     "status", "providers", "configure", "doctor", "diag", "board",
+    "prompts",
 })
 
 logger = get_logger(__name__)
@@ -1377,6 +1378,41 @@ def cmd_diag(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prompts(args: argparse.Namespace) -> int:
+    """Queue prompts into the orchestrator and show the run order."""
+    from .orchestrator import Orchestrator
+
+    paths = project_paths()
+    orch = Orchestrator(paths, separate=bool(getattr(args, "separate", False)))
+    action = getattr(args, "prompt_action", None)
+
+    if action == "add":
+        item = orch.add_prompt(
+            args.text,
+            priority=getattr(args, "priority", 50),
+            files=getattr(args, "files", None) or [],
+            acceptance=getattr(args, "acceptance", None) or [],
+        )
+        print(f"queued {item['id']}: {args.text}")
+        return 0
+    if action == "drop":
+        orch.drop_prompt(args.id)
+        print(f"dropped {args.id}")
+        return 0
+    if action == "priority":
+        orch.set_priority(args.id, args.priority)
+        print(f"{args.id} priority {args.priority}")
+        return 0
+    if action == "order":
+        for index, goal in enumerate(orch.schedule(), start=1):
+            files = ", ".join(goal["files"]) or "-"
+            print(f"{index}. {goal['id']} [{files}]")
+        return 0
+    for item in orch.prompts():
+        print(f"{item['id']} p{item['priority']} {item['folder']} :: {item['prompt']}")
+    return 0
+
+
 def cmd_board(args: argparse.Namespace) -> int:
     """Kanban board: list, show, new, move, note, wait, block and close."""
     from . import board as board_mod
@@ -1817,6 +1853,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_board_close.add_argument("--gate", required=True)
     p_board_close.add_argument("--reviewer", required=True)
     p_board.set_defaults(func=cmd_board)
+
+    p_prompts = sub.add_parser(
+        "prompts", help="Queue prompts into the orchestrator."
+    )
+    p_prompts.add_argument("--separate", action="store_true",
+                           help="One project folder and git repo per prompt.")
+    p_prompts_sub = p_prompts.add_subparsers(dest="prompt_action")
+    p_prompts_add = p_prompts_sub.add_parser("add", help="Queue a prompt.")
+    p_prompts_add.add_argument("text")
+    p_prompts_add.add_argument("--priority", type=int, default=50)
+    p_prompts_add.add_argument("--files", nargs="+")
+    p_prompts_add.add_argument("--acceptance", nargs="+")
+    p_prompts_drop = p_prompts_sub.add_parser("drop", help="Remove a queued prompt.")
+    p_prompts_drop.add_argument("id")
+    p_prompts_priority = p_prompts_sub.add_parser("priority", help="Set a prompt's priority.")
+    p_prompts_priority.add_argument("id")
+    p_prompts_priority.add_argument("priority", type=int)
+    p_prompts_sub.add_parser("order", help="Show the run order.")
+    p_prompts.set_defaults(func=cmd_prompts)
 
     return p
 
