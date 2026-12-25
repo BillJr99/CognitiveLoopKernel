@@ -30,7 +30,7 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import List, Mapping, Optional, Sequence
+from typing import List, Mapping, Optional, Sequence, Union
 
 from .config import Paths
 from .log import get_logger
@@ -329,56 +329,80 @@ def _segments(target: str) -> List[List[str]]:
 #: Options each wrapper takes as one exact token, and how many further tokens
 #: each one consumes. The attached forms (``-n4``, ``-oLu``) are folded into
 #: the same key by :func:`_wrapper_option`.
-_WRAPPER_OPTS = {
-    "env": {},
-    "command": {},
+# ``None`` marks a known option whose meaning this module cannot read: the
+# command behind it is unknown, so :func:`_strip_prefixes` refuses the line.
+_WRAPPER_OPTS: Mapping[str, Mapping[str, Optional[int]]] = {
+    # ``env`` and ``command`` options change what the command is or what it can
+    # see, so each is marked unreadable rather than skipped.
+    # Every ``env`` option but a plain NAME=value assignment changes what the
+    # command can see or where it runs, so none of them can be read safely.
+    "env": {
+        "-i": None, "--ignore-environment": None, "-0": None, "--null": None,
+        "-u": None, "--unset": None, "-C": None, "--chdir": None,
+        "-S": None, "--split-string": None, "-a": None, "--argv0": None,
+        "--block-signal": None, "--default-signal": None,
+        "--ignore-signal": None, "--list-files-used": None,
+    },
+    "command": {"-p": None, "--": None},
     "nohup": {},
-    "time": {"-p": 0, "--portability": 0},
-    "nice": {"-n": 1, "--adjustment": 1},
+    "time": {"-p": None, "--portability": None, "-v": None},
+    "nice": {"-n": 1, "--adjustment": 1, "-#": None},
     "ionice": {
         "-c": 1, "--class": 1, "-n": 1, "--classdata": 1,
-        "-p": 1, "--pid": 1, "-u": 1, "--uid": 1, "-t": 0, "--ignore": 0,
+        "-p": 1, "--pid": 1, "-u": 1, "--uid": 1, "-t": None, "--ignore": None,
+        "-o": None, "--classdata-file": None,
     },
+    # -i/-o/-e take one mode letter or number as a separate token.
     "stdbuf": {
-        "-i": 0, "-o": 0, "-e": 0, "--input": 0, "--output": 0, "--error": 0,
+        "-i": 1, "-o": 1, "-e": 1, "--input": 1, "--output": 1, "--error": 1,
     },
     "timeout": {
-        "-s": 1, "--signal": 1, "-k": 1, "--kill-after": 1, "--foreground": 0,
+        "-s": 1, "--signal": 1, "-k": 1, "--kill-after": 1, "--foreground": None,
+        "-v": None, "--preserve-status": None,
     },
     "setsid": {
-        "-w": 0, "--wait": 0, "-f": 0, "--fork": 0, "-c": 0, "--ctty": 0,
+        "-w": None, "--wait": None, "-f": None, "--fork": None, "-c": None, "--ctty": None,
     },
 }
 
 
-def _wrapper_option(arg: str, table: Mapping[str, int]) -> Optional[int]:
-    """How many further tokens a wrapper option consumes, or None.
+#: What :func:`_wrapper_option` reports for an option it knows but cannot read.
+UNREADABLE_OPTION = object()
 
-    ``-n4`` and ``-n=4`` both name the same option as ``-n``; short flags may
-    also run together, as ``stdbuf -oL`` does.
+
+#: The type of what :func:`_wrapper_option` returns: an int count, the
+#: [UNREADABLE_OPTION] sentinel, or None when the option is not this wrapper's.
+WrapperOption = Union[int, object, None]
+
+
+def _wrapper_option(arg: str, table: Mapping[str, Optional[int]]) -> WrapperOption:
+    """What a wrapper option consumes, [UNREADABLE_OPTION], or None.
+
+    An integer is how many further tokens the option takes. ``--name=value``
+    carries its own value and so always takes none. A short flag may carry its
+    value attached (``-n4``, ``ionice -c2``) or run together with others.
     """
     if arg.startswith("--"):
-        name, _, attached = arg.partition("=")
-        count = table.get(name)
-        if count is None:
-            return None
-        return count
+        name = arg.partition("=")[0]
+        return UNREADABLE_OPTION if name in table else None
     name = arg.split("=", 1)[0]
-    count = table.get(name)
-    if count is not None:
-        return count
+    if name in table:
+        return table[name] if table[name] is not None else UNREADABLE_OPTION
     if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
-        # A cluster of short flags, or one short flag with its value attached
-        # (``-n4``, ``ionice -c2``, ``stdbuf -oL``). Every character must name a
-        # known flag; the first one that takes a value ends the token, so the
-        # cluster consumes no further token either way.
+        # One short flag with its value attached, or a cluster of them. Every
+        # character must be a known flag; the rest of the token belongs to the
+        # first one that takes a value.
+        seen = False
         for char in arg[1:]:
-            option_count = table.get("-" + char)
-            if option_count is None:
-                return None
-            if option_count:
+            key = "-" + char
+            if key not in table:
+                return UNREADABLE_OPTION if seen else None
+            seen = True
+            if table[key] is None:
+                return UNREADABLE_OPTION
+            if table[key]:
                 return 0
-        return 0
+        return UNREADABLE_OPTION if seen else None
     return None
 
 
@@ -387,12 +411,15 @@ def _looks_like_duration(word: str) -> bool:
     return bool(re.fullmatch(r"\d+(?:\.\d+)?(?:s|m|h|d)?", word))
 
 
-def _strip_prefixes(words: Sequence[str]) -> List[str]:
+def _strip_prefixes(words: Sequence[str]) -> Optional[List[str]]:
     """Drop wrapper programs and their own options and operands.
 
     The program behind a wrapper is the real command, so ``timeout 5 rm -rf x``
     is judged as ``rm -rf x`` and ``nice -n 4 git push --force`` as
     ``git push --force``. Leading ``NAME=value`` words were already dropped.
+
+    Returns None when an option belongs to a wrapper but this module cannot read
+    what it means: then the program behind the wrapper is unknown.
     """
     out: List[str] = []
     index = 0
@@ -405,17 +432,18 @@ def _strip_prefixes(words: Sequence[str]) -> List[str]:
             while index < len(words):
                 arg = words[index]
                 count = _wrapper_option(arg, table)
-                if count is not None:
+                if count is UNREADABLE_OPTION:
+                    return None
+                if isinstance(count, int):
                     index += 1 + count
                     continue
                 break
-            # ``timeout`` and ``nice`` take one bare duration or priority
-            # before the command; it counts as an option value only when no
-            # subcommand word precedes it, which keeps ``stdbuf -n 4 rm -rf x``
-            # reading its real program.
+            # ``timeout`` takes one bare duration and ``nice`` one bare
+            # priority before the command. A negative number there is nice's
+            # priority (``nice -5``), not an option of another wrapper.
             if head == "timeout" and index < len(words) and _looks_like_duration(words[index]):
                 index += 1
-            elif head == "nice" and index < len(words) and re.fullmatch(r"-?\d+", words[index]):
+            elif head == "nice" and index < len(words) and re.fullmatch(r"-\d+", words[index]):
                 index += 1
             continue
         out.append(word)
@@ -490,7 +518,9 @@ def has_unreadable_syntax(target: str) -> bool:
         return True
     # ``find`` only acts with these, as its own flag: a ``-name '*.py'`` value
     # that merely contains the text does not count.
-    if re.search(r"(?:^|[|;&\s])find\s[^|;&]*?\s-(?:exec|execdir|delete|ok)(?:\s|$)", lowered):
+    if re.search(
+        r"(?:^|[|;&\s])find\s[^|;&]*?\s-(?:exec|execdir|delete|ok)(?:\s|$)", lowered
+    ):
         return True
     for interpreter in ("sh", "bash", "zsh", "dash", "ksh"):
         if re.search(rf"(^|[;&|(\s]){re.escape(interpreter)}\s+(-[a-z]*c[a-z]*|--?c)\b", lowered):
@@ -508,25 +538,36 @@ def is_destructive(target: str) -> str:
     wrappers and git globals are stripped first, so ``A=1 sudo rm -rf x`` and
     ``GIT_DIR=/g git push --force`` are read as the commands they run.
     """
-    # A download piped into a shell or an interpreter runs whatever it got, and
-    # the receiving command is not the one any segment starts with.
+    # A download that reaches a shell or an interpreter by any route runs what
+    # it got, and no single segment starts with the receiving command: it may be
+    # two stages on, behind a tee, or handed over as a process substitution.
     for line in _split_lines(target):
-        if "|" not in line:
+        if not re.search(r"\b(curl|wget|fetch|nc|netcat)\b", line.lower()):
             continue
-        left, right = line.split("|", 1)
-        receivers = _strip_prefixes(right.split())
-        if not receivers:
-            continue
-        run = os.path.basename(receivers[0]).lower()
-        if run in _INTERPRETERS and re.search(r"\b(curl|wget|fetch|nc|netcat)\b", left.lower()):
-            return f"pipes a download into {run}"
+        if "<(" in line and re.search(
+            r"(?:^|[;&|(]\s*)(sh|bash|zsh|dash|ksh|fish|python3?|perl|ruby|node)\b", line
+        ):
+            return "feeds a download to a shell as a process substitution"
+        stages = [stage.strip() for stage in line.split("|")]
+        for stage in stages[1:]:
+            receivers = _strip_prefixes(stage.split())
+            if not receivers:
+                if any(os.path.basename(w) in _WRAPPER_OPTS for w in stage.split()):
+                    return "runs a command behind a wrapper whose options cannot be read"
+                continue
+            run = os.path.basename(receivers[0]).lower()
+            if run in _INTERPRETERS:
+                return f"pipes a download into {run}"
     for raw in _segments(target):
         # Assignments are dropped before git's own options: a ``key=value``
         # operand of ``dd`` is data, not an environment assignment, so only a
         # word in the leading run counts as one.
         words = _drop_leading_assignments(raw)
         # Git globals next: their values can look like assignments too.
-        words = _strip_prefixes(_strip_git_globals(words))
+        stripped = _strip_prefixes(_strip_git_globals(words))
+        if stripped is None:
+            return "runs a command behind a wrapper whose options cannot be read"
+        words = stripped
         if not words:
             continue
         head = os.path.basename(words[0]).lower()
