@@ -136,6 +136,13 @@ The dashboard and the headless stdin both take slash commands. Type `/help` in t
 The older commands stay: `/abort`, `/undo`, `/doctor`, `/gauntlet`, `/help`, `/install`,
 `/configure`, `/loop`, `/watch`, `/web`, `/run`, `/overnight`, `/workspaces`, `/tutorial`.
 
+## Reading order
+
+`clk explain` prints `docs/HOW-IT-WORKS.md`, which names the roles, the board,
+the pipeline and every default. `docs/config-reference.md` lists each config key
+with its default, and `examples/team.yml` is a starting team configuration with
+placeholder providers only.
+
 ## Team rules and the safety hook
 
 `.clk/rules/AGENTS.md` holds the rule book for every worker: terse replies between

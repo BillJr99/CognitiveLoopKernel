@@ -1,0 +1,60 @@
+# A starting team configuration. Copy to .clk/config/clk.config.json and edit.
+# Placeholder provider names only: local (this machine), router (a routing
+# service you provide), vendor (an API vendor you provide). No key values here;
+# set the environment variable each provider names instead.
+{
+  "team": {
+    "enabled": "auto",
+    "backend": "auto",
+    "max_workers": 4,
+    "wip_per_worker": 1,
+    "hook": true,
+    "nudge_minutes": 30,
+    "handoff_at_context": 90,
+    "scale": {
+      "enabled": false,
+      "max_workers": 4,
+      "load_ratio": 1.5,
+      "min_mem_free": 20.0,
+      "min_disk_free": 15.0,
+      "queue_depth": 2
+    }
+  },
+  "routing": {
+    "code": "cheapest",
+    "plan": "strongest",
+    "hold_at": 0.95
+  },
+  "providers": {
+    "local": {
+      "type": "shell",
+      "description": "A provider that runs on this machine.",
+      "tier": "metered",
+      "cost_rank": 0,
+      "data": ["public", "private", "restricted"],
+      "roles": ["code", "plan", "review"],
+      "local": true
+    },
+    "router": {
+      "type": "api",
+      "description": "A routing service that picks among models.",
+      "tier": "metered",
+      "cost_rank": 1,
+      "data": ["public", "private"],
+      "roles": ["code", "plan", "review"],
+      "endpoint": "https://router.example.invalid/v1",
+      "api_key_env": "ROUTER_API_KEY",
+      "fallbacks": ["vendor"]
+    },
+    "vendor": {
+      "type": "api",
+      "description": "An API vendor used as the fallback.",
+      "tier": "metered",
+      "cost_rank": 3,
+      "data": ["public"],
+      "roles": ["code", "review"],
+      "endpoint": "https://vendor.example.invalid/v1",
+      "api_key_env": "VENDOR_API_KEY"
+    }
+  }
+}

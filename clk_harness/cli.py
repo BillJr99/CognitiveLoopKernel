@@ -82,6 +82,7 @@ KNOWN_SUBCMDS = frozenset({
     "run", "mission", "auto", "loop", "tui", "web", "watch",
     "status", "providers", "configure", "doctor", "diag", "board",
     "prompts",
+    "explain",
 })
 
 logger = get_logger(__name__)
@@ -1413,6 +1414,18 @@ def cmd_prompts(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_explain(args: argparse.Namespace) -> int:
+    """Print docs/HOW-IT-WORKS.md, the page that explains the system."""
+    from pathlib import Path as _Path
+
+    target = _Path(__file__).resolve().parent.parent / "docs" / "HOW-IT-WORKS.md"
+    if not target.exists():
+        print(f"HOW-IT-WORKS.md not found at {target}", file=sys.stderr)
+        return 1
+    sys.stdout.write(target.read_text(encoding="utf-8"))
+    return 0
+
+
 def cmd_board(args: argparse.Namespace) -> int:
     """Kanban board: list, show, new, move, note, wait, block and close."""
     from . import board as board_mod
@@ -1853,6 +1866,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_board_close.add_argument("--gate", required=True)
     p_board_close.add_argument("--reviewer", required=True)
     p_board.set_defaults(func=cmd_board)
+
+    p_explain = sub.add_parser(
+        "explain", help="Print docs/HOW-IT-WORKS.md: roles, board, pipeline and defaults."
+    )
+    p_explain.set_defaults(func=cmd_explain)
 
     p_prompts = sub.add_parser(
         "prompts", help="Queue prompts into the orchestrator."
