@@ -88,13 +88,21 @@ def board_lock(paths: Paths) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     key = str(lock_path)
     with _process_lock(lock_path):
+        # The guard covers only the two dict lookups: held across ``flock``, it
+        # would stop a second board in this process from releasing its own lock
+        # while the first waits for another process, and two boards could wait on
+        # each other for good.
         with _PROCESS_GUARD:
             depth = _PROCESS_DEPTH.get(key, 0)
-            if depth == 0:
-                handle = lock_path.open("a+", encoding="utf-8")
+        handle = None
+        if depth == 0:
+            handle = lock_path.open("a+", encoding="utf-8")
+            try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            else:
-                handle = None
+            except BaseException:
+                handle.close()
+                raise
+        with _PROCESS_GUARD:
             _PROCESS_DEPTH[key] = depth + 1
         try:
             yield

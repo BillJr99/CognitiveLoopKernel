@@ -424,6 +424,11 @@ def _strip_prefixes(words: Sequence[str]) -> Optional[List[str]]:
                     index += 1 + count
                     continue
                 break
+            # ``env`` passes NAME=value words through to the command; they are
+            # its environment, not a program, so they are skipped.
+            if head == "env":
+                while index < len(words) and "=" in words[index] and not words[index].startswith("-"):
+                    index += 1
             # ``timeout`` takes one bare duration and ``nice`` one bare
             # priority before the command. A negative number there is nice's
             # priority (``nice -5``), not an option of another wrapper.
@@ -448,6 +453,25 @@ _GIT_VALUE_OPTS = {
     "-c", "-C", "--git-dir", "--work-tree", "--exec-path",
     "--namespace", "--super-prefix", "--config-env",
 }
+
+
+#: Shell keywords that may open a compound command; none of them is a program.
+_LEADING_KEYWORDS = frozenset({
+    "{", "!", "if", "then", "elif", "else", "while", "until", "do",
+})
+
+
+def _drop_leading_keywords(words: Sequence[str]) -> List[str]:
+    """Drop shell keywords from the head of a segment.
+
+    ``{ rm -rf x; }``, ``! rm -rf x`` and ``for f in a; do rm -rf $f; done``
+    name the same program as the bare line, so the keyword run in front is not
+    part of it.
+    """
+    index = 0
+    while index < len(words) and words[index] in _LEADING_KEYWORDS:
+        index += 1
+    return list(words[index:])
 
 
 def _drop_leading_assignments(words: Sequence[str]) -> List[str]:
@@ -559,7 +583,7 @@ def is_destructive(target: str) -> str:
         # Assignments are dropped before git's own options: a ``key=value``
         # operand of ``dd`` is data, not an environment assignment, so only a
         # word in the leading run counts as one.
-        words = _drop_leading_assignments(raw)
+        words = _drop_leading_assignments(_drop_leading_keywords(raw))
         # Git globals next: their values can look like assignments too.
         stripped = _strip_prefixes(_strip_git_globals(words))
         if stripped is None:

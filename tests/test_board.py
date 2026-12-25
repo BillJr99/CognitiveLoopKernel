@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import List
 
 import pytest
 
@@ -236,3 +237,62 @@ def test_two_processes_leave_and_take_in_turn(tmp_path: Path) -> None:
         [sys.executable, "-B", "-c", code, str(d)], capture_output=True, text=True, timeout=30
     )
     assert second.stdout.strip() == "left", second.stderr
+
+
+def test_one_board_releases_while_another_waits(tmp_path: Path) -> None:
+    """A second board in this process is released while the first waits for a process.
+
+    The depth guard must not be held across ``flock``: if it were, the release of
+    board B would sit behind the flock of board A, and two boards in two
+    processes could wait on each other.
+    """
+    import threading
+    import time
+
+    from clk_harness.board import board_lock
+
+    root_a = Paths(root=tmp_path / "a")
+    root_b = Paths(root=tmp_path / "b")
+    root_a.ensure()
+    root_b.ensure()
+
+    # Another process holds board A's lock, so this one waits for it.
+    hold = subprocess.Popen(
+        [
+            sys.executable, "-B", "-c",
+            "import fcntl,pathlib,sys,time\n"
+            "h=pathlib.Path(sys.argv[1]).open('a+')\n"
+            "fcntl.flock(h.fileno(), fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "time.sleep(8)\n",
+            str(root_a.board / ".board.lock"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert hold.stdout is not None
+        assert hold.stdout.readline().strip() == "held"
+        entered = threading.Event()
+        release_result: List[str] = []
+
+        def take_a() -> None:
+            with board_lock(root_a):
+                entered.set()
+
+        waiter = threading.Thread(target=take_a)
+        waiter.start()
+        assert not entered.wait(timeout=1), "board A should be waiting for the other process"
+
+        # Board B has no such blocker: releasing it must not wait behind A.
+        start = time.monotonic()
+        with board_lock(root_b):
+            with board_lock(root_b):
+                pass
+        elapsed = time.monotonic() - start
+        release_result.append("released")
+        assert elapsed < 1.0, (elapsed, release_result)
+    finally:
+        hold.kill()
+        hold.wait(timeout=5)
