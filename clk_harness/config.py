@@ -431,6 +431,10 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "max_workers": 4,
         "wip_per_worker": 1,
         "hook": True,
+        # Minutes of idleness before a worker needs a nudge, and the context
+        # percentage at which a handoff is written.
+        "nudge_minutes": 30,
+        "handoff_at_context": 90,
     },
     "routing": {
         # cheapest capable provider first, or strongest for planning.
