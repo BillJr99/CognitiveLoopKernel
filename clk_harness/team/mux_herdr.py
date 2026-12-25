@@ -25,16 +25,34 @@ TAIL_LINES = 200
 
 
 def _ids_from(stdout: str) -> dict:
-    """The tab and pane ids a ``herdr tab create`` printed, or an empty dict."""
+    """The pane and tab ids ``herdr tab create`` printed, or an empty dict.
+
+    The CLI wraps its answer in ``result``: the pane is at
+    ``result.root_pane.pane_id`` and the tab at ``result.tab.tab_id``. A flat
+    shape is accepted too, so a future CLI change does not silently break here.
+    """
     import json
 
     try:
         data = json.loads((stdout or "").strip())
     except ValueError:
         return {}
-    if isinstance(data, dict):
-        return data
-    return {}
+    if not isinstance(data, dict):
+        return {}
+    wrapped: Any = data.get("result")
+    result: dict = wrapped if isinstance(wrapped, dict) else data
+    ids: dict = {}
+    root = result.get("root_pane")
+    tab = result.get("tab")
+    if isinstance(root, dict) and root.get("pane_id"):
+        ids["pane_id"] = root["pane_id"]
+    elif result.get("pane_id"):
+        ids["pane_id"] = result["pane_id"]
+    if isinstance(tab, dict) and tab.get("tab_id"):
+        ids["tab_id"] = tab["tab_id"]
+    elif result.get("tab_id"):
+        ids["tab_id"] = result["tab_id"]
+    return ids
 
 
 class _Runner:

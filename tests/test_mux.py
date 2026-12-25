@@ -102,7 +102,12 @@ def test_tmux_backend(tmp_path: Path) -> None:
 def test_herdr_backend_fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runner = RecordingRunner({("herdr-fake", "--version"): 0})
     runner.stdout_by_prefix = {
-        ("herdr-fake", "tab", "create"): '{"tab_id": "tab-3", "pane_id": "pane-3"}\n',
+        (
+            "herdr-fake",
+            "tab",
+            "create",
+        ): '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"pane-3"},'
+        '"tab":{"tab_id":"tab-3"}}}\n',
         ("herdr-fake", "pane", "read"): "CODED abc1234\n",
     }
     mux = HerdrMux(binary="herdr-fake", runner=runner)
@@ -209,7 +214,12 @@ def test_tmux_close_checks_the_return_code(tmp_path: Path) -> None:
 def test_herdr_uses_tab_and_pane_ids_from_output(tmp_path: Path) -> None:
     runner = RecordingRunner({("herdr-fake", "--version"): 0})
     runner.stdout_by_prefix = {
-        ("herdr-fake", "tab", "create"): '{"tab_id": "tab-1", "pane_id": "pane-9"}\n',
+        (
+            "herdr-fake",
+            "tab",
+            "create",
+        ): '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"pane-9"},'
+        '"tab":{"tab_id":"tab-1"}}}\n',
         ("herdr-fake", "pane", "read"): "CODED abc1234\n",
     }
     mux = HerdrMux(binary="herdr-fake", runner=runner)
@@ -236,3 +246,25 @@ def test_herdr_close_reports_a_failure(tmp_path: Path) -> None:
     )
     with pytest.raises(MuxError):
         mux.close(handle)
+
+
+def test_herdr_refuses_a_tab_create_without_an_id(tmp_path: Path) -> None:
+    """A CLI answer with no pane id cannot start a worker, and says so."""
+    runner = RecordingRunner({("herdr-fake", "--version"): 0})
+    runner.stdout_by_prefix = {
+        ("herdr-fake", "tab", "create"): '{"id":"cli:tab:create","result":{"type":"tab_created"}}\n',
+    }
+    mux = HerdrMux(binary="herdr-fake", runner=runner)
+    with pytest.raises(MuxError):
+        mux.open_worker("w-claude", ["claude"], cwd=tmp_path)
+
+
+def test_herdr_reads_the_nested_result_ids(tmp_path: Path) -> None:
+    """The live CLI nests the ids under result.root_pane and result.tab."""
+    from clk_harness.team.mux_herdr import _ids_from
+
+    nested = (
+        '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w2:p15"},'
+        '"tab":{"tab_id":"w2:tN"}}}'
+    )
+    assert _ids_from(nested) == {"pane_id": "w2:p15", "tab_id": "w2:tN"}
