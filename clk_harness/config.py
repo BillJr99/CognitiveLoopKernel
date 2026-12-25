@@ -435,6 +435,17 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         # percentage at which a handoff is written.
         "nudge_minutes": 30,
         "handoff_at_context": 90,
+        # Elastic scale-up: off unless enabled; open one more worker only when
+        # the queue is deep, load is under ratio x cores, memory and disk have
+        # room, and max_workers allows it.
+        "scale": {
+            "enabled": False,
+            "max_workers": 4,
+            "load_ratio": 1.5,
+            "min_mem_free": 20.0,
+            "min_disk_free": 15.0,
+            "queue_depth": 2,
+        },
     },
     "routing": {
         # cheapest capable provider first, or strongest for planning.
