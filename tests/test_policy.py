@@ -187,3 +187,137 @@ def test_hook_off_by_config_is_off() -> None:
 
     paths = Paths(root=Path(__file__).resolve().parent)
     assert Policy(paths).hook_enabled(extra_args=["--no-hook"]) is False
+
+
+# --- C1: the hook judges the command, never the prompt ----------------------
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "First build; sudo is not allowed here",
+        "Set MAX_TOKEN=100 in the docs",
+        "Read the .env file and explain it",
+    ],
+)
+def test_provider_launch_judges_argv_not_the_prompt(paths: Paths, monkeypatch, prompt: str) -> None:
+    """A prompt that merely names a risky word must still launch."""
+    from clk_harness.providers import base
+
+    monkeypatch.setattr(base, "safety_hook_enabled", lambda **_k: True)
+    rc, out, err = base.run_streaming(
+        [sys.executable, "-c", "print('launched')", "--prompt", prompt],
+        stdin_text=None,
+        timeout_s=10,
+    )
+    assert rc == 0, (rc, err)
+    assert "launched" in out
+
+
+def test_ask_at_a_terminal_asks_and_defaults_no(paths: Paths, monkeypatch) -> None:
+    """With no answer the ask refuses rather than running."""
+    from clk_harness.providers import base
+
+    monkeypatch.setattr(base, "safety_hook_enabled", lambda **_k: True)
+    asked = []
+    monkeypatch.setattr(base.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(base, "_ask_operator", lambda text: asked.append(text) or False)
+    rc, _out, err = base.run_streaming(
+        ["git", "push", "--force", "origin", "main"], stdin_text=None, timeout_s=5
+    )
+    assert rc == 126, (rc, err)
+    assert asked, "the operator was never asked"
+
+
+def test_every_name_value_is_tested(paths: Paths) -> None:
+    pol = _policy(paths)
+    verdict = pol.check(action="shell", target="A=1 api_key=abc run")
+    assert verdict.denied, verdict
+    assert verdict.field == "api_key"
+
+
+def test_numeric_assignment_is_not_a_secret(paths: Paths) -> None:
+    pol = _policy(paths)
+    for target in ("MAX_TOKEN=100 pytest", "NUM_TOKENS=42", "LIMIT=7 cmd"):
+        verdict = pol.check(action="shell", target=target)
+        assert not verdict.denied, (target, verdict)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "A=1 sudo rm -rf x",
+        "GIT_DIR=/g git push --force",
+        "git -c a=b push --force",
+        "git -C /x push --force",
+        "git push -f",
+        "git push origin -d x",
+        "git push --mirror",
+        "git checkout -- a",
+        "git restore a",
+        "git stash drop",
+        "/bin/rm -rf x",
+        "bash -c 'rm -rf x'",
+        "rm -rf x\nsudo ls",
+        "echo $(rm -rf x)",
+        "(rm -rf x)",
+        "find . -delete",
+        "ls | xargs rm -rf",
+        "gh repo delete x/y",
+        "eval 'rm -rf x'",
+        "source ./setup.sh",
+        "sh -c 'rm -rf x'",
+        "python -c 'import os'",
+    ],
+)
+def test_unreadable_or_destructive_lines_ask(paths: Paths, command: str) -> None:
+    pol = _policy(paths)
+    verdict = pol.check(action="shell", target=command)
+    assert verdict.ask or verdict.denied, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rf pat file",
+        "git push origin x",
+        "git checkout -b x",
+        'echo "a; sudo b"',
+        "pytest tests -q",
+        "git status --short",
+        "make build",
+        "python3 lexer.py",
+        "cat README.md",
+        "git log --oneline",
+    ],
+)
+def test_harmless_commands_run(paths: Paths, command: str) -> None:
+    pol = _policy(paths)
+    verdict = pol.check(action="shell", target=command)
+    assert not verdict.ask and not verdict.denied, (command, verdict)
+
+
+def test_mux_backends_use_the_shared_launch_guard(paths: Paths, monkeypatch, tmp_path: Path) -> None:
+    """Headless, tmux and herdr all refuse through the same check."""
+    from clk_harness.team import launch
+
+    monkeypatch.setattr(launch, "stdin_isatty", lambda: False)
+    monkeypatch.setattr(launch, "_ask_operator", lambda q: False)
+    monkeypatch.setattr("clk_harness.container.safety_hook_enabled", lambda **_k: True)
+
+    refused = launch.authorize_launch(["git"] + ["push", "--force"], cwd=tmp_path)
+    assert refused and "force pushes" in refused, refused
+
+    allowed = launch.authorize_launch([sys.executable, "-c", "print('ok')"], cwd=tmp_path)
+    assert allowed is None, allowed
+
+
+def test_prompt_argument_is_not_judged_by_the_mux_guard(paths: Paths, monkeypatch, tmp_path: Path) -> None:
+    from clk_harness.team import launch
+
+    monkeypatch.setattr(launch, "stdin_isatty", lambda: False)
+    monkeypatch.setattr("clk_harness.container.safety_hook_enabled", lambda **_k: True)
+    refusal = launch.authorize_launch(
+        [sys.executable, "-p", "First build; sudo is not allowed here"], cwd=tmp_path
+    )
+    assert refusal is None, refusal

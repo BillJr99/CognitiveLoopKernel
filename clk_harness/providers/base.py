@@ -19,6 +19,42 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from ..container import safety_hook_enabled
 from ..log import get_logger
 
+#: Argument names that carry a prompt rather than a command.
+PROMPT_ARG_NAMES = frozenset({
+    "--prompt", "-p", "--message", "-m", "--input", "--query", "-q",
+})
+
+
+def launch_display(cmd: List[str]) -> str:
+    """The command line without the data a provider reads as its prompt.
+
+    A provider launch is judged on its program and flags. The prompt argument
+    and anything after ``--`` are data, so wording inside them cannot trip the
+    safety hook.
+    """
+    kept: List[str] = []
+    index = 0
+    while index < len(cmd):
+        token = cmd[index]
+        if token == "--":
+            break
+        if token in PROMPT_ARG_NAMES and index + 1 < len(cmd):
+            index += 2
+            continue
+        kept.append(token)
+        index += 1
+    return shlex.join(kept or cmd[:1])
+
+
+def _ask_operator(question: str) -> bool:
+    """Ask once at a terminal. Anything but an explicit yes is a no."""
+    try:
+        answer = input(question).strip().lower()
+    except (EOFError, OSError):
+        return False
+    return answer in {"y", "yes"}
+
+
 _spawn_state = threading.local()
 
 
@@ -162,22 +198,33 @@ def run_streaming(
     progress = on_progress or (lambda kind, msg: None)
     cmd_display = shlex.join(cmd)
 
-    # The safety hook judges the command before it runs. With the hook off
-    # (`--no-hook` or `team.hook: false`) the policy is skipped entirely.
+    # The hook judges the command line, never the prompt. The program and its
+    # flags are the launch; the prompt argument and stdin are data, so a prompt
+    # that names "sudo" or an .env file does not trip the check.
     from ..config import project_paths
     from ..container import safety_hook_enabled
 
     if safety_hook_enabled(environ=os.environ):
         from ..policy import Policy
 
+        # The prompt argument is data, so it never reaches the policy. The
+        # program and flags are what the hook judges.
+        display = launch_display(cmd)
+        # `cmd` is argv, not a shell string: a `-c` script is the tool's own
+        # argument, not shell syntax to resolve, so quote-free judging is right.
         verdict = Policy(project_paths(Path(cwd) if cwd else Path.cwd())).check(
-            action="shell", target=cmd_display
+            action="argv", target=display
         )
         if verdict.denied:
             return 126, "", verdict.reason
-        if verdict.ask and not sys.stdin.isatty():
-            # A non-interactive run refuses rather than blocking on a prompt.
-            return 126, "", f"{verdict.reason} (not confirmed)"
+        if verdict.ask:
+            if sys.stdin.isatty() and _ask_operator(f"{verdict.reason}. Run anyway? [y/N] "):
+                progress("note", "operator approved the command")
+            elif sys.stdin.isatty():
+                return 126, "", f"{verdict.reason} (declined)"
+            else:
+                # A non-interactive run refuses rather than blocking on a prompt.
+                return 126, "", f"{verdict.reason} (not confirmed)"
 
     executable = cmd[0] if cmd else ""
     resolved_executable = shutil.which(executable) or executable

@@ -124,7 +124,19 @@ def read_score_log(path: Path) -> Optional[float]:
 
 
 def run_gate(root: Path, command: Sequence[str], log_path: Path) -> GateResult:
-    """Run the gate and record its output; the log decides the outcome."""
+    """Run the gate and record its output; the log decides the outcome.
+
+    The exact command line is judged first, so a gate that would delete
+    something or run an unreadable shell line is stopped before it starts.
+    """
+    from .launch import authorize_launch
+
+    refusal = authorize_launch(command, cwd=root)
+    if refusal:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(f"gate refused: {refusal}\n", encoding="utf-8")
+        return GateResult(False, refusal)
+
     completed = subprocess.run(
         list(command), cwd=str(root), capture_output=True, text=True
     )
@@ -196,3 +208,13 @@ def merge(root: Path, branch: str, into: str = "main") -> str:
 def review_is_delta_only(last_reviewed_sha: str, head: str) -> bool:
     """Whether a re-review would cover only the new commits."""
     return bool(last_reviewed_sha) and last_reviewed_sha != head
+
+def authorize_command(command: Sequence[str], *, cwd: Optional[Path] = None) -> Optional[str]:
+    """Refusal reason for a command CLK itself runs, or None.
+
+    Gates, merges and card commands go through here so the exact string is
+    judged rather than whatever a caller remembered to pass.
+    """
+    from .launch import authorize_launch
+
+    return authorize_launch(command, cwd=cwd)

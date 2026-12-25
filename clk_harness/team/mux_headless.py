@@ -53,6 +53,11 @@ class HeadlessMux:
         return True
 
     def open_worker(self, name: str, command: Sequence[str], cwd: Path) -> WorkerHandle:
+        from .launch import authorize_launch
+
+        refusal = authorize_launch(command, cwd=Path(cwd))
+        if refusal:
+            raise MuxError(f"worker {name} refused: {refusal}")
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log = self.log_dir / f"{name}.log"
         try:

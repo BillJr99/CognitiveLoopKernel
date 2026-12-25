@@ -334,14 +334,26 @@ class Orchestrator:
         rebased: List[str] = []
         root = self.paths.root
         current = _git(root, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+        from .team.pipeline import authorize_command
+
         for index, branch in enumerate(kept):
             if index == 0:
+                refusal = authorize_command(["git", "merge", "--no-edit", branch], cwd=root)
+                if refusal:
+                    logger.warning("orchestrator: merge refused: %s", refusal)
+                    rebased.append(branch)
+                    continue
                 result = _git(root, ["merge", "--no-edit", branch])
                 if result.returncode == 0:
                     merged.append(branch)
                     continue
                 # A conflict stops this merge; the branch stays unmerged.
                 logger.warning("orchestrator: %s did not merge: %s", branch, result.stderr.strip())
+                rebased.append(branch)
+                continue
+            refusal = authorize_command(["git", "rebase", branch], cwd=root)
+            if refusal:
+                logger.warning("orchestrator: rebase refused: %s", refusal)
                 rebased.append(branch)
                 continue
             result = _git(root, ["rebase", branch])

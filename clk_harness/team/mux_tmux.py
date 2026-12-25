@@ -45,6 +45,11 @@ class TmuxMux:
         return f"{self.session}:{name}"
 
     def open_worker(self, name: str, command: Sequence[str], cwd: Path) -> WorkerHandle:
+        from .launch import authorize_launch
+
+        refusal = authorize_launch(command, cwd=Path(cwd))
+        if refusal:
+            raise MuxError(f"worker {name} refused: {refusal}")
         try:
             session = self.runner.run(
                 ["tmux", "has-session", "-t", self.session], capture_output=True, text=True

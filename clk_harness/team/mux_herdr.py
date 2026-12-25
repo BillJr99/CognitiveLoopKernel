@@ -52,6 +52,11 @@ class HerdrMux:
         return [self.binary, *args]
 
     def open_worker(self, name: str, command: Sequence[str], cwd: Path) -> WorkerHandle:
+        from .launch import authorize_launch
+
+        refusal = authorize_launch(command, cwd=Path(cwd))
+        if refusal:
+            raise MuxError(f"worker {name} refused: {refusal}")
         try:
             self.runner.run(
                 self._cmd("tab", "create", name, "--cwd", str(cwd)),

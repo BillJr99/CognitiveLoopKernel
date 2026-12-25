@@ -144,61 +144,36 @@ it under the names its CLI reads (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`). A name
 project already owns is left alone, and those links are written into that worktree's
 `info/exclude` so they never reach a commit.
 
-The permission policy is fail-closed. Reading a credential path (`.ssh`, `.aws`,
-`.gnupg`, `.netrc`, `.config/gh`, `.env`) or writing a credential assignment such as
-`API_KEY=value` or a `--token=value` flag is refused outright. Destructive commands are
-parsed as real command lines rather than pattern matched, so `rm -fr`, `rm -r -f`,
-`rm --recursive --force`, `git push --force`, `git push --delete`, `git reset --hard`,
-`git clean -xdf` and `sudo` all stop and ask while `grep -rf pattern file` passes. An
-action the policy does not recognize also asks, rather than passing silently.
+### What the hook sees
 
-A plain file delete moves to `.clk/recycle/` and appends a provenance line naming what
-moved where. The safety hook defaults to ON for native runs and OFF inside the container;
-`clk --no-hook` turns it off for one invocation and `team.hook: false` in
-`.clk/config/clk.config.json` sets the project default.
+The permission policy judges **only the command line this program runs itself**: a provider
+launch, a worker start in any multiplexer, a gate, a merge or rebase, and a card command. It
+reads argv, never a prompt. The program and its flags are the launch; the prompt argument and
+standard input are data, so a prompt that says "sudo is not allowed here", "Set MAX_TOKEN=100"
+or "read the .env file" runs normally.
 
-## Kanban board
+What it does:
 
-One card per slice. Cards live in `.clk/board/cards/<id>.json`, and every write is
-committed to its own `refs/clk/board` ref so the board keeps a full history and never
-mixes with code commits. A goal (epic) groups the slices that deliver one prompt; a goal
-is done when all of its slices are done.
+- Reading a credential path (`.ssh`, `.aws`, `.gnupg`, `.netrc`, `.config/gh`, `.env`) or
+  writing a credential assignment such as `API_KEY=value` is refused outright. A value that is
+  only digits, such as `MAX_TOKEN=100`, is not treated as a secret.
+- A destructive command stops and asks. Programs are read by basename with environment
+  assignments, wrappers (`env`, `command`, `nohup`, `time`) and git's own `-c`/`-C`/`--git-dir`
+  stripped first, so a configured push is still seen as the push it runs.
+- Shell syntax this module cannot resolve with confidence also asks: command substitution,
+  backticks, a subshell, `eval`, `source`, dotting a file, `xargs`, `find -exec` or `-delete`,
+  and an interpreter reading code from `-c`.
+- At a terminal, an ask really asks and defaults to no. Without a terminal, an ask refuses.
+- A plain file delete moves to `.clk/recycle/` and appends a provenance line naming what moved
+  where.
 
-```
-clk board list                 # cards grouped by column
-clk board show <id>            # one card, its notes and its evidence
-clk board new <id> "title" --goal <goal>
-clk board move <id> doing --owner w1
-clk board note <id> "text"
-clk board wait <id> <other-id>...
-clk board block <id> "reason"
-clk board close <id> --sha <sha> --gate gate.log --reviewer <provider>
-clk board --json              # machine-readable board
+What it does not see: commands an agent CLI runs by itself. Those are limited by that CLI's own
+permission settings and by the container, not by this hook. For unattended work, run the team
+inside the container.
 
-## Orchestrator
-
-Queue several prompts and run them as goals. In shared mode every prompt uses one
-folder named after the first prompt; `--separate` makes one folder and git repo per
-prompt under the same base directory. Goals that write a common file are serialized,
-and kept experiments merge one at a time while the rest rebase onto each tip.
-
-```
-clk prompts                                # queued prompts, highest priority first
-clk prompts add "add a greeting" --priority 10 --files src/a.py --acceptance "pytest -q"
-clk prompts order                          # the run order, with file overlaps resolved
-clk prompts drop <id>
-clk prompts priority <id> <n>
-```
-
-```
-
-Columns are `backlog`, `doing`, `waiting`, `blocked` and `done`. `waiting` takes only
-card ids, and `blocked` takes an outside condition. Moves past a worker's WIP limit are
-refused unless `--force`; the limits come from `team.wip_per_worker` (default 1) and
-`team.max_workers` (default 4). A card reaches `done` only with a sha that exists, a
-gate log that shows a pass, and a review from a provider other than the author's.
-te-review
-
+The hook defaults to ON for native runs and OFF inside the container; `clk --no-hook` turns it
+off for one invocation and `team.hook: false` in `.clk/config/clk.config.json` sets the project
+default.
 ## MCP
 
 CLK reads a standard `mcpServers` block, the shape Claude Code's `.mcp.json` uses:
@@ -278,6 +253,23 @@ Global flags: `--version`, `--no-hook`, `--no-api`, `--gauntlet`, `--no-gauntlet
 | `clk providers` | |
 | `clk configure` | `--set`, `--show` |
 | `clk board [list\|show\|new\|move\|note\|wait\|block\|close]` | `--json`, `--goal`, `--owner`, `--provider`, `--reason`, `--on`, `--force`, `--sha`, `--gate`, `--reviewer` |
+| `clk prompts [add\|drop\|priority\|order]` | `--separate`, `--priority`, `--files`, `--acceptance` |
+
+## Orchestrator
+
+Queue several prompts and run them as goals. In shared mode every prompt uses one
+folder named after the first prompt; `--separate` makes one folder and git repo per
+prompt under the same base directory. Goals that write a common file are serialized,
+and kept experiments merge one at a time while the rest rebase onto each tip.
+
+```
+clk prompts                                # queued prompts, highest priority first
+clk prompts add "add a greeting" --priority 10 --files src/a.py --acceptance "pytest -q"
+clk prompts order                          # the run order, with file overlaps resolved
+clk prompts drop <id>
+clk prompts priority <id> <n>
+```
+
 <longcat_arg_value>
 | `clk doctor` | `--fix` |
 | `clk diag` | |
