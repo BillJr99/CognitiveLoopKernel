@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 from ..board import GOALS_FILE, Board, BoardError, board_lock
 from ..config import Paths
 from ..log import get_logger
-from .mux import MuxError, Multiplexer, WorkerHandle, select_mux
+from .mux import Multiplexer, MuxError, WorkerHandle, select_mux
 from .queue import MessageQueue
 from .quota import QuotaMonitor
 from .quota import from_config as quota_from_config
