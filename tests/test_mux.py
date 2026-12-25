@@ -84,10 +84,14 @@ def test_auto_order_constant() -> None:
 
 
 def test_tmux_backend(tmp_path: Path) -> None:
-    tmux = TmuxMux(runner=FakeRunner({("tmux", "-V"): 0}))
+    runner = RecordingRunner({("tmux", "-V"): 0, ("tmux", "has-session"): 1})
+    runner.stdout_by_prefix = {("tmux", "new-window", "-P", "-F", "#{window_id}"): "@42\n"}
+    tmux = TmuxMux(runner=runner)
     assert tmux.available() is True
     handle = tmux.open_worker("w2", ["bash"], cwd=tmp_path)
-    assert handle.target == "clk-team:w2"
+    # The window id is the target; the session carries the project hash.
+    assert handle.target == "@42"
+    assert handle.extra["session"].startswith("clk-")
     tmux.send(handle, "echo hi")
     assert "out:tmux capture-pane" in tmux.read(handle)
     tmux.close(handle)
@@ -96,13 +100,17 @@ def test_tmux_backend(tmp_path: Path) -> None:
 
 
 def test_herdr_backend_fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    runner = FakeRunner({("herdr-fake", "--version"): 0})
+    runner = RecordingRunner({("herdr-fake", "--version"): 0})
+    runner.stdout_by_prefix = {
+        ("herdr-fake", "tab", "create"): '{"tab_id": "tab-3", "pane_id": "pane-3"}\n',
+        ("herdr-fake", "pane", "read"): "CODED abc1234\n",
+    }
     mux = HerdrMux(binary="herdr-fake", runner=runner)
     assert mux.available() is True
     handle = mux.open_worker("w3", ["claude"], cwd=tmp_path)
-    assert handle.target == "w3"
+    assert handle.target == "pane-3"
     mux.send(handle, "go")
-    assert "out:herdr-fake pane" in mux.read(handle)
+    assert "CODED abc1234" in mux.read(handle)
     assert mux.is_idle(handle) is True
     mux.close(handle)
     # Every call goes through the configured binary, never a bare subcommand.
@@ -111,7 +119,9 @@ def test_herdr_backend_fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert "pane send-text" in kinds
     assert "pane read" in kinds
     assert "agent wait" in kinds
-    assert "tab close" in kinds
+    # The tab and pane ids from the output are what later calls name.
+    assert any(c[1:4] == ["pane", "run", "pane-3"] for c in runner.calls), runner.calls
+    assert any(c[1:4] == ["tab", "close", "tab-3"] for c in runner.calls), runner.calls
 
 
 def test_missing_binary_is_unavailable() -> None:
@@ -127,3 +137,102 @@ def test_handle_shape() -> None:
     handle = WorkerHandle(name="w", backend="headless", pid=3, log=Path("/tmp/x"))
     assert handle.name == "w"
     assert handle.pid == 3
+
+
+# --- C3: a per-project session and window ids, never a label target ---------
+
+
+class RecordingRunner(FakeRunner):
+    """Answers calls by command prefix; keyword values must be strings."""
+
+    def __init__(self, results=None, stdout_by_prefix=None):
+        super().__init__(results or {})
+        self.stdout_by_prefix = dict(stdout_by_prefix or {})
+
+    def run(self, cmd: List[str], **kwargs: Any) -> Any:
+        self.calls.append(list(cmd))
+        # The first two words name the tmux verb, which is what a canned result
+        # keys on; an exact full-command entry wins when one is given.
+        key = tuple(cmd)
+        if key in self.results:
+            rc = self.results[key]
+        elif any(tuple(cmd[: len(key)]) == key for key in self.results):
+            rc = next(
+                value for key, value in self.results.items() if tuple(cmd[: len(key)]) == key
+            )
+        else:
+            rc = self.results.get(cmd[0], 0)
+        for prefix, out in self.stdout_by_prefix.items():
+            if tuple(cmd[: len(prefix)]) == tuple(prefix):
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return subprocess.CompletedProcess(cmd, rc, stdout=f"out:{' '.join(cmd[:2])}\n", stderr="")
+
+
+def test_tmux_session_is_per_project_and_windows_use_ids(tmp_path: Path) -> None:
+    """The session name carries the project hash; windows are addressed by @id."""
+    runner = RecordingRunner({("tmux", "-V"): 0, ("tmux", "has-session"): 1})
+    runner.stdout_by_prefix = {
+        ("tmux", "new-window", "-P", "-F", "#{window_id}"): "@99\n",
+        ("tmux", "capture-pane"): "CODED abc1234\n",
+    }
+    mux = TmuxMux(runner=runner)
+    handle = mux.open_worker("w-claude", ["bash"], cwd=tmp_path)
+    # The window id is kept, not the name.
+    assert handle.target == "@99", handle
+    new_session = [c for c in runner.calls if c[:2] == ["tmux", "new-session"]]
+    assert new_session, runner.calls
+    assert new_session[0][4].startswith("clk-"), new_session[0]
+    new_window = [c for c in runner.calls if c[:2] == ["tmux", "new-window"]][0]
+    assert "-P" in new_window and "-F" in new_window, new_window
+    # Every later call names the window by its id.
+    mux.send(handle, "go")
+    mux.read(handle)
+    mux.close(handle)
+    # Every call that targets a window names it by its id, never by name.
+    window_calls = [c for c in runner.calls if c[1] in {"send-keys", "capture-pane", "kill-window"}]
+    targets = [c[c.index("-t") + 1] for c in window_calls if "-t" in c]
+    assert targets and all(t == "@99" for t in targets), (targets, runner.calls)
+
+
+def test_tmux_close_checks_the_return_code(tmp_path: Path) -> None:
+    """A failed kill is reported, not swallowed."""
+    runner = RecordingRunner({("tmux", "-V"): 0, ("tmux", "kill-window"): 1})
+    mux = TmuxMux(runner=runner)
+    handle = WorkerHandle(name="w", backend="tmux", target="@7")
+    with pytest.raises(MuxError):
+        mux.close(handle)
+
+
+# --- C4: herdr ids come from the CLI output, never a label ------------------
+
+
+def test_herdr_uses_tab_and_pane_ids_from_output(tmp_path: Path) -> None:
+    runner = RecordingRunner({("herdr-fake", "--version"): 0})
+    runner.stdout_by_prefix = {
+        ("herdr-fake", "tab", "create"): '{"tab_id": "tab-1", "pane_id": "pane-9"}\n',
+        ("herdr-fake", "pane", "read"): "CODED abc1234\n",
+    }
+    mux = HerdrMux(binary="herdr-fake", runner=runner)
+    handle = mux.open_worker("w-claude", ["claude"], cwd=tmp_path)
+    assert handle.target == "pane-9", handle
+    create = [c for c in runner.calls if c[1:3] == ["tab", "create"]][0]
+    assert "--cwd" in create and "--label" in create and "--no-focus" in create, create
+    run = [c for c in runner.calls if c[1:3] == ["pane", "run"]][0]
+    assert run[3] == "pane-9", run
+    mux.send(handle, "go")
+    assert any(
+        c[1:4] == ["pane", "send-text", "pane-9"] for c in runner.calls
+    ), runner.calls
+    mux.close(handle)
+    close = [c for c in runner.calls if c[1:3] == ["tab", "close"]][0]
+    assert close[3] == "tab-1", close
+
+
+def test_herdr_close_reports_a_failure(tmp_path: Path) -> None:
+    runner = RecordingRunner({("herdr-fake", "--version"): 0, ("herdr-fake", "tab", "close"): 1})
+    mux = HerdrMux(binary="herdr-fake", runner=runner)
+    handle = WorkerHandle(
+        name="w", backend="herdr", target="pane-9", extra={"tab_id": "tab-1"}
+    )
+    with pytest.raises(MuxError):
+        mux.close(handle)

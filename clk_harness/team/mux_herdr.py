@@ -1,9 +1,12 @@
 """herdr backend: an installed ``herdr`` CLI, nothing bundled.
 
-The adapter calls only the documented subcommands (``tab create|list|close``,
-``pane run|send-text|read|wait-output``, ``agent prompt|wait|list``). When the
-CLI is absent the caller falls back to tmux; this module never installs or
-bundles it.
+The adapter calls only the documented subcommands: ``tab create`` prints a
+JSON object holding the new tab and pane ids, ``pane run`` runs one command in
+a pane, ``pane send-text`` types into it, ``pane read`` reads its output and
+``tab close`` closes the tab. Ids come from the CLI output and are stored on
+the handle; a pane is never addressed by its label, because labels are not
+ids. When the CLI is absent the caller falls back to tmux; this module never
+installs or bundles it.
 """
 
 from __future__ import annotations
@@ -19,6 +22,19 @@ logger = get_logger(__name__)
 
 #: Output lines kept by :meth:`HerdrMux.read`.
 TAIL_LINES = 200
+
+
+def _ids_from(stdout: str) -> dict:
+    """The tab and pane ids a ``herdr tab create`` printed, or an empty dict."""
+    import json
+
+    try:
+        data = json.loads((stdout or "").strip())
+    except ValueError:
+        return {}
+    if isinstance(data, dict):
+        return data
+    return {}
 
 
 class _Runner:
@@ -58,18 +74,27 @@ class HerdrMux:
         if refusal:
             raise MuxError(f"worker {name} refused: {refusal}")
         try:
-            self.runner.run(
-                self._cmd("tab", "create", name, "--cwd", str(cwd)),
+            created = self.runner.run(
+                self._cmd("tab", "create", "--cwd", str(cwd), "--label", name, "--no-focus"),
                 capture_output=True, text=True, check=True,
             )
-            self.runner.run(
-                self._cmd("pane", "run", name, "--", *command),
+            ids = _ids_from(created.stdout)
+            pane_id = ids.get("pane_id")
+            if not pane_id:
+                raise MuxError(f"herdr tab create returned no pane id: {created.stdout.strip()!r}")
+            tab_id = ids.get("tab_id") or pane_id
+            result = self.runner.run(
+                self._cmd("pane", "run", pane_id, *[str(part) for part in command]),
                 capture_output=True, text=True, check=True,
             )
+            if result.returncode != 0:
+                raise MuxError(f"herdr pane run in {pane_id} failed: {result.stderr.strip()}")
         except (OSError, subprocess.CalledProcessError) as exc:
             raise MuxError(f"herdr spawn of {name} failed: {exc}") from exc
-        logger.info("mux: herdr opened %s", name)
-        return WorkerHandle(name=name, backend=self.kind, target=name)
+        logger.info("mux: herdr opened %s at pane %s", name, pane_id)
+        return WorkerHandle(
+            name=name, backend=self.kind, target=pane_id, extra={"tab_id": tab_id}
+        )
 
     def send(self, handle: WorkerHandle, text: str) -> None:
         try:
@@ -102,11 +127,15 @@ class HerdrMux:
         return result.returncode == 0
 
     def close(self, handle: WorkerHandle) -> None:
+        tab_id = str(handle.extra.get("tab_id") or handle.target or handle.name)
         try:
-            self.runner.run(
-                self._cmd("tab", "close", handle.target or handle.name),
-                capture_output=True, text=True,
+            result = self.runner.run(
+                self._cmd("tab", "close", tab_id), capture_output=True, text=True
             )
         except OSError as exc:
             raise MuxError(f"close of {handle.name} failed: {exc}") from exc
+        if result.returncode != 0:
+            raise MuxError(
+                f"close of {handle.name} failed: {(result.stderr or '').strip() or result.returncode}"
+            )
         logger.info("mux: herdr closed %s", handle.name)

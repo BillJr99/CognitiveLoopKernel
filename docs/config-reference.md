@@ -184,7 +184,7 @@ are ignored. A key left out behaves as written here.
 | Key | Default |
 | --- | --- |
 | `team.backend` | `'auto'` |
-| `team.enabled` | `'auto'` |
+| `team.enabled` | `False` |
 | `team.handoff_at_context` | `90` |
 | `team.hook` | `True` |
 | `team.max_workers` | `4` |
@@ -210,7 +210,7 @@ are ignored. A key left out behaves as written here.
 ```json
 {
   "team": {
-    "enabled": "auto",
+    "enabled": false,
     "backend": "auto",
     "max_workers": 4,
     "wip_per_worker": 1,

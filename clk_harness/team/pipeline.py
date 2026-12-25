@@ -134,14 +134,22 @@ def run_gate(root: Path, command: Sequence[str], log_path: Path) -> GateResult:
     refusal = authorize_launch(command, cwd=root)
     if refusal:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(f"gate refused: {refusal}\n", encoding="utf-8")
+        log_path.write_text(
+            f"gate refused: {refusal}\nsha={head_sha(root) or ''}\nexit=1\n",
+            encoding="utf-8",
+        )
         return GateResult(False, refusal)
 
-    completed = subprocess.run(
-        list(command), cwd=str(root), capture_output=True, text=True
-    )
+    completed = subprocess.run(list(command), cwd=str(root), capture_output=True, text=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(completed.stdout + completed.stderr, encoding="utf-8")
+    # The last two lines tie the log to the commit it ran on, so a pass from an
+    # earlier run cannot be offered as evidence for a later one.
+    log_path.write_text(
+        completed.stdout
+        + completed.stderr
+        + f"\nsha={head_sha(root) or ''}\nexit={completed.returncode}\n",
+        encoding="utf-8",
+    )
     result = read_gate_log(log_path)
     if completed.returncode != 0 and result.passed:
         # A non-zero exit contradicts the log; the script wins.

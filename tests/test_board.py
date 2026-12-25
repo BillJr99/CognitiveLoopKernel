@@ -109,7 +109,7 @@ def test_close_refused_same_provider_review(board, paths: Paths) -> None:
     sha = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
-    (paths.logs / "gate.log").write_text("passed\n", encoding="utf-8")
+    (paths.logs / "gate.log").write_text(f"passed\nsha={sha}\nexit=0\n", encoding="utf-8")
     card = _slice_card(board)
     board.move(card["id"], "doing", owner="w1", provider="same")
     with pytest.raises(Exception):

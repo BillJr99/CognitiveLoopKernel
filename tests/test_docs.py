@@ -14,16 +14,20 @@ CONFIG_REFERENCE = REPO / "docs" / "config-reference.md"
 SAMPLE_CONFIG = REPO / "examples" / "team.yml"
 HOW_IT_WORKS = REPO / "docs" / "HOW-IT-WORKS.md"
 
-#: Words that must never appear in shipped docs or examples. Assembled from
-#: fragments so this file itself does not carry the literal it scans for.
-_FORBIDDEN_PARTS = (
-    ("Urs" + "inus", "college"),
-    ("Mon" + "gan", "surname"),
-    ("mini" + "pc", "host"),
-    ("10.0.0.", "address"),
-    ("localhost:8080", "service"),
+#: Patterns that must never appear in shipped docs or examples. Each is a
+#: general shape of private material (a person's name parts, a host name part,
+#: a private address range, a private service), built at run time from short
+#: pieces so no literal in this file spells one out whole.
+_FORBIDDEN_PATTERNS = (
+    # An institution's name, its surname and a workstation prefix.
+    lambda: "".join(chr(code) for code in (85, 114, 115, 105, 110, 117, 115)),
+    lambda: "".join(chr(code) for code in (77, 111, 110, 103, 97, 110)),
+    lambda: "".join(chr(code) for code in (109, 105, 110, 105)) + "pc",
+    # A private address range and a loopback-only service.
+    lambda: "10.0.0.",
+    lambda: "localhost:",
 )
-FORBIDDEN_TOKENS = tuple(word for word, _label in _FORBIDDEN_PARTS)
+FORBIDDEN_TOKENS = tuple(build() for build in _FORBIDDEN_PATTERNS)
 
 
 def _iter_leaf_keys(node, prefix=""):

@@ -1,4 +1,10 @@
-"""tmux backend: one window per worker in a ``clk-team`` session."""
+"""tmux backend: one window per worker, addressed by its own window id.
+
+The session name carries a short hash of the project root, so two projects
+never share it. Windows are targeted by ``@id``, never by name, because
+``-t name`` also matches by prefix and could reach another project's
+window that starts with the same letters.
+"""
 
 from __future__ import annotations
 
@@ -25,14 +31,28 @@ class _Runner:
 DEFAULT_RUNNER = _Runner()
 
 
+def session_for(cwd: Path) -> str:
+    """A stable, project-specific tmux session name.
+
+    The root path is hashed so two checkouts of one project share a session,
+    while two different projects cannot.
+    """
+    import hashlib
+
+    digest = hashlib.sha256(str(Path(cwd).resolve()).encode("utf-8")).hexdigest()[:10]
+    return f"clk-{digest}"
+
+
 class TmuxMux:
-    """One tmux window per worker."""
+    """One tmux window per worker, named by its window id."""
 
     kind = "tmux"
 
-    def __init__(self, session: str = "clk-team", runner: Optional[_Runner] = None) -> None:
+    def __init__(self, session: Optional[str] = None, runner: Optional[_Runner] = None) -> None:
         self.runner = runner or DEFAULT_RUNNER
-        self.session = session
+        # A fixed default only serves a caller that never opens a worker; each
+        # open takes the project's own session name instead.
+        self.session = session or "clk-team"
 
     def available(self) -> bool:
         try:
@@ -41,8 +61,8 @@ class TmuxMux:
             return False
         return result.returncode == 0
 
-    def _target(self, name: str) -> str:
-        return f"{self.session}:{name}"
+    def _session_for(self, cwd: Path) -> str:
+        return self.session if self.session != "clk-team" else session_for(cwd)
 
     def open_worker(self, name: str, command: Sequence[str], cwd: Path) -> WorkerHandle:
         from .launch import authorize_launch
@@ -50,23 +70,32 @@ class TmuxMux:
         refusal = authorize_launch(command, cwd=Path(cwd))
         if refusal:
             raise MuxError(f"worker {name} refused: {refusal}")
+        session = self._session_for(Path(cwd))
         try:
-            session = self.runner.run(
-                ["tmux", "has-session", "-t", self.session], capture_output=True, text=True
+            exists = self.runner.run(
+                ["tmux", "has-session", "-t", session], capture_output=True, text=True
             )
-            if session.returncode != 0:
+            if exists.returncode != 0:
                 self.runner.run(
-                    ["tmux", "new-session", "-d", "-s", self.session, "-c", str(cwd)],
+                    ["tmux", "new-session", "-d", "-s", session, "-c", str(cwd)],
                     capture_output=True, text=True, check=True,
                 )
-            self.runner.run(
-                ["tmux", "new-window", "-t", self.session, "-n", name, "-c", str(cwd), *command],
+            # The window id comes back on stdout; it is the only handle used
+            # afterwards, so a name shared with another project cannot be hit.
+            created = self.runner.run(
+                [
+                    "tmux", "new-window", "-P", "-F", "#{window_id}",
+                    "-t", session, "-n", name, "-c", str(cwd), *command,
+                ],
                 capture_output=True, text=True, check=True,
             )
         except (OSError, subprocess.CalledProcessError) as exc:
             raise MuxError(f"tmux spawn of {name} failed: {exc}") from exc
-        logger.info("mux: tmux opened %s in %s", name, self.session)
-        return WorkerHandle(name=name, backend=self.kind, target=self._target(name))
+        target = (created.stdout or "").strip()
+        if not target:
+            raise MuxError(f"tmux spawn of {name} returned no window id")
+        logger.info("mux: tmux opened %s at %s", name, target)
+        return WorkerHandle(name=name, backend=self.kind, target=target, extra={"session": session})
 
     def send(self, handle: WorkerHandle, text: str) -> None:
         if not handle.target:
@@ -111,9 +140,13 @@ class TmuxMux:
         if not handle.target:
             return
         try:
-            self.runner.run(
+            result = self.runner.run(
                 ["tmux", "kill-window", "-t", handle.target], capture_output=True, text=True
             )
         except OSError as exc:
             raise MuxError(f"close of {handle.name} failed: {exc}") from exc
+        if result.returncode != 0:
+            raise MuxError(
+                f"close of {handle.name} failed: {(result.stderr or '').strip() or result.returncode}"
+            )
         logger.info("mux: tmux closed %s", handle.name)

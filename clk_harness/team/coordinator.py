@@ -10,16 +10,17 @@ the provider choice in :mod:`clk_harness.team.routing`, holds in
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..board import Board, BoardError
+from ..board import GOALS_FILE, Board, BoardError, board_lock
 from ..config import Paths
 from ..log import get_logger
-from .mux import Multiplexer, WorkerHandle, select_mux
+from .mux import MuxError, Multiplexer, WorkerHandle, select_mux
 from .queue import MessageQueue
 from .quota import QuotaMonitor
 from .quota import from_config as quota_from_config
@@ -73,34 +74,37 @@ class Coordinator:
     # --- mode ------------------------------------------------------------
 
     def team_mode(self) -> bool:
-        """True when a team runs: two or more usable providers and not solo."""
+        """True only when the user asked for a team and providers exist.
+
+        ``auto`` starts nothing: the setting is off until a real run on two
+        providers has worked, so a project that never mentions a team keeps the
+        single-provider behaviour.
+        """
         if self.solo:
             return False
-        setting = (self.config.get("team") or {}).get("enabled", "auto")
-        if setting is False:
-            return False
-        if setting is True:
+        team = self.config.get("team") or {}
+        # Only a literal true starts a team. ``auto`` is accepted as a value but
+        # starts nothing until a real run on two providers has worked.
+        if team.get("enabled") is True:
             return len(self.providers) >= 1
-        return len(self.providers) >= 2
+        return False
 
     # --- planning --------------------------------------------------------
 
     def plan(self, prompt: str) -> Dict[str, Any]:
-        """Turn a prompt into a goal plus its ordered slice cards."""
-        slug = re.sub(r"[^a-z0-9]+", "-", (prompt or "goal").lower()).strip("-")[:40] or "goal"
-        goal_id = f"goal-{slug}"
-        goal = self.board.new_goal(goal_id, title=prompt.strip() or goal_id)
+        """Turn one prompt into a goal with one card that carries it.
 
-        first = CardPlan(id=f"{slug}-1", title="first slice", goal=goal_id)
-        second = CardPlan(id=f"{slug}-2", title="second slice", goal=goal_id, depends_on=[first.id])
-        for item in (first, second):
-            if self.board.show_card_or_none(item.id) is None:
-                self.board.new(
-                    cid=item.id,
-                    title=item.title,
-                    goal=goal_id,
-                    depends_on=item.depends_on,
-                )
+        There is no planner yet, so the whole task is this single card: an
+        invented second slice would hand a worker work nobody asked for, and a
+        card whose title hides the prompt would leave the worker guessing.
+        """
+        text = (prompt or "").strip()
+        slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "goal"
+        goal_id = f"goal-{slug}"
+        goal = self.board.new_goal(goal_id, title=text or goal_id)
+        item = CardPlan(id=f"{slug}-1", title=text or goal_id, goal=goal_id)
+        if self.board.show_card_or_none(item.id) is None:
+            self.board.new(cid=item.id, title=item.title, goal=goal_id)
         return goal
 
     def ready_cards(self, goal_id: str) -> List[Dict[str, Any]]:
@@ -147,16 +151,28 @@ class Coordinator:
         return self.brief_dir / f"{card_id}.md"
 
     def write_brief(self, card_id: str, decision: RoutingDecision) -> Path:
-        """Write one slice brief. Key values never appear in it."""
+        """Write the brief a worker reads. Key values never appear in it.
+
+        The brief holds the goal's full text, which is the user's own task, so
+        the worker knows what was asked rather than only a goal id.
+        """
         card = self.board.show(card_id)
+        goal = ""
+        try:
+            goals = json.loads((self.paths.board / GOALS_FILE).read_text(encoding="utf-8"))
+            entry = goals.get(card.get("goal")) if isinstance(goals, dict) else None
+            if isinstance(entry, dict):
+                goal = str(entry.get("title") or "")
+        except (OSError, ValueError):
+            goal = ""
         self.brief_dir.mkdir(parents=True, exist_ok=True)
         target = self.brief_path(card_id)
         body = (
-            "# One-slice brief\n\n"
-            f"Goal: {card.get('goal')}\n\n"
-            f"Target: {card_id} ({card.get('title')})\n\n"
-            "Change: make the smallest change that delivers this slice.\n\n"
-            f"Acceptance: reply with `CODED <sha>` once the work is committed.\n\n"
+            "# Task brief\n\n"
+            f"Goal: {goal or card.get('goal')}\n\n"
+            f"Card: {card_id}\n\n"
+            "Change: make the smallest change that delivers this task.\n\n"
+            "Acceptance: reply with `CODED <sha>` once the work is committed.\n\n"
             f"Provider: {decision.provider}\n"
             f"Reason: {decision.reason}\n"
         )
@@ -214,16 +230,44 @@ class Coordinator:
     # --- run -------------------------------------------------------------
 
     def run_card(self, card_id: str) -> str:
-        """Brief a card to its worker and return the reply text."""
+        """Claim a card, start its worker, then brief it.
+
+        The claim happens inside the board lock, so two coordinators cannot
+        both take one card, and the worker starts only once the card is theirs.
+        A worker that cannot start puts the card back in ``backlog`` with the
+        reason, leaving no half-run card behind.
+        """
         decision = self.assign(card_id)
-        self.write_brief(card_id, decision)
+        try:
+            with board_lock(self.paths):
+                card = self.board.show(card_id)
+                if card["status"] != "backlog":
+                    raise BoardError(f"{card_id} is {card['status']}, not backlog")
+                self.board.move(
+                    card_id, "doing", owner=f"w-{decision.provider}", provider=decision.provider
+                )
+        except BoardError as exc:
+            logger.warning("coordinator: %s was taken first: %s", card_id, exc)
+            return ""
         handle = self.start_worker(decision.provider)
         if handle is None:
+            self._give_back(card_id, f"no worker for {decision.provider}")
             return ""
+        self.write_brief(card_id, decision)
         brief = self.brief_path(card_id).read_text(encoding="utf-8")
-        self.mux.send(handle, brief + "\n")
-        self.board.move(card_id, "doing", owner=handle.name, provider=decision.provider)
+        try:
+            self.mux.send(handle, brief + "\n")
+        except MuxError as exc:
+            self._give_back(card_id, f"could not reach the worker: {exc}")
+            raise
         return self._wait_for_coded(handle)
+
+    def _give_back(self, card_id: str, reason: str) -> None:
+        """Put a claimed card back in backlog with why it did not run."""
+        try:
+            self.board.move(card_id, "backlog", reason=reason, force=True)
+        except BoardError as exc:
+            logger.warning("coordinator: could not put %s back: %s", card_id, exc)
 
     def _wait_for_coded(self, handle: WorkerHandle, *, ticks: int = 20) -> str:
         import time

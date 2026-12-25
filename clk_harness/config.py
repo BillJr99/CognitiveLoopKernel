@@ -426,7 +426,9 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
     # Every key is optional; a project that sets none of them keeps the
     # single-provider behaviour.
     "team": {
-        "enabled": "auto",
+        # Off until the user asks for a team (`team.enabled: true`), because a
+        # real run on two providers has not been proven yet.
+        "enabled": False,
         "backend": "auto",
         "max_workers": 4,
         "wip_per_worker": 1,

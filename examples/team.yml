@@ -1,10 +1,12 @@
 # A starting team configuration. Copy to .clk/config/clk.config.json and edit.
+# Team mode is off until you set "enabled": true; a real run on two
+# providers has not been proven yet.
 # Placeholder provider names only: local (this machine), router (a routing
 # service you provide), vendor (an API vendor you provide). No key values here;
 # set the environment variable each provider names instead.
 {
   "team": {
-    "enabled": "auto",
+    "enabled": false,
     "backend": "auto",
     "max_workers": 4,
     "wip_per_worker": 1,

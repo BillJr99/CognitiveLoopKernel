@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -54,17 +55,54 @@ class BoardError(Exception):
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
+#: One flock per lock path inside this process. A second ``flock`` from the
+#: same process on a different descriptor would block rather than nest, so the
+#: in-process lock keeps a nested acquisition from reaching ``flock`` again.
+_PROCESS_LOCKS: Dict[str, threading.RLock] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+#: The open file description each path's flock lives on, so re-entry in this
+#: process reuses one descriptor instead of blocking on itself.
+_LOCK_HANDLES: Dict[str, Any] = {}
+
+
+def _process_lock(lock_path: Path) -> threading.RLock:
+    """The reentrant in-process lock for one board path."""
+    key = str(lock_path)
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROCESS_LOCKS[key] = lock
+        return lock
+
+
+def _lock_handle(lock_path: Path) -> Any:
+    """The descriptor holding ``lock_path``'s flock in this process, or None."""
+    return _LOCK_HANDLES.get(str(lock_path))
+
+
 @contextmanager
 def board_lock(paths: Paths) -> Iterator[None]:
-    """Serialize the board's single writer."""
+    """Serialize the board's single writer.
+
+    Other processes wait on one file lock; within this process a reentrant
+    lock covers re-entry, so a method that already holds it can call another.
+    """
     lock_path = paths.board / ".board.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    with _process_lock(lock_path):
+        # The same open file description carries the flock, so a nested call
+        # in this process finds it already held and returns at once. Another
+        # process waits here as before.
+        handle = _lock_handle(lock_path)
+        if handle is None:
+            handle = lock_path.open("a+", encoding="utf-8")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            _LOCK_HANDLES[str(lock_path)] = handle
         try:
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            pass
 
 def board_dir(paths: Paths) -> Path:
     return paths.board
@@ -281,6 +319,9 @@ class Board:
                 if not (reason or "").strip():
                     raise BoardError("blocking needs an outside condition")
                 card["reason"] = reason
+            elif to == "backlog" and (reason or "").strip():
+                # A card put back carries why, so the next reader sees it.
+                card["reason"] = reason
             elif to == "doing" and owner and not force:
                 per_worker, max_workers = self._wip_limits()
                 if self._count_doing(owner) >= per_worker:
@@ -342,11 +383,19 @@ class Board:
         """Move to done only with a real sha, a passing gate log and another provider's review."""
         if not sha or not gate or not reviewer:
             raise BoardError("closing needs a sha, a gate log and a reviewer")
+        if not (self.paths.root / ".git").exists():
+            raise BoardError("closing needs a git repository to name a commit")
         if not self._sha_exists(sha):
             raise BoardError(f"sha does not exist: {sha}")
         verdict = self._gate_verdict(Path(gate))
         if verdict != "pass":
             raise BoardError(f"gate log {gate} does not show a pass")
+        # The log must be about this commit, not an earlier one replayed.
+        logged = self._gate_sha(self._log_path(Path(gate)))
+        if logged != sha:
+            raise BoardError(
+                f"gate log {gate} ran on {logged or 'an unknown sha'}, not {sha}"
+            )
         with board_lock(self.paths):
             card = self.show(cid)
             provider = (card.get("provider") or "").strip()
@@ -362,18 +411,39 @@ class Board:
             return card
 
     def _sha_exists(self, sha: str) -> bool:
+        """Whether ``sha`` names a commit here.
+
+        A folder with no git repository cannot show a commit, so the answer is
+        no rather than an unearned yes.
+        """
         root = self.paths.root
         if not (root / ".git").exists():
-            return True
+            return False
         r = _run_git(root, ["cat-file", "-e", f"{sha}^{{commit}}"], check=False)
         return r.returncode == 0
 
+    @staticmethod
+    def _gate_sha(log_path: Path) -> Optional[str]:
+        """The full sha a gate log says it ran on, or None when it does not say."""
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        found = None
+        for line in text.splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "sha":
+                found = value.strip()
+        return found or None
+
+    def _log_path(self, log_path: Path) -> Path:
+        """A relative log name lives under the project's ``.clk/logs/``."""
+        path = Path(log_path)
+        return path if path.is_absolute() else self.paths.logs / path
+
     def _gate_verdict(self, log_path: Path) -> str:
         """Read a gate log: ``pass`` only when it says so and nothing failed."""
-        path = Path(log_path)
-        if not path.is_absolute():
-            # A relative log name lives under the project's .clk/logs/.
-            path = self.paths.logs / path
+        path = self._log_path(log_path)
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:

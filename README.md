@@ -143,6 +143,13 @@ the pipeline and every default. `docs/config-reference.md` lists each config key
 with its default, and `examples/team.yml` is a starting team configuration with
 placeholder providers only.
 
+## Team mode is off until you ask for it
+
+Team mode (several providers taking cards from the board) starts only when a project sets
+`team.enabled: true` in `.clk/config/clk.config.json`, or passes the matching flag. It is off by
+default because a real run on two providers has not been proven yet; a project that never mentions
+a team keeps single-provider behaviour. `examples/team.yml` shows the block.
+
 ## Team rules and the safety hook
 
 `.clk/rules/AGENTS.md` holds the rule book for every worker: terse replies between
@@ -165,8 +172,12 @@ What it does:
   writing a credential assignment such as `API_KEY=value` is refused outright. A value that is
   only digits, such as `MAX_TOKEN=100`, is not treated as a secret.
 - A destructive command stops and asks. Programs are read by basename with environment
-  assignments, wrappers (`env`, `command`, `nohup`, `time`) and git's own `-c`/`-C`/`--git-dir`
-  stripped first, so a configured push is still seen as the push it runs.
+  assignments, wrappers (`env`, `command`, `nohup`, `time`, `timeout`, `nice`, `ionice`,
+  `stdbuf`, `setsid`, each with its own options) and git's own `-c`/`-C`/`--git-dir` stripped
+  first, so a configured push is still seen as the push it runs. A newline separates commands,
+  so `echo a<newline>rm -rf x` is read as two.
+- A download piped into a shell or interpreter, `dd ... of=/dev/...`, `mkfs*`, a recursive
+  `chmod`/`chown` on `/` or the home folder, and any `git -c alias.*` invocation also ask.
 - Shell syntax this module cannot resolve with confidence also asks: command substitution,
   backticks, a subshell, `eval`, `source`, dotting a file, `xargs`, `find -exec` or `-delete`,
   and an interpreter reading code from `-c`.

@@ -55,26 +55,19 @@ SECRET_PATH_PARTS = (
 FORCE_FLAGS = {"--force", "-f", "--delete", "-D", "--delete-branch", "--mirror"}
 RM_RECURSIVE = {"-r", "-R", "--recursive"}
 
-#: Shell syntax this module will not try to resolve. Each is asked about.
-UNREADABLE = (
-    "$(",
-    "`",
-    "eval",
-    "source ",
-    ".",
-    "xargs",
-    "find ",  # checked with -exec/-delete below
-    "sh ",
-    "bash ",
-    "zsh ",
-    "python -c",
-    "perl -e",
-    "ruby -e",
-    "node -e",
-)
-
-#: Program prefixes stripped before the program name is read.
-STRIPPED_PREFIXES = ("env", "command", "nohup", "time", "nice", "stdbuf")
+#: Program prefixes stripped before the program name is read, with the options
+#: each one takes of its own, which carry no meaning here.
+STRIPPED_PREFIXES = {
+    "env": (),
+    "command": (),
+    "nohup": (),
+    "time": (),
+    "nice": ("-n", "--adjustment"),
+    "ionice": ("-c", "--class", "-n", "--classdata", "-p", "--pid", "-t", "--ignore"),
+    "stdbuf": ("-i", "-o", "-e", "--input", "--output", "--error"),
+    "timeout": ("-s", "--signal", "-k", "--kill-after", "--foreground"),
+    "setsid": ("-w", "--wait", "-f", "--fork", "-c", "--ctty"),
+}
 
 #: A credential written out: a name ending in a secret word, then ``=``, then a
 #: value. Case-insensitive, so ``api_key=x`` counts while ``max_tokens=7`` does
@@ -268,29 +261,64 @@ _SPLIT_TOKENS = {
 }
 
 
+def _split_lines(target: str) -> List[str]:
+    """Split a raw line on unquoted newlines; a backslash-newline is a join."""
+    lines: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    index = 0
+    while index < len(target):
+        char = target[index]
+        if quote:
+            buf.append(char)
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            buf.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(target) and target[index + 1] == "\n":
+            index += 2  # an escaped newline joins the two lines
+            continue
+        if char == "\n":
+            lines.append("".join(buf))
+            buf = []
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    lines.append("".join(buf))
+    return lines
+
+
 def _segments(target: str) -> List[List[str]]:
     """Split a shell line into simple commands, honouring quotes and newlines.
 
-    ``shlex`` with ``punctuation_chars`` treats ``;|&`` as separators but keeps
-    quotes intact, so ``echo "a; sudo b"`` stays one command and a newline
-    always starts another. An unparseable line yields one segment built from
+    A newline is a command separator, so ``echo a<newline>rm -rf x`` is read as
+    two commands and the second is judged. ``shlex`` with ``punctuation_chars``
+    treats ``;|&`` as separators and keeps quotes intact, so ``echo "a; sudo b"``
+    stays one command. An unparseable line yields one segment built from
     whitespace, which the unreadable-syntax rule then asks about.
     """
+    out: List[List[str]] = []
     try:
-        lexer = shlex.shlex(target, posix=True, punctuation_chars=";|&")
-        lexer.whitespace_split = True
-        lexer.commenters = "#"
-        words: List[str] = []
-        out: List[List[str]] = []
-        for token in lexer:
-            if token in _SPLIT_TOKENS:
-                if words:
-                    out.append(words)
-                words = []
-                continue
-            words.append(token)
-        if words:
-            out.append(words)
+        for line in _split_lines(target):
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";|&")
+            lexer.whitespace_split = True
+            lexer.commenters = "#"
+            words: List[str] = []
+            for token in lexer:
+                if token in _SPLIT_TOKENS:
+                    if words:
+                        out.append(words)
+                    words = []
+                    continue
+                words.append(token)
+            if words:
+                out.append(words)
         if not out:
             raise ValueError(target)
         return out
@@ -298,32 +326,126 @@ def _segments(target: str) -> List[List[str]]:
         return [target.split()]
 
 
+#: Options each wrapper takes as one exact token, and how many further tokens
+#: each one consumes. The attached forms (``-n4``, ``-oLu``) are folded into
+#: the same key by :func:`_wrapper_option`.
+_WRAPPER_OPTS = {
+    "env": {},
+    "command": {},
+    "nohup": {},
+    "time": {"-p": 0, "--portability": 0},
+    "nice": {"-n": 1, "--adjustment": 1},
+    "ionice": {
+        "-c": 1, "--class": 1, "-n": 1, "--classdata": 1,
+        "-p": 1, "--pid": 1, "-u": 1, "--uid": 1, "-t": 0, "--ignore": 0,
+    },
+    "stdbuf": {
+        "-i": 0, "-o": 0, "-e": 0, "--input": 0, "--output": 0, "--error": 0,
+    },
+    "timeout": {
+        "-s": 1, "--signal": 1, "-k": 1, "--kill-after": 1, "--foreground": 0,
+    },
+    "setsid": {
+        "-w": 0, "--wait": 0, "-f": 0, "--fork": 0, "-c": 0, "--ctty": 0,
+    },
+}
+
+
+def _wrapper_option(arg: str, table: Mapping[str, int]) -> Optional[int]:
+    """How many further tokens a wrapper option consumes, or None.
+
+    ``-n4`` and ``-n=4`` both name the same option as ``-n``; short flags may
+    also run together, as ``stdbuf -oL`` does.
+    """
+    if arg.startswith("--"):
+        name, _, attached = arg.partition("=")
+        count = table.get(name)
+        if count is None:
+            return None
+        return count
+    name = arg.split("=", 1)[0]
+    count = table.get(name)
+    if count is not None:
+        return count
+    if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
+        # A cluster of short flags, or one short flag with its value attached
+        # (``-n4``, ``ionice -c2``, ``stdbuf -oL``). Every character must name a
+        # known flag; the first one that takes a value ends the token, so the
+        # cluster consumes no further token either way.
+        for char in arg[1:]:
+            option_count = table.get("-" + char)
+            if option_count is None:
+                return None
+            if option_count:
+                return 0
+        return 0
+    return None
+
+
+def _looks_like_duration(word: str) -> bool:
+    """Whether ``word`` reads as a ``timeout`` duration, such as ``5`` or ``1m``."""
+    return bool(re.fullmatch(r"\d+(?:\.\d+)?(?:s|m|h|d)?", word))
+
+
 def _strip_prefixes(words: Sequence[str]) -> List[str]:
-    """Drop ``env``, ``command``, ``nohup``, ``time`` and NAME=value pairs."""
+    """Drop wrapper programs and their own options and operands.
+
+    The program behind a wrapper is the real command, so ``timeout 5 rm -rf x``
+    is judged as ``rm -rf x`` and ``nice -n 4 git push --force`` as
+    ``git push --force``. Leading ``NAME=value`` words were already dropped.
+    """
     out: List[str] = []
     index = 0
     while index < len(words):
         word = words[index]
         head = os.path.basename(word)
-        if head in STRIPPED_PREFIXES:
+        table = _WRAPPER_OPTS.get(head)
+        if table is not None:
             index += 1
-            # These wrappers take their own flags, which carry no meaning here.
-            while index < len(words) and words[index].startswith("-"):
+            while index < len(words):
+                arg = words[index]
+                count = _wrapper_option(arg, table)
+                if count is not None:
+                    index += 1 + count
+                    continue
+                break
+            # ``timeout`` and ``nice`` take one bare duration or priority
+            # before the command; it counts as an option value only when no
+            # subcommand word precedes it, which keeps ``stdbuf -n 4 rm -rf x``
+            # reading its real program.
+            if head == "timeout" and index < len(words) and _looks_like_duration(words[index]):
                 index += 1
-            continue
-        if "=" in word and not word.startswith("-"):
-            index += 1
+            elif head == "nice" and index < len(words) and re.fullmatch(r"-?\d+", words[index]):
+                index += 1
             continue
         out.append(word)
         index += 1
     return out
 
 
+#: Shells and interpreters that run whatever they are handed on standard input.
+_INTERPRETERS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "fish",
+    "python", "python3", "perl", "ruby", "node",
+})
+
 #: Git options that take a separate value.
 _GIT_VALUE_OPTS = {
     "-c", "-C", "--git-dir", "--work-tree", "--exec-path",
     "--namespace", "--super-prefix", "--config-env",
 }
+
+
+def _drop_leading_assignments(words: Sequence[str]) -> List[str]:
+    """Drop ``NAME=value`` words from the leading run only.
+
+    A word with an ``=`` after the program is that program's operand, as
+    ``dd if=...`` and ``grep pattern=file`` are, so it stays.
+    """
+    index = 0
+    while index < len(words) and "=" in words[index] and not words[index].startswith("-"):
+        index += 1
+    return list(words[index:])
 
 
 def _strip_git_globals(words: Sequence[str]) -> List[str]:
@@ -358,11 +480,17 @@ def has_unreadable_syntax(target: str) -> bool:
     lowered = target.lower()
     if re.search(r"\beval\s", lowered) or re.search(r"\bsource\s", lowered):
         return True
-    if re.search(r"(^|[;&|(\s])\.\s+\S", lowered):
+    # Dotting a file runs it: the word must name a path, so ``. ./setup.sh``
+    # counts while a bare ``.`` or a fragment like ``-name '*.py'`` does not.
+    if re.search(r"(^|[;&|(\s])\./[^\s;)&|]*", lowered) or re.search(
+        r"(^|[;&|(\s])\.[A-Za-z0-9_][^\s;)&|]*\s+\S", lowered
+    ):
         return True
     if re.search(r"\bxargs\b", lowered):
         return True
-    if re.search(r"\bfind\b[^|;&]*\s-(exec|execdir|delete)\b", lowered):
+    # ``find`` only acts with these, as its own flag: a ``-name '*.py'`` value
+    # that merely contains the text does not count.
+    if re.search(r"(?:^|[|;&\s])find\s[^|;&]*?\s-(?:exec|execdir|delete|ok)(?:\s|$)", lowered):
         return True
     for interpreter in ("sh", "bash", "zsh", "dash", "ksh"):
         if re.search(rf"(^|[;&|(\s]){re.escape(interpreter)}\s+(-[a-z]*c[a-z]*|--?c)\b", lowered):
@@ -380,10 +508,25 @@ def is_destructive(target: str) -> str:
     wrappers and git globals are stripped first, so ``A=1 sudo rm -rf x`` and
     ``GIT_DIR=/g git push --force`` are read as the commands they run.
     """
+    # A download piped into a shell or an interpreter runs whatever it got, and
+    # the receiving command is not the one any segment starts with.
+    for line in _split_lines(target):
+        if "|" not in line:
+            continue
+        left, right = line.split("|", 1)
+        receivers = _strip_prefixes(right.split())
+        if not receivers:
+            continue
+        run = os.path.basename(receivers[0]).lower()
+        if run in _INTERPRETERS and re.search(r"\b(curl|wget|fetch|nc|netcat)\b", left.lower()):
+            return f"pipes a download into {run}"
     for raw in _segments(target):
-        # Git globals go first: their values can look like assignments, and an
-        # assignment stripper would otherwise eat the subcommand after them.
-        words = _strip_prefixes(_strip_git_globals(raw))
+        # Assignments are dropped before git's own options: a ``key=value``
+        # operand of ``dd`` is data, not an environment assignment, so only a
+        # word in the leading run counts as one.
+        words = _drop_leading_assignments(raw)
+        # Git globals next: their values can look like assignments too.
+        words = _strip_prefixes(_strip_git_globals(words))
         if not words:
             continue
         head = os.path.basename(words[0]).lower()
@@ -393,6 +536,15 @@ def is_destructive(target: str) -> str:
 
         if head == "sudo":
             return "uses sudo"
+        if head in {"dd"} and any(a.lower().startswith("of=/dev/") for a in args):
+            return "writes straight to a device"
+        if head.startswith("mkfs"):
+            return "formats a filesystem"
+        if head in {"chmod", "chown", "chgrp"} and ("r" in joined or "--recursive" in joined):
+            roots = {"/", "~", "$HOME", str(Path.home()).rstrip("/")}
+            paths = [a for a in args if not a.startswith("-")]
+            if any(a.strip("/") in {r.strip("/") for r in roots} or a == "$HOME" for a in paths):
+                return f"{head} changes the root or home tree recursively"
         if head in {"rm", "unlink", "shred"}:
             recursive = "r" in joined or "R" in joined
             forceful = bool(joined) and ("f" in joined or "--force" in joined)
@@ -425,15 +577,35 @@ def is_destructive(target: str) -> str:
                 if "--" in args:
                     return "discards work with git checkout"
             elif sub == "restore":
-                # Any path argument discards that file's working copy.
-                if any(not a.startswith("-") for a in args):
-                    return "discards work with git restore"
+                # Without --worktree the index only is restored, and nothing is
+                # lost; with it, or without --staged, a file's work is discarded.
+                if "--worktree" in args or "--staged" not in args:
+                    if any(not a.startswith("-") for a in args):
+                        return "discards work with git restore"
             elif sub == "stash":
                 if any(a.lower() in {"drop", "clear"} for a in args):
                     return "discards work with git stash"
         if head == "gh" and len(args) >= 2 and args[0].lower() == "repo" and args[1].lower() == "delete":
             return "deletes a repository"
+        # A git alias can name any command, so its body is unknowable here:
+        # an invocation whose subcommand was set up with ``git -c alias.x=...``.
+        if head == "git" and _configures_alias(target):
+            return "runs a git alias"
     return ""
+
+
+def _configures_alias(target: str) -> bool:
+    """Whether the line sets a git alias before using it."""
+    for line in _split_lines(target):
+        words = shlex.split(line) if line.split() else []
+        for index, word in enumerate(words[:-1]):
+            if word != "-c" or not words[index + 1].lower().startswith("alias."):
+                continue
+            # The subcommand after it is the alias being called.
+            tail = [w for w in words[index + 2:] if not w.startswith("-")]
+            if tail and not tail[0].startswith(":"):
+                return True
+    return False
 
 
 def scan_text(text: str) -> Optional[str]:
