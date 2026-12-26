@@ -34,7 +34,7 @@ from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import Evaluator
-from .scoring import MARGIN, bind_worktree, decide, metric_command, parse_score, run_metric, score
+from .scoring import MARGIN, bind_worktree, compare_signals, decide, metric_command, parse_score, run_metric, score, Signals
 
 logger = get_logger(__name__)
 
@@ -54,6 +54,7 @@ class IterationOutcome:
     main_score: float = 0.0
     reason: str = ""
     branch: Optional[str] = None
+    signals: Optional["Signals"] = None
 
 
 class RalphLoop:
@@ -71,7 +72,7 @@ class RalphLoop:
         margin: float = MARGIN,
         metric_cmd: Optional[str] = None,
         objective: str = "",
-        main_score: float = 0.0,
+        main_score: Optional[float] = None,
     ) -> None:
         self.paths = paths
         self.runner = runner
@@ -112,6 +113,42 @@ class RalphLoop:
             except Exception as _exc:
                 logger.debug("observer log failed: %s", _exc)
 
+    def _score_main(self, dry_run: bool = False) -> Signals:
+        """Score main with the same signals as an experiment, at loop start.
+
+        The rubric comes from the qa agent, the same agent role that scores
+        each experiment's rubric. One dispatch, charged to the budget.
+        A dry run measures nothing and dispatches nothing.
+        """
+        if dry_run:
+            return Signals()
+        main_gate = self.evaluator.run()
+        main_metric = run_metric(self.paths.root, self.metric_cmd) if self.metric_cmd and main_gate.ok else None
+        main_rubric = None
+        before = self._session_totals()
+        qa = self.runner.run(
+            "qa",
+            f"Score the current state of the project against the rubric.",
+            extra={"loop": "ralph", "baseline": True},
+            dry_run=False,
+        )
+        main_rubric = parse_score(qa.response.text or "")
+        if main_rubric is None:
+            qa = self.runner.run(
+                "qa",
+                f"Score the current state of the project against the rubric. Reply with SCORE: <0..1>.",
+                extra={"loop": "ralph", "baseline": True, "retry": True},
+                dry_run=False,
+            )
+            main_rubric = parse_score(qa.response.text or "")
+        self._charge_budget(before)
+        return Signals(
+            gate_ok=bool(main_gate.ok),
+            gate_weak=bool(getattr(main_gate, "weak", False)),
+            metric=main_metric,
+            rubric=main_rubric,
+        )
+
     def run(self, *, dry_run: bool = False) -> List[IterationOutcome]:
         if self.budget_error is not None:
             logger.error(f"ralph: {self.budget_error}; not running")
@@ -120,6 +157,11 @@ class RalphLoop:
         plateau_streak = 0
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective
+        # Score main once at loop start when the caller passed no main score.
+        if self.main_score is None:
+            self.main_signals = self._score_main(dry_run=dry_run)
+        else:
+            self.main_signals = Signals()
         for i in range(1, self.max_iterations + 1):
             reason = self.budget.exhausted()
             if reason:
@@ -143,16 +185,23 @@ class RalphLoop:
             self._charge_budget(before)
             self._record(outcome)
             if active is not None:
-                decided = (
-                    "keep"
-                    if outcome.committed and decide(outcome.score, self.main_score, self.margin) == "keep"
-                    else "discard"
+                exp_signals = outcome.signals or Signals()
+                main_signals = getattr(self, "main_signals", None) or Signals()
+                decided, cmp_reason = compare_signals(
+                    exp_signals.gate_ok, exp_signals.gate_weak,
+                    main_signals.gate_ok, main_signals.gate_weak,
+                    exp_signals.metric, main_signals.metric,
+                    exp_signals.rubric, main_signals.rubric,
+                    self.margin,
                 )
+                if decided == "keep" and not outcome.committed:
+                    decided = "discard"
                 try:
                     if decided == "keep":
                         api.keep(active.n, outcome.score, outcome.reason)
-                        # main now holds this line, so later comparisons use it.
-                        self.main_score = max(self.main_score, outcome.score)
+                        # main takes the kept experiment's signals, not only its number.
+                        self.main_signals = exp_signals
+                        self.main_score = max(self.main_score or 0.0, outcome.score)
                     else:
                         api.discard(active.n, outcome.score, outcome.reason)
                 except Exception as exc:
@@ -440,12 +489,23 @@ class RalphLoop:
         )
         rubric_score = parse_score(qa.response.text or "")
         value = score(eval_result, metric_value, rubric_score)
-        outcome = decide(value, self.main_score, self.margin)
-        reason = (
-            "gate failed" if not eval_result.ok
-            else f"score {value:.3f} vs main {self.main_score:.3f} "
-                 f"(margin {self.margin:.3f})"
+        # Fair comparison: only signals measured on both sides take part.
+        exp_signals = Signals(
+            gate_ok=bool(eval_result.ok),
+            gate_weak=bool(getattr(eval_result, "weak", False)),
+            metric=metric_value,
+            rubric=rubric_score,
         )
+        main_signals = getattr(self, "main_signals", None) or Signals()
+        outcome, reason = compare_signals(
+            exp_signals.gate_ok, exp_signals.gate_weak,
+            main_signals.gate_ok, main_signals.gate_weak,
+            exp_signals.metric, main_signals.metric,
+            exp_signals.rubric, main_signals.rubric,
+            self.margin,
+        )
+        if not eval_result.ok:
+            reason = "gate failed"
 
         # Work lands on the experiment's own branch, so a discard leaves it for
         # reference and a keep merges exactly that line into main.
@@ -494,6 +554,7 @@ class RalphLoop:
             sha_after=head_sha(commit_root),
             score=value,
             main_score=self.main_score,
+            signals=exp_signals,
             reason=reason,
             branch=(experiment.branch if experiment is not None else None),
         )

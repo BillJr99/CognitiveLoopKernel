@@ -30,7 +30,7 @@ from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import EvalResult, Evaluator
-from .scoring import MARGIN, bind_worktree, decide, metric_command, parse_score, run_metric, score
+from .scoring import MARGIN, bind_worktree, compare_signals, decide, metric_command, parse_score, run_metric, score, Signals
 
 logger = get_logger(__name__)
 
@@ -47,6 +47,7 @@ class Experiment:
     main_score: float = 0.0
     reason: str = ""
     branch: Optional[str] = None
+    signals: Optional["Signals"] = None
 
 
 class AutoresearchLoop:
@@ -60,7 +61,7 @@ class AutoresearchLoop:
         margin: float = MARGIN,
         metric_cmd: Optional[str] = None,
         objective: str = "",
-        main_score: float = 0.0,
+        main_score: Optional[float] = None,
     ) -> None:
         self.paths = paths
         self.runner = runner
@@ -83,6 +84,43 @@ class AutoresearchLoop:
             self.budget.persist = False
             self.budget_error = str(exc)
 
+    def _score_main(self, dry_run: bool = False) -> Signals:
+        """Score main with the same signals as an experiment, at loop start.
+
+        The rubric comes from the critic, the same agent role that scores
+        each experiment's rubric. One dispatch, charged to the budget.
+        A dry run measures nothing and dispatches nothing.
+        """
+        if dry_run:
+            return Signals()
+        main_gate = self.evaluator.run()
+        main_metric = run_metric(self.paths.root, self.metric_cmd) if self.metric_cmd and main_gate.ok else None
+        main_rubric = None
+        before = self._session_totals()
+        critic = self.runner.run(
+            "critic",
+            f"Score the current state of the project against the rubric.",
+            extra={"loop": "autoresearch", "baseline": True},
+            dry_run=False,
+        )
+        main_rubric = parse_score(critic.response.text or "")
+        if main_rubric is None:
+            # Ask once more, then the rubric is unmeasured.
+            critic = self.runner.run(
+                "critic",
+                f"Score the current state of the project against the rubric. Reply with SCORE: <0..1>.",
+                extra={"loop": "autoresearch", "baseline": True, "retry": True},
+                dry_run=False,
+            )
+            main_rubric = parse_score(critic.response.text or "")
+        self._charge_budget(before)
+        return Signals(
+            gate_ok=bool(main_gate.ok),
+            gate_weak=bool(getattr(main_gate, "weak", False)),
+            metric=main_metric,
+            rubric=main_rubric,
+        )
+
     def run(self, *, dry_run: bool = False) -> List[Experiment]:
         if self.budget_error is not None:
             logger.error(f"autoresearch: {self.budget_error}; not running")
@@ -90,6 +128,11 @@ class AutoresearchLoop:
         out: List[Experiment] = []
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective
+        # Score main once at loop start when the caller passed no main score.
+        if self.main_score is None:
+            self.main_signals = self._score_main(dry_run=dry_run)
+        else:
+            self.main_signals = Signals()
         for i in range(1, self.max_iterations + 1):
             reason = self.budget.exhausted()
             if reason:
@@ -106,15 +149,23 @@ class AutoresearchLoop:
             if active is not None:
                 # Every real experiment is decided, committed or not: a failed gate
                 # still records a discard with its branch kept for reference.
-                outcome = (
-                    "keep"
-                    if exp.committed and decide(exp.score, self.main_score, self.margin) == "keep"
-                    else "discard"
+                exp_signals = exp.signals or Signals()
+                main_signals = getattr(self, "main_signals", None) or Signals()
+                outcome, cmp_reason = compare_signals(
+                    exp_signals.gate_ok, exp_signals.gate_weak,
+                    main_signals.gate_ok, main_signals.gate_weak,
+                    exp_signals.metric, main_signals.metric,
+                    exp_signals.rubric, main_signals.rubric,
+                    self.margin,
                 )
+                if outcome == "keep" and not exp.committed:
+                    outcome = "discard"
                 if outcome == "keep":
                     try:
                         api.keep(active.n, exp.score, exp.reason)
-                        self.main_score = max(self.main_score, exp.score)
+                        # Main takes the kept experiment's signals, not only its number.
+                        self.main_signals = exp_signals
+                        self.main_score = max(self.main_score or 0.0, exp.score)
                     except Exception as exc:
                         log_exception("autoresearch.keep", exc)
                 else:
@@ -236,12 +287,23 @@ class AutoresearchLoop:
             metric_value,
             rubric_score,
         )
-        outcome = decide(value, self.main_score, self.margin)
-        reason = (
-            "gate failed" if eval_result is not None and not eval_result.ok
-            else f"score {value:.3f} vs main {self.main_score:.3f} "
-                 f"(margin {self.margin:.3f})"
+        # Fair comparison: only signals measured on both sides take part.
+        exp_signals = Signals(
+            gate_ok=bool(eval_result.ok) if eval_result is not None else None,
+            gate_weak=bool(getattr(eval_result, "weak", False)) if eval_result is not None else False,
+            metric=metric_value,
+            rubric=rubric_score,
         )
+        main_signals = getattr(self, "main_signals", None) or Signals()
+        outcome, reason = compare_signals(
+            exp_signals.gate_ok, exp_signals.gate_weak,
+            main_signals.gate_ok, main_signals.gate_weak,
+            exp_signals.metric, main_signals.metric,
+            exp_signals.rubric, main_signals.rubric,
+            self.margin,
+        )
+        if eval_result is not None and not eval_result.ok:
+            reason = "gate failed"
 
         # Work lands on the experiment's own branch, so a discard leaves it for
         # reference and a keep has exactly that line to merge into main.
@@ -289,6 +351,7 @@ class AutoresearchLoop:
             main_score=self.main_score,
             reason=reason,
             branch=(experiment.branch if experiment is not None else None),
+            signals=exp_signals,
         )
         self.experiments.log_run(
             n,
@@ -300,18 +363,21 @@ class AutoresearchLoop:
         )
         return exp_record
 
-    @staticmethod
-    def _score_main_branch(runner: Any, evaluator: Any, metric_cmd: Optional[str],
-                           root: Path) -> float:
-        """Score main with the same gate, metric and critic as an experiment."""
-        result = evaluator.run()
-        metric_value = run_metric(root, metric_cmd) if metric_cmd and result.ok else None
-        return score(result, metric_value, None)
+
 
     def _record(self, exp: Experiment) -> None:
         try:
             self.paths.state.mkdir(parents=True, exist_ok=True)
+            record = dict(exp.__dict__)
+            # Signals is a dataclass; convert to a plain dict so json can write it.
+            if isinstance(record.get("signals"), Signals):
+                record["signals"] = {
+                    "gate_ok": record["signals"].gate_ok,
+                    "gate_weak": record["signals"].gate_weak,
+                    "metric": record["signals"].metric,
+                    "rubric": record["signals"].rubric,
+                }
             with (self.paths.state / "experiments.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(exp.__dict__) + "\n")
+                fh.write(json.dumps(record) + "\n")
         except Exception as exc:
             log_exception("orchestration.autoresearch_loop._record", exc)

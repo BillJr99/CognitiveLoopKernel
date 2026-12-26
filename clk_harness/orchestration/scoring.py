@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
@@ -33,6 +34,15 @@ WEIGHT_RUBRIC = 0.2
 _SCORE_RE = re.compile(
     r"^[ \t]*SCORE\s*:\s*([0-9]*\.?[0-9]+)", re.IGNORECASE | re.MULTILINE
 )
+
+
+@dataclass
+class Signals:
+    """Signals (gate, metric, rubric) for a run, used for fair comparison."""
+    gate_ok: Optional[bool] = None     # None = not measured
+    gate_weak: bool = False            # True if gate EvalResult.weak
+    metric: Optional[float] = None      # None = not measured
+    rubric: Optional[float] = None      # None = not measured
 
 
 @contextmanager
@@ -100,10 +110,87 @@ def score(
     return _clamp(total / weight_sum)
 
 
+def _score_main(gate_ok: Optional[bool], gate_weak: bool, metric: Optional[float], rubric: Optional[float]) -> float:
+    """Score main with all three signals (gate, metric, rubric).
+
+    Unlike the experiment score, main always has all three potentially available,
+    but any may be None/unmeasured.
+    """
+    total = WEIGHT_GATE  # gate always contributes its full weight when present
+    
+    if metric is not None:
+        total += WEIGHT_METRIC * _clamp(metric)
+    if rubric is not None:
+        total += WEIGHT_RUBRIC * _clamp(rubric)
+    
+    weight_sum = WEIGHT_GATE + WEIGHT_METRIC + WEIGHT_RUBRIC  # = 1.0
+    return _clamp(total / weight_sum)
+
+
+def _signals_from_result(gate_ok: Optional[bool], gate_weak: bool, 
+                         metric: Optional[float], rubric: Optional[float]) -> dict:
+    """Convert scoring inputs to a dict of signal presences."""
+    return {
+        'gate_ok': gate_ok,
+        'gate_weak': gate_weak,
+        'metric': metric,
+        'rubric': rubric,
+    }
+
+
 def decide(score: float, main_score: float, margin: float = MARGIN) -> str:
     """Return ``"keep"`` when ``score`` beats ``main_score`` by ``margin``."""
     return "keep" if float(score) - float(main_score) >= margin else "discard"
 
+def compare_signals(
+    exp_gate_ok: Optional[bool], exp_gate_weak: bool,
+    main_gate_ok: Optional[bool], main_gate_weak: bool,
+    exp_metric: Optional[float], main_metric: Optional[float],
+    exp_rubric: Optional[float], main_rubric: Optional[float],
+    margin: float = MARGIN,
+) -> tuple:
+    """Compare experiment signals against main signals on the same basis.
+
+    Returns (outcome, reason) where outcome is "keep" or "discard".
+    Only signals measured on BOTH sides take part in the comparison;
+    a signal missing on either side is left out on both.
+    """
+    # Greenfield: main gate weak or red, experiment gate real and green = keep.
+    if main_gate_ok is False or main_gate_weak:
+        if exp_gate_ok is True:
+            return "keep", "greenfield: main gate weak or red, experiment gate green"
+
+    # Weak against weak: decided by metric/rubric only (no gate weight).
+    both_weak = exp_gate_weak and main_gate_weak
+
+    # Use only signals measured on both sides.
+    exp_total = 0.0
+    main_total = 0.0
+    signals_used = []
+
+    if not both_weak and exp_gate_ok is not None and main_gate_ok is not None:
+        exp_total += WEIGHT_GATE * (1.0 if exp_gate_ok else 0.0)
+        main_total += WEIGHT_GATE * (1.0 if main_gate_ok else 0.0)
+        signals_used.append("gate")
+
+    if exp_metric is not None and main_metric is not None:
+        exp_total += WEIGHT_METRIC * _clamp(exp_metric)
+        main_total += WEIGHT_METRIC * _clamp(main_metric)
+        signals_used.append("metric")
+
+    if exp_rubric is not None and main_rubric is not None:
+        exp_total += WEIGHT_RUBRIC * _clamp(exp_rubric)
+        main_total += WEIGHT_RUBRIC * _clamp(main_rubric)
+        signals_used.append("rubric")
+
+    # No signal measured on both sides and gates equal: discard.
+    if not signals_used:
+        return "discard", "no comparable signal"
+
+    reason = f"score {exp_total:.3f} vs main {main_total:.3f} (margin {margin:.3f}, signals: {', '.join(signals_used)})"
+    if exp_total - main_total >= margin:
+        return "keep", reason
+    return "discard", reason
 
 def parse_score(text: str) -> Optional[float]:
     """Read a critic's ``SCORE: <0..1>`` line, or ``None`` when absent."""

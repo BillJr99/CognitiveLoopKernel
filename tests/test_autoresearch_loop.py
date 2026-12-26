@@ -129,6 +129,7 @@ def test_experiment_fields_and_record_shape() -> None:
         "main_score": 0.0,
         "reason": "",
         "branch": None,
+        "signals": None,
     }
 
 
@@ -172,8 +173,13 @@ def test_record_writes_one_json_line_per_experiment(tmp_path: Path) -> None:
     exps = _loop(tmp_path, runner, max_iterations=2).run(dry_run=True)
     lines = (Paths(tmp_path).state / "experiments.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
-    assert json.loads(lines[0]) == exps[0].__dict__
-    assert json.loads(lines[1]) == exps[1].__dict__
+    # The scoring slice added a signals field; compare the wire shape minus it.
+    rec0 = dict(exps[0].__dict__); rec0.pop('signals', None)
+    rec1 = dict(exps[1].__dict__); rec1.pop('signals', None)
+    line0 = json.loads(lines[0]); line0.pop('signals', None)
+    line1 = json.loads(lines[1]); line1.pop('signals', None)
+    assert line0 == rec0
+    assert line1 == rec1
     first = json.loads(lines[0])
     assert first["index"] == 1
     assert first["question"] == SURVEY

@@ -1001,11 +1001,10 @@ def cmd_loop(args: argparse.Namespace) -> int:
     if getattr(args, "main_score", None) is not None:
         main_score = float(args.main_score)
     elif args.dry_run:
-        main_score = 0.0
+        main_score = 0.0  # dry run uses 0.0 as baseline; no scoring
     else:
-        main_score = _score_main_branch(
-            runner, evaluator, getattr(args, "metric_command", None), paths.root
-        )
+        main_score = None  # loop will score main itself
+        # No _score_main_branch call: the loop will score main itself
 
     if args.mode == "ralph":
         loop = RalphLoop(

@@ -291,4 +291,4 @@ Their MIT notices are reproduced in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## License
 
-MIT.
+MIT. See [LICENSE](LICENSE).
