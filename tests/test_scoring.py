@@ -1685,3 +1685,69 @@ def test_the_checker_is_off_by_default(
     )
     assert outcomes[0].outcome == "keep"
     assert all(agent != "checker" for agent, _ in holder["runner"].prompts)
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_the_checker_is_skipped_when_the_budget_is_gone(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.experiments import ExperimentsAPI
+    from clk_harness.orchestration import autoresearch_loop as al
+    from clk_harness.orchestration import ralph_loop as rl
+    from clk_harness.orchestration.evaluator import EvalResult
+    from clk_harness.orchestration.scoring import Signals
+
+    project = _make_git_project(tmp_path / f"budget_{loop_name}")
+    paths = Paths(project)
+    paths.ensure()
+    api = ExperimentsAPI(project)
+    exp = api.start("iter-1")
+    writer = "engineer" if loop_name == "ralph" else "analyst"
+
+    class Runner:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.clk_cfg: dict = {"checker": {"enabled": True, "timeout": 30}}
+            self.observer = None
+            self.prompts: list = []
+
+        def run(self, agent, objective, **kwargs):
+            self.prompts.append((agent, objective))
+            if agent == "ralph":
+                txt = "Question: improve app.txt."
+            elif agent == writer:
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                (self.paths.root / "metric.txt").write_text("0.9", encoding="utf-8")
+                txt = "Updated app.txt."
+            elif agent == "checker":
+                txt = "```python\nprint('PASS')\n```"
+            else:
+                txt = "Reviewed.\nSCORE: 0.9"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == writer else [],
+            )
+
+    class Evaluator:
+        def run(self) -> EvalResult:
+            return EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+
+    module = rl if loop_name == "ralph" else al
+    cls = rl.RalphLoop if loop_name == "ralph" else al.AutoresearchLoop
+    monkeypatch.setattr(
+        module, "score_main",
+        lambda *a, **k: Signals(gate_ok=True, gate_weak=False, metric=0.5, rubric=0.5, tests={}),
+    )
+    loop = cls(
+        paths, Runner(), Evaluator(), max_iterations=1, margin=0.02,
+        metric_cmd="python3 -c \"print(open('metric.txt').read())\"",
+    )
+    loop.allowed_removals = {}
+    loop.main_signals = Signals(gate_ok=True, gate_weak=False, metric=0.5, rubric=0.5, tests={})
+    loop.budget.exhausted = lambda: "exhausted"
+    step = loop._iterate if loop_name == "ralph" else loop._step
+    outcome = step(1, dry_run=False, experiment=exp)
+    assert outcome.outcome == "keep"
+    assert all(agent != "checker" for agent, _ in loop.runner.prompts)
