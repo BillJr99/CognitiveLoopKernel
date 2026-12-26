@@ -94,15 +94,6 @@ class SandboxedRun:
 _CHECKER_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
-def _checker_env(scratch: Path) -> dict:
-    """A short allow-list environment: PATH, HOME=scratch, LANG. Nothing else."""
-    return {
-        "PATH": os.environ.get("PATH", _CHECKER_ENV["PATH"]),
-        "HOME": str(scratch),
-        "LANG": os.environ.get("LANG", _CHECKER_ENV["LANG"]),
-    }
-
-
 def _checker_container_command(
     worktree: Path, script_name: str, scratch: Path, image: str
 ) -> list:
@@ -129,8 +120,11 @@ def _checker_container_command(
     ]
 
 
-def _default_container_runner(cmd) -> "subprocess.CompletedProcess":
-    return subprocess.run([str(part) for part in cmd], capture_output=True, text=True, check=False)
+def _default_container_runner(cmd, timeout=None) -> "subprocess.CompletedProcess":
+    return subprocess.run(
+        [str(part) for part in cmd], capture_output=True, text=True,
+        check=False, timeout=timeout,
+    )
 
 
 def run_sandboxed(
@@ -139,21 +133,21 @@ def run_sandboxed(
     *,
     timeout: int = 120,
     policy: Any = None,
-    environ: Optional[Mapping[str, str]] = None,
-    dockerenv_path: Optional[str] = None,
-    in_container_fn: Optional[Callable[..., bool]] = None,
     docker_available_fn: Optional[Callable[[], bool]] = None,
-    container_runner: Optional[Callable[[list], "subprocess.CompletedProcess"]] = None,
+    container_runner: Optional[Callable[..., "subprocess.CompletedProcess"]] = None,
     image: str = "clk",
 ) -> SandboxedRun:
-    """Run [script] in [worktree] behind a real boundary, with a timeout.
+    """Run [script] in [worktree] behind a throwaway container.
 
-    The script runs only when a boundary exists: already inside CLK's
-    container, or a throwaway container with no network, the worktree mounted
-    read-only, a writable scratch dir and the short allow-list environment.
-    Otherwise the result is insufficient ("no sandbox") and the script does
-    not run at all. A denied or asking command, a timeout or a crash is also
-    insufficient. The verdict is read from stdout only.
+    The container is the only boundary: its own user, process and network
+    namespaces, no network, the worktree mounted read-only, a writable scratch
+    dir and a short allow-list environment. Running directly, even inside
+    CLK's own container, is not a boundary: the script would share user,
+    network and /proc with CLK and could read the provider keys from
+    /proc/<pid>/environ. Without a container tool the result is insufficient
+    ("no sandbox") and the script does not run. A denied or asking command, a
+    timeout or a crash is also insufficient. The verdict is read from stdout
+    only.
     """
     script = Path(script)
     worktree = Path(worktree)
@@ -166,6 +160,8 @@ def run_sandboxed(
     verdict = policy.check(action="shell", target=f"{sys.executable} {shlex.quote(str(script))}")
     if not verdict.allowed:
         return SandboxedRun(None, "", True, verdict.reason or "policy refused")
+    if not (docker_available_fn or docker_available)():
+        return SandboxedRun(None, "", True, "no sandbox")
 
     scratch = Path(tempfile.mkdtemp(prefix="clk-checker-"))
     try:
@@ -175,25 +171,6 @@ def run_sandboxed(
             os.chmod(scratch, 0o777)
         except OSError:
             pass
-        inside = (in_container_fn or in_container)(
-            environ=environ, dockerenv_path=dockerenv_path,
-        )
-        if inside:
-            try:
-                r = subprocess.run(
-                    [sys.executable, str(script)], cwd=str(worktree),
-                    capture_output=True, text=True, timeout=timeout,
-                    env=_checker_env(scratch),
-                )
-            except subprocess.TimeoutExpired:
-                return SandboxedRun(None, "", True, "timeout")
-            except Exception as exc:
-                return SandboxedRun(None, "", True, str(exc))
-            return SandboxedRun(r.returncode, r.stdout or "", False, "", r.stderr or "")
-
-        available = (docker_available_fn or docker_available)()
-        if not available:
-            return SandboxedRun(None, "", True, "no sandbox")
         staged = scratch / script.name
         try:
             staged.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
@@ -202,7 +179,9 @@ def run_sandboxed(
         cmd = _checker_container_command(worktree, staged.name, scratch, image)
         runner = container_runner or _default_container_runner
         try:
-            r = runner(cmd)
+            r = runner(cmd, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return SandboxedRun(None, "", True, "timeout")
         except Exception as exc:
             return SandboxedRun(None, "", True, str(exc))
         return SandboxedRun(r.returncode, r.stdout or "", False, "", r.stderr or "")

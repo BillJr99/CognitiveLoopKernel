@@ -103,7 +103,6 @@ def run_checker(
     *,
     runner: Any,
     timeout: int = 120,
-    in_container_fn: Any = None,
     docker_available_fn: Any = None,
     container_runner: Any = None,
     image: str = "clk",
@@ -131,7 +130,7 @@ def run_checker(
     policy = Policy(paths=Paths(root=worktree))
     result = _sandbox.run_sandboxed(
         script_path, worktree, timeout=timeout, policy=policy,
-        in_container_fn=in_container_fn, docker_available_fn=docker_available_fn,
+        docker_available_fn=docker_available_fn,
         container_runner=container_runner, image=image,
     )
     if result.insufficient:

@@ -249,12 +249,14 @@ A kept result can also be checked by a separate agent that writes one test scrip
 off by default (`checker.enabled` in `clk.config.json`), because it costs a model call per
 keep. When on, the checker sees only the requirement and where the result is, never the
 producer's text, reasoning or score. Its script runs through `orchestration/sandbox.py`
-only behind a real boundary: inside CLK's container, or a throwaway container with no
-network, the worktree mounted read-only, a writable scratch dir and a short allow-list
-environment (PATH, HOME, LANG; never provider keys). With no container the checker is
-insufficient and the script does not run. A FAIL blocks the keep before the commit; a
-crash, a timeout or no explicit PASS or FAIL is insufficient, so it leaves no receipt and
-never blocks.
+only behind a throwaway container: no network, the worktree mounted read-only, a
+writable scratch dir and a short allow-list environment (PATH, HOME, LANG; never
+provider keys). Running directly is not a boundary, even inside CLK's own
+container: the script would share user, network and /proc with CLK and could read
+the provider keys from `/proc/<pid>/environ`. With no container the checker is
+insufficient and the script does not run. A FAIL blocks the keep before the
+commit; a crash, a timeout or no explicit PASS or FAIL is insufficient, so it
+leaves no receipt and never blocks.
 
 ## Budgets
 

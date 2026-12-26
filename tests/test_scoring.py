@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1150,20 +1151,23 @@ def _run_regression_loop(
     from types import SimpleNamespace
 
     from clk_harness.orchestration import autoresearch_loop as al
-    from clk_harness.orchestration import checker as checker_module
     from clk_harness.orchestration import ralph_loop as rl
+    from clk_harness.orchestration import sandbox as sandbox_module
     from clk_harness.orchestration.scoring import Signals
 
     if checker_enabled:
-        # The test host has no container; run the checker script directly with
-        # the allow-list environment, as if CLK were already inside its box.
-        _real_run_checker = checker_module.run_checker
+        # The test host has no usable container boundary; run the script
+        # directly, as a stand-in for the throwaway container.
+        def _fake_run_sandboxed(script, worktree, **k):
+            r = subprocess.run(
+                [sys.executable, str(script)], cwd=str(worktree),
+                capture_output=True, text=True, timeout=60,
+            )
+            return sandbox_module.SandboxedRun(
+                r.returncode, r.stdout or "", False, "", r.stderr or "",
+            )
 
-        def _run_checker(*a, **k):
-            k["in_container_fn"] = lambda **kw: True
-            return _real_run_checker(*a, **k)
-
-        monkeypatch.setattr(checker_module, "run_checker", _run_checker)
+        monkeypatch.setattr(sandbox_module, "run_sandboxed", _fake_run_sandboxed)
 
     if loop_name == "ralph":
         module, cls, writer = rl, rl.RalphLoop, "engineer"
