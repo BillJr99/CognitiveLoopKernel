@@ -461,6 +461,10 @@ _LEADING_KEYWORDS = frozenset({
 })
 
 
+#: Words that open a construct whose body this module does not follow.
+_OPAQUE_KEYWORDS = frozenset({"case", "select", "function", "coproc"})
+
+
 def _drop_leading_keywords(words: Sequence[str]) -> List[str]:
     """Drop shell keywords from the head of a segment.
 
@@ -520,7 +524,13 @@ def has_unreadable_syntax(target: str) -> bool:
     Command substitution, backticks, a subshell, ``eval``, ``source``, dotting
     a file, ``xargs``, ``find -exec`` or ``-delete``, and an interpreter
     reading code from ``-c``/``-e`` all hide the real command inside a string.
+    So do ``case``, ``select``, ``coproc`` and a function definition, but only
+    at the head of a command: ``echo case`` is an ordinary argument.
     """
+    for words in _segments(target):
+        head = (_drop_leading_keywords(words) or [""])[0]
+        if head in _OPAQUE_KEYWORDS or re.match(r"[^=(]+\(", head):
+            return True
     if "$(" in target or "`" in target:
         return True
     if re.search(r"(^|[;&|(\s])\(", target) or re.search(r"[)&|\s]\)\s*$", target):
