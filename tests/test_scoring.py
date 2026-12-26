@@ -1141,6 +1141,7 @@ def _run_regression_loop(
     main_score: float = None,
     exp_metrics: list = None,
     model_ok: bool = True,
+    verifier_text: str = "Reviewed.\nSCORE: 0.9",
     monkeypatch: pytest.MonkeyPatch,
 ):
     from types import SimpleNamespace
@@ -1189,7 +1190,7 @@ def _run_regression_loop(
                         json.dumps(worktree_allowed), encoding="utf-8")
                 txt = "Updated app.txt."
             else:
-                txt = "Reviewed.\nSCORE: 0.9"
+                txt = verifier_text
             return SimpleNamespace(
                 response=SimpleNamespace(
                     text=txt, ok=(model_ok if agent not in ("ralph", writer) else True)
@@ -1389,7 +1390,7 @@ def test_a_kept_run_records_command_and_model_receipts(
     exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
     project, paths, outcomes = _run_regression_loop(
         tmp_path / "receipts", loop_name, main_tests={"a::b": "passed"},
-        exp_results=[exp], monkeypatch=monkeypatch,
+        exp_results=[exp], verifier_text="Reviewed.\nPASS", monkeypatch=monkeypatch,
     )
     assert outcomes[0].outcome == "keep"
     rs = receipts.read(paths)
@@ -1418,9 +1419,104 @@ def test_a_failed_model_receipt_blocks_a_keep(
     exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
     project, paths, outcomes = _run_regression_loop(
         tmp_path / "receiptfail", loop_name, main_tests={"a::b": "passed"},
-        exp_results=[exp], model_ok=False, monkeypatch=monkeypatch,
+        exp_results=[exp], verifier_text="FAIL: broken", monkeypatch=monkeypatch,
     )
     assert outcomes[0].outcome == "discard"
     assert "receipt failed" in outcomes[0].reason
-    # the failed model receipt is on disk with verdict fail
-    assert any(r.verdict == "fail" for r in receipts.read(paths))
+    # The block happens before the commit, so nothing was committed and no
+    # receipt was written.
+    assert receipts.read(paths) == []
+    branch_sha = subprocess.run(
+        ["git", "-C", str(paths.root), "rev-parse", "refs/heads/exp/001-iter-1"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    main_sha = subprocess.run(
+        ["git", "-C", str(paths.root), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert branch_sha == main_sha
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_timed_out_model_leaves_only_the_command_receipt(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration import receipts
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "receipttimeout", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], model_ok=False, monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    rs = receipts.read(paths)
+    assert [r.kind for r in rs] == ["command"]
+    assert rs[0].strength == "strong" and rs[0].verdict == "pass"
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_fail_blocks_before_any_commit_without_a_worktree(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration import autoresearch_loop as al
+    from clk_harness.orchestration import ralph_loop as rl
+    from clk_harness.orchestration.evaluator import EvalResult
+    from clk_harness.orchestration.scoring import Signals
+
+    project = _make_git_project(tmp_path / f"nowt_{loop_name}")
+    paths = Paths(project)
+    paths.ensure()
+    before = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    writer = "engineer" if loop_name == "ralph" else "analyst"
+
+    class Runner:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent, objective, **kwargs):
+            if agent == "ralph":
+                txt = "Question: improve app.txt."
+            elif agent == writer:
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                (self.paths.root / "metric.txt").write_text("0.9", encoding="utf-8")
+                txt = "Updated app.txt."
+            else:
+                txt = "FAIL: broken"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == writer else [],
+            )
+
+    class Evaluator:
+        def run(self) -> EvalResult:
+            return EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+
+    module = rl if loop_name == "ralph" else al
+    cls = rl.RalphLoop if loop_name == "ralph" else al.AutoresearchLoop
+    monkeypatch.setattr(
+        module, "score_main",
+        lambda *a, **k: Signals(gate_ok=True, gate_weak=False, metric=0.5, rubric=0.5, tests={}),
+    )
+    loop = cls(
+        paths, Runner(), Evaluator(), max_iterations=1, margin=0.02,
+        metric_cmd="python3 -c \"print(open('metric.txt').read())\"",
+    )
+    loop.allowed_removals = {}
+    loop.main_signals = Signals(gate_ok=True, gate_weak=False, metric=0.5, rubric=0.5, tests={})
+    step = loop._iterate if loop_name == "ralph" else loop._step
+    exp = step(1, dry_run=False, experiment=None)
+    assert exp.outcome == "discard"
+    assert "receipt failed" in exp.reason
+    after = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert after == before, "a blocked keep must not commit on main"

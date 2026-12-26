@@ -239,9 +239,11 @@ is compared against them.
 
 A kept result also leaves a receipt in `.clk/runs/receipts.jsonl`: who produced it, who
 verified it (the gate command, or the critic/qa agent), the kind and strength, the
-verdict and the time. A receipt where the producer equals the verifier does not count, a
-failed receipt blocks a keep, passes do not outvote, and a receipt for another commit
-does not count.
+verdict and the time. The gate command is a strong receipt; a verifier's explicit PASS
+or FAIL is a weak one, and a verifier that returns no explicit verdict leaves no model
+receipt, so an outage does not throw away a good result. A receipt where the producer
+equals the verifier does not count, a FAIL blocks a keep, passes do not outvote, and a
+receipt for a commit outside HEAD's history does not count.
 
 ## Budgets
 

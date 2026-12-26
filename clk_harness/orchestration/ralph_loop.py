@@ -526,8 +526,21 @@ class RalphLoop:
         commit_root = experiment.worktree if experiment is not None else self.paths.root
         n = experiment.n if experiment is not None else str(idx)
 
-        committed = False
+        # The model verdict is decided before the commit: a FAIL blocks the
+        # keep, and with no experiment worktree the commit would already be on
+        # main (review H4). A response with no explicit PASS or FAIL leaves no
+        # model receipt at all.
+        model_verdict = None
         if not dry_run:
+            qa_response = getattr(qa, "response", None)
+            if bool(getattr(qa_response, "ok", False)):
+                model_verdict = _receipts.parse_verdict(getattr(qa_response, "text", "") or "")
+            if outcome == "keep" and model_verdict == "fail":
+                outcome = "discard"
+                reason = "receipt failed: qa"
+
+        committed = False
+        if not dry_run and model_verdict != "fail":
             if eval_result.ok and engineer.response.ok and has_changes(commit_root):
                 if add_all(commit_root):
                     committed = git_commit(
@@ -549,20 +562,15 @@ class RalphLoop:
 
         if not dry_run and outcome == "keep" and committed:
             # A kept result records who verified it: the gate command (strong)
-            # and the qa pass (weak). A failed receipt blocks the keep.
+            # and, when qa gave an explicit verdict, the model (weak).
             sha = head_sha(commit_root)
             if sha:
                 _receipts.record_keep(
                     self.paths, n, sha,
                     producer="engineer", verifier="qa",
-                    gate_ok=bool(eval_result.ok), model_ok=bool(qa.response.ok),
+                    gate_ok=bool(eval_result.ok),
+                    model_verdict=model_verdict,
                 )
-                failed = _receipts.failed(self.paths, sha)
-                if failed:
-                    outcome = "discard"
-                    reason = "receipt failed: " + ", ".join(
-                        sorted({r.verifier for r in failed})
-                    )
 
         self.experiments.log_run(
             n,

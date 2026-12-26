@@ -39,7 +39,7 @@ def _raw(paths: Paths):
     return [json.loads(line) for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _git_repo(tmp_path: Path):
+def _git_repo(tmp_path: Path) -> Path:
     from clk_harness.git_ops import init_repo
 
     root = tmp_path / "repo"
@@ -47,15 +47,35 @@ def _git_repo(tmp_path: Path):
     init_repo(root)
     subprocess.run(["git", "config", "user.email", "t@e"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
-    (root / "app.py").write_text("x=1\n", encoding="utf-8")
+    (root / "app.py").write_text("base\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=root, check=True)
     subprocess.run(["git", "commit", "-qm", "base"], cwd=root, check=True)
-    sha = subprocess.run(
+    return root
+
+
+def _commit(root: Path, msg: str, text: str = "x=1\n") -> str:
+    (root / "app.py").write_text(text, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", msg], cwd=root, check=True)
+    return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True,
     ).stdout.strip()
-    paths = Paths(root=root)
-    paths.ensure()
-    return paths, sha
+
+
+def _head(root: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def _log_keep(paths: Paths, n: str) -> None:
+    """Write the run-log row the loop writes before it keeps."""
+    runs = Path(paths.runs)
+    runs.mkdir(parents=True, exist_ok=True)
+    with (runs / "log.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"n": n, "idea": "x", "score": 0.9, "main_score": 0.0,
+                             "outcome": "keep", "reason": "good",
+                             "timestamp": "2026-12-26T00:00:00"}) + "\n")
 
 
 # --- one test per receipt field -------------------------------------------
@@ -117,7 +137,22 @@ def test_receipt_time_field(tmp_path: Path) -> None:
     assert _raw(paths)[0]["time"] == "2026-12-26T01:02:03"
 
 
-# --- the four rules --------------------------------------------------------
+# --- verdict parsing -------------------------------------------------------
+
+
+def test_fail_wins_over_pass() -> None:
+    assert receipts.parse_verdict("PASS but FAIL: one test broken") == "fail"
+    assert receipts.parse_verdict("PASS: all green") == "pass"
+    assert receipts.parse_verdict("FAIL: broken") == "fail"
+
+
+def test_no_explicit_verdict_is_none() -> None:
+    assert receipts.parse_verdict("looks good overall") is None
+    assert receipts.parse_verdict("") is None
+    assert receipts.parse_verdict(None) is None
+
+
+# --- the rules -------------------------------------------------------------
 
 
 def test_a_receipt_for_another_sha_does_not_count(tmp_path: Path) -> None:
@@ -132,15 +167,19 @@ def test_the_producers_own_pass_does_not_count(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     receipts.record(paths, _receipt(producer="analyst", verifier="analyst"))
     assert receipts.has_verification(paths, "abc123") is False
-    assert receipts.blocks(paths, "abc123") is False
+    assert receipts.for_subject(paths, "001") == []
 
 
-def test_one_failed_receipt_blocks(tmp_path: Path) -> None:
+def test_has_verification_needs_a_pass_and_no_fail(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    receipts.record(paths, _receipt(verifier="command", kind="command", strength="strong", verdict="pass"))
-    assert receipts.blocks(paths, "abc123") is False
     receipts.record(paths, _receipt(verifier="critic", verdict="fail"))
-    assert receipts.blocks(paths, "abc123") is True
+    assert receipts.has_verification(paths, "abc123") is False
+    receipts.record(paths, _receipt(
+        sha="def456", verifier="command", kind="command", strength="strong", verdict="pass"
+    ))
+    assert receipts.has_verification(paths, "def456") is True
+    receipts.record(paths, _receipt(sha="def456", verifier="qa", verdict="fail"))
+    assert receipts.has_verification(paths, "def456") is False
 
 
 def test_passes_do_not_outvote(tmp_path: Path) -> None:
@@ -148,14 +187,14 @@ def test_passes_do_not_outvote(tmp_path: Path) -> None:
     receipts.record(paths, _receipt(verifier="command", kind="command", strength="strong", verdict="pass"))
     receipts.record(paths, _receipt(verifier="qa", verdict="pass"))
     receipts.record(paths, _receipt(verifier="critic", verdict="fail"))
-    assert receipts.blocks(paths, "abc123") is True
+    assert receipts.has_verification(paths, "abc123") is False
 
 
 def test_record_keep_writes_a_command_and_a_model_receipt(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     rs = receipts.record_keep(
         paths, "001", "abc123", producer="analyst", verifier="critic",
-        gate_ok=True, model_ok=True, when="2026-12-26T00:00:00",
+        gate_ok=True, model_verdict="pass", when="2026-12-26T00:00:00",
     )
     assert [r.kind for r in rs] == ["command", "model"]
     assert [r.strength for r in rs] == ["strong", "weak"]
@@ -165,24 +204,28 @@ def test_record_keep_writes_a_command_and_a_model_receipt(tmp_path: Path) -> Non
     assert receipts.has_verification(paths, "abc123") is True
 
 
-def test_record_keep_marks_a_failed_gate_and_a_failed_model(tmp_path: Path) -> None:
+def test_record_keep_without_a_verdict_writes_only_the_command(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     rs = receipts.record_keep(
         paths, "001", "abc123", producer="analyst", verifier="critic",
-        gate_ok=False, model_ok=False, when="2026-12-26T00:00:00",
+        gate_ok=True, model_verdict=None, when="2026-12-26T00:00:00",
     )
-    assert [r.verdict for r in rs] == ["fail", "fail"]
-    assert receipts.blocks(paths, "abc123") is True
+    assert [r.kind for r in rs] == ["command"]
+    assert receipts.has_verification(paths, "abc123") is True
 
 
-# --- done_gate uses the HEAD receipt --------------------------------------
+# --- done_gate uses the HEAD receipt, with the old rule as fallback --------
 
 
 def test_a_receipt_for_head_satisfies_the_ralph_pass(tmp_path: Path) -> None:
     from clk_harness.orchestration.done_gate import has_ralph_pass
 
-    paths, sha = _git_repo(tmp_path)
-    assert has_ralph_pass(paths) is False
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    sha = _head(root)
+    assert has_ralph_pass(paths) is False  # no receipts file yet
+    _log_keep(paths, "001")
     receipts.record(paths, _receipt(sha=sha))
     assert has_ralph_pass(paths) is True
 
@@ -190,7 +233,10 @@ def test_a_receipt_for_head_satisfies_the_ralph_pass(tmp_path: Path) -> None:
 def test_a_receipt_for_another_sha_does_not_satisfy_the_ralph_pass(tmp_path: Path) -> None:
     from clk_harness.orchestration.done_gate import has_ralph_pass
 
-    paths, _sha = _git_repo(tmp_path)
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    _log_keep(paths, "001")
     receipts.record(paths, _receipt(sha="deadbeef"))
     assert has_ralph_pass(paths) is False
 
@@ -198,20 +244,127 @@ def test_a_receipt_for_another_sha_does_not_satisfy_the_ralph_pass(tmp_path: Pat
 def test_the_producers_own_pass_does_not_satisfy_the_ralph_pass(tmp_path: Path) -> None:
     from clk_harness.orchestration.done_gate import has_ralph_pass
 
-    paths, sha = _git_repo(tmp_path)
-    receipts.record(paths, _receipt(sha=sha, producer="analyst", verifier="analyst"))
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    _log_keep(paths, "001")
+    receipts.record(paths, _receipt(sha=_head(root), producer="analyst", verifier="analyst"))
     assert has_ralph_pass(paths) is False
 
 
 def test_evaluate_done_gate_uses_the_head_receipt(tmp_path: Path) -> None:
     from clk_harness.orchestration.done_gate import evaluate_done_gate
 
-    paths, sha = _git_repo(tmp_path)
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
     cfg = {"done_gate": {
         "enabled": True, "require_tests_green": False,
         "require_deliverables": False, "require_qa_pass": False,
         "require_ralph_pass": True,
     }}
     assert evaluate_done_gate(paths, cfg).passed is False
-    receipts.record(paths, _receipt(sha=sha))
+    _log_keep(paths, "001")
+    receipts.record(paths, _receipt(sha=_head(root)))
     assert evaluate_done_gate(paths, cfg).passed is True
+
+
+# --- real git: ExperimentsAPI keep shapes ---------------------------------
+
+
+def _log_keep(paths: Paths, n: str) -> None:
+    """Write the run-log row the loop writes before it keeps."""
+    runs = Path(paths.runs)
+    runs.mkdir(parents=True, exist_ok=True)
+    with (runs / "log.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"n": n, "idea": "x", "score": 0.9, "main_score": 0.0,
+                             "outcome": "keep", "reason": "good",
+                             "timestamp": "2026-12-26T00:00:00"}) + "\n")
+
+
+def _state_log(paths: Paths, outcome: str) -> None:
+    state = Path(paths.state)
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "experiments.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"index": 1, "outcome": outcome}) + "\n")
+
+
+def test_a_fast_forward_keep_puts_the_receipt_sha_at_head(tmp_path: Path) -> None:
+    from clk_harness.experiments import ExperimentsAPI
+    from clk_harness.orchestration.done_gate import has_ralph_pass
+
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    api = ExperimentsAPI(root)
+    exp = api.start("x")
+    sha = _commit(exp.worktree, "change")
+    _log_keep(paths, exp.n)
+    receipts.record_keep(paths, exp.n, sha, "engineer", "qa", True, "pass")
+    api.keep(exp.n, 0.9, "good")
+    assert _head(root) == sha
+    assert has_ralph_pass(paths) is True
+
+
+def test_a_no_ff_keep_still_counts_the_receipt_as_an_ancestor(tmp_path: Path) -> None:
+    from clk_harness.experiments import ExperimentsAPI
+    from clk_harness.orchestration.done_gate import has_ralph_pass
+
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    api = ExperimentsAPI(root)
+    exp = api.start("x")
+    _commit(root, "main moved")          # main advances after the branch
+    sha = _commit(exp.worktree, "change")
+    _log_keep(paths, exp.n)
+    receipts.record_keep(paths, exp.n, sha, "engineer", "qa", True, "pass")
+    api.keep(exp.n, 0.9, "good")         # --no-ff merge: HEAD is a merge commit
+    assert _head(root) != sha
+    assert has_ralph_pass(paths) is True
+
+
+def test_a_commit_after_the_keep_still_counts(tmp_path: Path) -> None:
+    from clk_harness.experiments import ExperimentsAPI
+    from clk_harness.orchestration.done_gate import has_ralph_pass
+
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    api = ExperimentsAPI(root)
+    exp = api.start("x")
+    sha = _commit(exp.worktree, "change")
+    _log_keep(paths, exp.n)
+    receipts.record_keep(paths, exp.n, sha, "engineer", "qa", True, "pass")
+    api.keep(exp.n, 0.9, "good")
+    _commit(root, "after keep")
+    assert has_ralph_pass(paths) is True
+
+
+def test_all_discarded_falls_back_to_the_old_rule(tmp_path: Path) -> None:
+    from clk_harness.experiments import ExperimentsAPI
+    from clk_harness.orchestration.done_gate import has_ralph_pass
+
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    api = ExperimentsAPI(root)
+    exp = api.start("x")
+    _commit(exp.worktree, "change")
+    api.discard(exp.n, 0.1, "worse")
+    # A receipts file exists (a fail receipt for the discarded run), but no run
+    # was kept, so the old rule applies.
+    receipts.record(paths, _receipt(subject=exp.n, sha=_head(root), verdict="fail"))
+    _state_log(paths, "discard")
+    assert has_ralph_pass(paths) is True
+
+
+def test_an_old_project_without_receipts_uses_the_old_rule(tmp_path: Path) -> None:
+    from clk_harness.orchestration.done_gate import has_ralph_pass
+
+    root = _git_repo(tmp_path)
+    paths = Paths(root=root)
+    paths.ensure()
+    _state_log(paths, "discard")
+    assert not (Path(paths.runs) / "receipts.jsonl").is_file()
+    assert has_ralph_pass(paths) is True

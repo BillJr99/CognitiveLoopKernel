@@ -23,6 +23,7 @@ requirement is relaxed so the mission can still finish.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -32,14 +33,13 @@ from typing import Any, Dict, List, Optional
 from ..config import Paths
 from ..log import get_logger, log_exception
 from . import blackboard as _blackboard
+from . import receipts as _receipts
 
 logger = get_logger(__name__)
 
 _EXCLUDE_TOP = {".clk", ".git", "node_modules", "__pycache__", ".pytest_cache", "venv", ".venv"}
 _STATEISH_ROOT_FILES = {"PROGRESS.md", "DECISIONS.md", "MISSION.md", "CHARTER.md"}
 _TODO_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK|PLACEHOLDER)\b", re.IGNORECASE)
-_QA_PASS_RE = re.compile(r"\bPASS(ED)?\b", re.IGNORECASE)
-_QA_FAIL_RE = re.compile(r"\bFAIL(ED|URE)?\b", re.IGNORECASE)
 
 
 @dataclass
@@ -105,8 +105,7 @@ def has_qa_pass(paths: Paths) -> bool:
         return False
     if not qa_posts:
         return False
-    body = qa_posts[-1].body or ""
-    return bool(_QA_PASS_RE.search(body)) and not _QA_FAIL_RE.search(body)
+    return _receipts.parse_verdict(qa_posts[-1].body or "") == "pass"
 
 
 def _head_sha(root: Path) -> Optional[str]:
@@ -123,26 +122,51 @@ def _head_sha(root: Path) -> Optional[str]:
     return (r.stdout or "").strip() or None
 
 
-def has_ralph_pass(paths: Paths) -> bool:
-    """True when a kept refinement left a receipt for the current HEAD.
+def _is_ancestor_or_head(root: Path, sha: str) -> bool:
+    """Whether [sha] is HEAD or an ancestor of HEAD (in HEAD's history)."""
+    if not sha:
+        return False
+    try:
+        r = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", sha, "HEAD"],
+            cwd=str(root), capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return False
+    return r.returncode == 0
 
-    A receipt ties the verification to one commit, so a receipt for another
-    sha does not count and no receipt means not done. Without a resolvable
-    HEAD (a bare folder or a unit test) there is no sha a receipt could name,
-    so the experiment log and the activity log remain the fallback.
-    """
-    sha = _head_sha(paths.root)
-    if sha:
-        from . import receipts
 
-        return receipts.has_verification(paths, sha)
+def _newest_kept_subject(paths: Paths) -> Optional[str]:
+    """The experiment n of the newest kept run, or None when none was kept."""
+    log = Path(paths.runs) / "log.jsonl"
+    try:
+        if not log.is_file():
+            return None
+        subject: Optional[str] = None
+        for line in log.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict) and rec.get("outcome") == "keep" and rec.get("n"):
+                subject = str(rec["n"])
+        return subject
+    except Exception as exc:
+        log_exception("orchestration.done_gate._newest_kept_subject", exc)
+        return None
+
+
+def _legacy_ralph_pass(paths: Paths) -> bool:
+    """The pre-receipt rule: a refinement ran, from the log or the activity."""
     exp = paths.state / "experiments.jsonl"
     try:
         if exp.exists() and exp.stat().st_size > 0:
             return any(line.strip() for line in exp.read_text(encoding="utf-8").splitlines())
     except Exception as exc:
         log_exception("orchestration.done_gate.has_ralph_pass.exp", exc)
-    # Fallback: a ralph dispatch in the activity log.
     activity = paths.logs / "activity.jsonl"
     try:
         if activity.exists():
@@ -152,6 +176,29 @@ def has_ralph_pass(paths: Paths) -> bool:
     except Exception as exc:
         log_exception("orchestration.done_gate.has_ralph_pass.activity", exc)
     return False
+
+
+def has_ralph_pass(paths: Paths) -> bool:
+    """True when the newest kept run has a counting, passing receipt in HEAD.
+
+    No receipts file, or no kept run (every refinement was discarded), falls
+    back to the old rule. Otherwise the newest kept run needs a counting
+    receipt with verdict pass, none failed, and its sha is HEAD or an ancestor
+    of HEAD: a receipt for a commit outside HEAD's history does not count.
+    """
+    if not (Path(paths.runs) / "receipts.jsonl").is_file():
+        return _legacy_ralph_pass(paths)
+    subject = _newest_kept_subject(paths)
+    if subject is None:
+        return _legacy_ralph_pass(paths)
+    rs = _receipts.for_subject(paths, subject)
+    if not rs:
+        return False
+    if any(r.verdict == "fail" for r in rs):
+        return False
+    if not any(r.verdict == "pass" for r in rs):
+        return False
+    return any(_is_ancestor_or_head(paths.root, r.sha) for r in rs)
 
 
 def todo_markers(root: Path, *, max_files: int = 2000) -> List[str]:
