@@ -141,6 +141,13 @@ are ignored. A key left out behaves as written here.
 | `done_gate.require_ralph_pass` | `True` |
 | `done_gate.require_tests_green` | `True` |
 
+## checker
+
+| Key | Default |
+| --- | --- |
+| `checker.enabled` | `False` |
+| `checker.timeout` | `120` |
+
 ## noop_guard
 
 | Key | Default |

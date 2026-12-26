@@ -26,6 +26,7 @@ from ..git_ops import add_all, head_sha
 from ..git_ops import commit as git_commit
 from ..log import get_logger, log, log_exception
 from ..utils.activity_log import log_event
+from . import checker as _checker
 from . import receipts as _receipts
 from . import response_quality as _response_quality
 from .agent import AgentRunner
@@ -190,6 +191,9 @@ class AutoresearchLoop:
     def _robustness_cfg(self) -> Dict[str, Any]:
         return dict(self.runner.clk_cfg.get("robustness") or {})
 
+    def _checker_enabled(self) -> bool:
+        return bool((self.runner.clk_cfg.get("checker") or {}).get("enabled", False))
+
     # -- budget helpers --------------------------------------------------
 
     def _session_totals(self) -> tuple:
@@ -334,35 +338,74 @@ class AutoresearchLoop:
                 outcome = "discard"
                 reason = "receipt failed: critic"
 
+        # Slice 4: a separate checker writes a test for a kept result. Off by
+        # default. It runs in the experiment worktree before the commit; the
+        # producer's changes are staged first, so the checker's own edits are
+        # never committed with the result.
+        checker_verdict = None
+        checker_script = None
+        staged_for_checker = False
+        if (
+            not dry_run and outcome == "keep"
+            and eval_result is not None and eval_result.ok
+            and self._checker_enabled() and not self.budget.exhausted()
+        ):
+            staged_for_checker = add_all(commit_root)
+            chk = _checker.run_checker(
+                self.paths,
+                experiment.worktree if experiment is not None else None,
+                question, n,
+                runner=self.runner,
+                timeout=int((self.runner.clk_cfg.get("checker") or {}).get("timeout") or 120),
+            )
+            checker_verdict = chk.verdict
+            checker_script = chk.script_path
+            if checker_verdict == "fail":
+                outcome = "discard"
+                reason = "checker failed"
+
+        def _do_commit() -> bool:
+            return git_commit(
+                commit_root,
+                agent="autoresearch",
+                objective=question,
+                files_changed=analyst.files_written,
+                validation=f"critic ok={critic.response.ok}; score={value:.3f}; "
+                           f"eval={(eval_result.summary()[:200] if eval_result is not None else '')}",
+                next_step="select next question",
+                body_extra=finding_preview,
+            )
+
         committed = False
-        if not dry_run and eval_result is not None and eval_result.ok and model_verdict != "fail":
-            if add_all(commit_root):
-                committed = git_commit(
-                    commit_root,
-                    agent="autoresearch",
-                    objective=question,
-                    files_changed=analyst.files_written,
-                    validation=f"critic ok={critic.response.ok}; score={value:.3f}; "
-                               f"eval={eval_result.summary()[:200]}",
-                    next_step="select next question",
-                    body_extra=finding_preview,
-                )
+        if (
+            not dry_run and eval_result is not None and eval_result.ok
+            and model_verdict != "fail" and checker_verdict != "fail"
+        ):
+            if staged_for_checker:
+                committed = _do_commit()
+            elif add_all(commit_root):
+                committed = _do_commit()
 
         if not dry_run and outcome == "keep" and not committed:
             outcome = "discard"
             reason = "commit failed"
 
         if not dry_run and outcome == "keep" and committed:
-            # A kept result records who verified it: the gate command (strong)
-            # and, when the critic gave an explicit verdict, the model (weak).
+            # A kept result records who verified it: the gate command (strong),
+            # the critic when it gave an explicit verdict (weak), and the
+            # checker script (strong, with its path).
             sha = head_sha(commit_root)
             if sha:
                 _receipts.record_keep(
                     self.paths, n, sha,
                     producer="analyst", verifier="critic",
-                    gate_ok=bool(eval_result is not None and eval_result.ok),
+                    gate_ok=True,
                     model_verdict=model_verdict,
                 )
+                if checker_verdict == "pass" and checker_script:
+                    _receipts.record_checker(
+                        self.paths, n, sha, "analyst", checker_script,
+                    )
 
         if outcome == "discard":
             log_event(

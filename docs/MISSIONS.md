@@ -288,6 +288,20 @@ The done-gate's ralph pass looks for a counting, passing receipt for the newest
 kept run whose sha is HEAD or an ancestor of HEAD; with no receipts file, or
 no kept run, it falls back to the old experiment-log rule.
 
+### A separate checker writes a test
+
+With `checker.enabled` (default `false`), a keep also dispatches a separate
+checker agent. Its prompt holds only the requirement and where the result is,
+never the producer's text, reasoning or score. The checker writes one script,
+saved under `.clk/runs/checker/`, which runs through
+`orchestration/sandbox.py` in the experiment worktree with a timeout and the
+project policy applied, never in main's folder. The last non-empty output line
+must be exactly PASS or FAIL, and PASS needs exit 0. A FAIL blocks the keep
+before the commit and leaves a command receipt with verifier `checker` and the
+script path. A crash, a timeout or no verdict is insufficient: no receipt,
+never a pass and never a fail. The dispatch counts against the session budget;
+when the budget is gone the checker is skipped.
+
 ## Robustness loops
 
 CLK leans into the loop: every dispatch is wrapped in self-correcting

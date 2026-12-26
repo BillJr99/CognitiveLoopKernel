@@ -67,6 +67,7 @@ class Receipt:
     strength: str  # strong | weak
     verdict: str   # pass | fail
     time: str
+    script: str = ""  # checker script path, when a checker wrote one
 
     def to_dict(self) -> Dict[str, str]:
         return {
@@ -78,6 +79,7 @@ class Receipt:
             "strength": self.strength,
             "verdict": self.verdict,
             "time": self.time,
+            "script": self.script,
         }
 
     @classmethod
@@ -91,6 +93,7 @@ class Receipt:
             strength=str(data.get("strength", "")),
             verdict=str(data.get("verdict", "")),
             time=str(data.get("time", "")),
+            script=str(data.get("script", "")),
         )
 
 
@@ -148,6 +151,23 @@ def has_verification(paths: Paths, sha: str) -> bool:
     return any(r.verdict == "pass" for r in rs) and not any(
         r.verdict == "fail" for r in rs
     )
+
+
+def record_checker(
+    paths: Paths,
+    subject: str,
+    sha: str,
+    producer: str,
+    script: str,
+    when: Optional[str] = None,
+) -> Receipt:
+    """Record the command receipt for a passing checker script."""
+    receipt = Receipt(
+        subject, sha, producer, "checker", "command", "strong", "pass",
+        when or datetime.now().isoformat(timespec="seconds"), script=str(script),
+    )
+    record(paths, receipt)
+    return receipt
 
 
 def record_keep(

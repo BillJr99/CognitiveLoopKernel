@@ -1142,6 +1142,9 @@ def _run_regression_loop(
     exp_metrics: list = None,
     model_ok: bool = True,
     verifier_text: str = "Reviewed.\nSCORE: 0.9",
+    checker_enabled: bool = False,
+    checker_text: str = None,
+    runner_holder: dict = None,
     monkeypatch: pytest.MonkeyPatch,
 ):
     from types import SimpleNamespace
@@ -1170,10 +1173,12 @@ def _run_regression_loop(
     class Runner:
         def __init__(self) -> None:
             self.paths = paths
-            self.clk_cfg: dict = {}
+            self.clk_cfg: dict = {"checker": {"enabled": checker_enabled, "timeout": 30}}
             self.observer = None
+            self.prompts: list = []
 
         def run(self, agent, objective, **kwargs):
+            self.prompts.append((agent, objective))
             if agent == "ralph":
                 txt = "Question: improve app.txt."
             elif agent == writer:
@@ -1189,6 +1194,8 @@ def _run_regression_loop(
                     (d / "allowed-test-removals.json").write_text(
                         json.dumps(worktree_allowed), encoding="utf-8")
                 txt = "Updated app.txt."
+            elif agent == "checker":
+                txt = checker_text if checker_text is not None else "```python\nprint('PASS')\n```"
             else:
                 txt = verifier_text
             return SimpleNamespace(
@@ -1217,8 +1224,11 @@ def _run_regression_loop(
 
         monkeypatch.setattr(module, "score_main", _no_baseline)
         monkeypatch.setattr(module, "measure_main_gate", lambda *a, **k: main_signals)
+    runner = Runner()
+    if runner_holder is not None:
+        runner_holder["runner"] = runner
     loop = cls(
-        paths, Runner(), Evaluator(exp_results), max_iterations=max_iterations,
+        paths, runner, Evaluator(exp_results), max_iterations=max_iterations,
         margin=0.02, main_score=main_score,
         metric_cmd="python3 -c \"print(open('metric.txt').read())\"",
     )
@@ -1537,3 +1547,141 @@ def test_a_fail_blocks_before_any_commit_without_a_worktree(
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert after == before, "a blocked keep must not commit on main"
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_the_checker_prompt_holds_the_requirement_and_result_not_the_producer(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    holder: dict = {}
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "prompt", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], checker_enabled=True, runner_holder=holder,
+        monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    checker_prompts = [p for a, p in holder["runner"].prompts if a == "checker"]
+    assert len(checker_prompts) == 1
+    prompt = checker_prompts[0]
+    assert "improve app.txt" in prompt
+    assert str(paths.root / ".clk" / "worktrees") in prompt
+    # The producer's text, reasoning and score are not in the checker prompt.
+    assert "Updated app.txt." not in prompt
+    assert "0.9" not in prompt
+    assert "finding" not in prompt.lower()
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_passing_checker_writes_a_checker_receipt(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration import receipts
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "pass", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], checker_enabled=True,
+        checker_text="```python\nprint('PASS')\n```", monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    chk = [r for r in receipts.read(paths) if r.verifier == "checker"]
+    assert len(chk) == 1
+    assert chk[0].kind == "command" and chk[0].strength == "strong"
+    assert chk[0].verdict == "pass"
+    assert chk[0].script and Path(chk[0].script).is_file()
+    head = subprocess.run(
+        ["git", "-C", str(paths.root), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert chk[0].sha == head
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_failing_checker_blocks_before_the_commit(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration import receipts
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "fail", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], checker_enabled=True,
+        checker_text="```python\nprint('FAIL')\n```", monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "discard"
+    assert "checker failed" in outcomes[0].reason
+    assert receipts.read(paths) == []
+    branch_sha = subprocess.run(
+        ["git", "-C", str(paths.root), "rev-parse", "refs/heads/exp/001-iter-1"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    main_sha = subprocess.run(
+        ["git", "-C", str(paths.root), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert branch_sha == main_sha
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_checker_crash_is_insufficient_and_keeps(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration import receipts
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "crash", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], checker_enabled=True,
+        checker_text="```python\nimport sys\nsys.exit(1)\n```", monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    assert [r.kind for r in receipts.read(paths)] == ["command"]
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_the_checker_script_edits_are_not_committed(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    script = (
+        "```python\n"
+        "from pathlib import Path\n"
+        "Path('app.txt').write_text('checker was here\\n')\n"
+        "print('PASS')\n"
+        "```"
+    )
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "edit", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], checker_enabled=True, checker_text=script,
+        monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    committed = subprocess.run(
+        ["git", "-C", str(paths.root), "show", "HEAD:app.txt"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert committed == "improved\n"
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_the_checker_is_off_by_default(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    holder: dict = {}
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "off", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], runner_holder=holder, monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    assert all(agent != "checker" for agent, _ in holder["runner"].prompts)

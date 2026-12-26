@@ -31,6 +31,7 @@ from ..git_ops import add_all, has_changes, head_sha
 from ..git_ops import commit as git_commit
 from ..log import get_logger, log, log_exception
 from ..utils.activity_log import log_event
+from . import checker as _checker
 from . import receipts as _receipts
 from . import response_quality as _response_quality
 from .agent import AgentRunner
@@ -265,6 +266,9 @@ class RalphLoop:
 
     def _robustness_cfg(self) -> Dict[str, Any]:
         return dict(self.runner.clk_cfg.get("robustness") or {})
+
+    def _checker_enabled(self) -> bool:
+        return bool((self.runner.clk_cfg.get("checker") or {}).get("enabled", False))
 
     def _plateau_window(self) -> int:
         try:
@@ -539,19 +543,50 @@ class RalphLoop:
                 outcome = "discard"
                 reason = "receipt failed: qa"
 
+        # Slice 4: a separate checker writes a test for a kept result. Off by
+        # default. It runs in the experiment worktree before the commit; the
+        # producer's changes are staged first, so the checker's own edits are
+        # never committed with the result.
+        checker_verdict = None
+        checker_script = None
+        staged_for_checker = False
+        if (
+            not dry_run and outcome == "keep"
+            and eval_result.ok and engineer.response.ok and has_changes(commit_root)
+            and self._checker_enabled() and not self.budget.exhausted()
+        ):
+            staged_for_checker = add_all(commit_root)
+            chk = _checker.run_checker(
+                self.paths,
+                experiment.worktree if experiment is not None else None,
+                eng_obj_text, n,
+                runner=self.runner,
+                timeout=int((self.runner.clk_cfg.get("checker") or {}).get("timeout") or 120),
+            )
+            checker_verdict = chk.verdict
+            checker_script = chk.script_path
+            if checker_verdict == "fail":
+                outcome = "discard"
+                reason = "checker failed"
+
+        def _do_commit() -> bool:
+            return git_commit(
+                commit_root,
+                agent="ralph",
+                objective=eng_obj_text,
+                files_changed=engineer.files_written,
+                validation=eval_result.summary(),
+                next_step="select next improvement",
+                body_extra=f"iteration {idx}; qa ok={qa.response.ok}; score={value:.3f}",
+            )
+
         committed = False
-        if not dry_run and model_verdict != "fail":
+        if not dry_run and model_verdict != "fail" and checker_verdict != "fail":
             if eval_result.ok and engineer.response.ok and has_changes(commit_root):
-                if add_all(commit_root):
-                    committed = git_commit(
-                        commit_root,
-                        agent="ralph",
-                        objective=eng_obj_text,
-                        files_changed=engineer.files_written,
-                        validation=eval_result.summary(),
-                        next_step="select next improvement",
-                        body_extra=f"iteration {idx}; qa ok={qa.response.ok}; score={value:.3f}",
-                    )
+                if staged_for_checker:
+                    committed = _do_commit()
+                elif add_all(commit_root):
+                    committed = _do_commit()
             elif not eval_result.ok:
                 # No hard reset: run() records a discard and the branch is kept.
                 log(f"ralph #{idx}: discarded ({reason}); branch kept", level="WARN")
@@ -561,8 +596,9 @@ class RalphLoop:
             reason = "commit failed"
 
         if not dry_run and outcome == "keep" and committed:
-            # A kept result records who verified it: the gate command (strong)
-            # and, when qa gave an explicit verdict, the model (weak).
+            # A kept result records who verified it: the gate command (strong),
+            # qa when it gave an explicit verdict (weak), and the checker
+            # script (strong, with its path).
             sha = head_sha(commit_root)
             if sha:
                 _receipts.record_keep(
@@ -571,6 +607,10 @@ class RalphLoop:
                     gate_ok=bool(eval_result.ok),
                     model_verdict=model_verdict,
                 )
+                if checker_verdict == "pass" and checker_script:
+                    _receipts.record_checker(
+                        self.paths, n, sha, "engineer", checker_script,
+                    )
 
         self.experiments.log_run(
             n,

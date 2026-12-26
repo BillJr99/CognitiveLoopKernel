@@ -361,6 +361,13 @@ DEFAULT_CLK_CONFIG: Dict[str, Any] = {
         "forbid_todo_markers": False,
         "max_finish_attempts": 5,
     },
+    # Slice 4 — a separate checker writes a test for a kept result. Off by
+    # default: it costs a model call per keep. When on, a FAIL blocks the keep
+    # before the commit and a pass leaves a command receipt with the script.
+    "checker": {
+        "enabled": False,
+        "timeout": 120,
+    },
     # FM1 — no-op guard. A producing stage that changed no files is
     # re-dispatched with an escalating repair preamble.
     "noop_guard": {

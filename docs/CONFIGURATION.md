@@ -60,6 +60,7 @@ quality. Use this table to pick a regime:
 | `robustness.plateau_window`            | How many no-improvement Ralph/autoresearch iterations before escalation  | 3 (default)                |
 | `robustness.plateau_action`            | `off` disables adaptive loop termination entirely                        | `escalate_then_reframe`    |
 | `gauntlet.enabled` / `gauntlet.preset` | `false` → ×1; `true` → ~×2 extra dispatches on a clean pass (critique + verification), up to ~×(2·rounds + 2) when the critic keeps asking for revisions. Rounds: `quick`=1, `standard`=3, `rigorous`=5 | `true`, `standard` (default) |
+| `checker.enabled`                  | `false` → ×1; `true` → one extra checker dispatch per kept result          | `false` (default) |
 
 Cost-minimal regime (closest to legacy CLK behavior, no extra tokens):
 
@@ -137,6 +138,23 @@ clk run --gauntlet-max-dispatches 100  # tighter session budget (0 = unlimited)
 `/gauntlet quick|standard|rigorous` (TUI) and `/clk-gauntlet <preset>`
 (Pi) change the intensity mid-session; `kickoff.sh --setup` asks about both
 when you run the wizard.
+## Checker (separate test writer)
+
+`checker.enabled` (default `false`) adds a separate agent that writes one
+test script for a kept result. It costs a model call per keep, so it is off
+unless you turn it on.
+
+| Knob              | Meaning                                                       | Default |
+|-------------------|---------------------------------------------------------------|--------|
+| `checker.enabled` | Dispatch a separate checker for each keep.                    | `false` |
+| `checker.timeout` | Seconds the checker script may run before it is insufficient. | `120`   |
+
+The checker sees only the requirement and where the result is, never the
+producer's text, reasoning or score. Its script runs through
+`orchestration/sandbox.py` in the experiment worktree, with the project policy
+applied; a FAIL blocks the keep before the commit. A crash, a timeout or no
+explicit PASS or FAIL is insufficient and leaves no receipt.
+
 ## Crew dispatch profiles
 
 Each crew task runs through a named profile: which provider and model, which

@@ -16,8 +16,11 @@ Idea from firstmate/gnhf (MIT, Kun Chen).
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Tuple
 
@@ -68,6 +71,58 @@ def docker_available(
 
 class SandboxRefused(Exception):
     """An overnight run was refused outside the container."""
+
+
+@dataclass
+class SandboxedRun:
+    """One sandboxed script run.
+
+    ``insufficient`` means the script did not run or gave no usable verdict:
+    no policy, no script, no worktree, a denied or asking command, a timeout
+    or a crash. It is never a pass and never a fail.
+    """
+
+    returncode: Optional[int]
+    output: str
+    insufficient: bool
+    reason: str = ""
+
+
+def run_sandboxed(
+    script: Path,
+    worktree: Path,
+    *,
+    timeout: int = 120,
+    policy: Any = None,
+) -> SandboxedRun:
+    """Run [script] in [worktree] through the policy, with a timeout.
+
+    The script never runs in main's folder. A missing sandbox (no policy, a
+    missing script, a missing worktree, a denied or asking command, a timeout
+    or a crash) is insufficient: it is never run unsandboxed.
+    """
+    script = Path(script)
+    worktree = Path(worktree)
+    if policy is None:
+        return SandboxedRun(None, "", True, "no policy")
+    if not script.is_file():
+        return SandboxedRun(None, "", True, "no script")
+    if not worktree.is_dir():
+        return SandboxedRun(None, "", True, "no worktree")
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+    verdict = policy.check(action="shell", target=cmd)
+    if not verdict.allowed:
+        return SandboxedRun(None, "", True, verdict.reason or "policy refused")
+    try:
+        r = subprocess.run(
+            cmd, shell=True, cwd=str(worktree), capture_output=True,
+            text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return SandboxedRun(None, "", True, "timeout")
+    except Exception as exc:
+        return SandboxedRun(None, "", True, str(exc))
+    return SandboxedRun(r.returncode, (r.stdout or "") + (r.stderr or ""), False, "")
 
 
 def in_container(

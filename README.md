@@ -245,6 +245,14 @@ verdict leaves no model receipt, so an outage does not throw away a good result.
 equals the verifier does not count, a FAIL blocks a keep, passes do not outvote, and a
 receipt for a commit outside HEAD's history does not count.
 
+A kept result can also be checked by a separate agent that writes one test script. This is
+off by default (`checker.enabled` in `clk.config.json`), because it costs a model call per
+keep. When on, the checker sees only the requirement and where the result is, never the
+producer's text, reasoning or score. Its script runs through `orchestration/sandbox.py` in
+the experiment worktree, with a timeout and the project policy applied. A FAIL blocks the
+keep before the commit; a crash, a timeout or no explicit PASS or FAIL is insufficient, so
+it leaves no receipt and never blocks.
+
 ## Budgets
 
 Budget caps are on by default: dollars, iterations, hours and tokens. A hard stop halts the
