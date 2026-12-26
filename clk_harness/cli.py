@@ -209,6 +209,15 @@ def _setup_local_venv(paths: Paths) -> bool:
         return False
 
 
+def _make_runner(paths: Paths) -> AgentRunner:
+    return AgentRunner(
+        paths=paths,
+        agents_cfg=load_agents_config(paths),
+        providers_cfg=load_providers_config(paths),
+        clk_cfg=load_clk_config(paths),
+    )
+
+
 def _make_evaluator(paths: Paths) -> Evaluator:
     cfg = load_clk_config(paths)
     checks = cfg.get("validation_checks") or []
@@ -225,6 +234,128 @@ def _make_evaluator(paths: Paths) -> Evaluator:
         auto_derive=auto_derive,
         derived_command=derived_command,
     )
+
+
+def cmd_prompts(args: argparse.Namespace) -> int:
+    """Queue prompts into the orchestrator and show the run order."""
+    from .orchestrator import Orchestrator
+
+    paths = project_paths()
+    orch = Orchestrator(paths, separate=bool(getattr(args, "separate", False)))
+    action = getattr(args, "prompt_action", None)
+
+    if action == "add":
+        item = orch.add_prompt(
+            args.text,
+            priority=getattr(args, "priority", 50),
+            files=getattr(args, "files", None) or [],
+            acceptance=getattr(args, "acceptance", None) or [],
+        )
+        print(f"queued {item['id']}: {args.text}")
+        return 0
+    if action == "drop":
+        orch.drop_prompt(args.id)
+        print(f"dropped {args.id}")
+        return 0
+    if action == "priority":
+        orch.set_priority(args.id, args.priority)
+        print(f"{args.id} priority {args.priority}")
+        return 0
+    if action == "order":
+        for index, goal in enumerate(orch.schedule(), start=1):
+            files = ", ".join(goal["files"]) or "-"
+            print(f"{index}. {goal['id']} [{files}]")
+        return 0
+    for item in orch.prompts():
+        print(f"{item['id']} p{item['priority']} {item['folder']} :: {item['prompt']}")
+    return 0
+
+
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    """Print docs/HOW-IT-WORKS.md, the page that explains the system."""
+    from pathlib import Path as _Path
+
+    target = _Path(__file__).resolve().parent.parent / "docs" / "HOW-IT-WORKS.md"
+    if not target.exists():
+        print(f"HOW-IT-WORKS.md not found at {target}", file=sys.stderr)
+        return 1
+    sys.stdout.write(target.read_text(encoding="utf-8"))
+    return 0
+
+
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    """Kanban board: list, show, new, move, note, wait, block and close."""
+    from . import board as board_mod
+
+    paths = project_paths()
+    board = board_mod.Board(paths)
+    action = getattr(args, "board_action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "list":
+        if as_json:
+            print(board.to_json())
+        else:
+            board.print_view()
+        return 0
+    if as_json:
+        print(board.to_json())
+        return 0
+    if action == "show":
+        card = board.show(args.id)
+        for key in ("id", "title", "goal", "status", "owner", "provider", "depends_on"):
+            print(f"{key}: {card.get(key)}")
+        for entry in card.get("notes") or []:
+            print(f"note {entry['at']}: {entry['text']}")
+        return 0
+    if action == "new":
+        goal = getattr(args, "goal", None)
+        if goal:
+            board.new_goal(goal, getattr(args, "title", None) or goal)
+        board.new(args.id, args.title, goal=goal)
+        print(f"created {args.id}")
+        return 0
+    if action == "move":
+        board.move(
+            args.id,
+            args.to,
+            owner=getattr(args, "owner", None),
+            provider=getattr(args, "provider", None),
+            reason=getattr(args, "reason", "") or "",
+            on=getattr(args, "on", None),
+            force=getattr(args, "force", False),
+        )
+        print(f"{args.id} -> {args.to}")
+        return 0
+    if action == "note":
+        board.note(args.id, args.text)
+        print(f"noted on {args.id}")
+        return 0
+    if action == "wait":
+        board.wait(args.id, args.on)
+        print(f"{args.id} waits on {','.join(args.on)}")
+        return 0
+    if action == "block":
+        board.block(args.id, args.reason)
+        print(f"{args.id} blocked")
+        return 0
+    if action == "close":
+        board.close(
+            args.id,
+            sha=getattr(args, "sha", None),
+            gate=getattr(args, "gate", None),
+            reviewer=getattr(args, "reviewer", None),
+        )
+        print(f"{args.id} done")
+        return 0
+    print(f"unknown board action: {action}", file=sys.stderr)
+    return 2
+
+
 
 
 # ---------------------------------------------------------------------------
