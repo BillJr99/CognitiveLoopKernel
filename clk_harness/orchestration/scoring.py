@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
 from ..config import Paths
+from ..utils.logging_utils import log_exception
 
 #: Default keep threshold over main: keep only on >= 0.02 improvement.
 MARGIN = 0.02
@@ -33,6 +35,15 @@ WEIGHT_RUBRIC = 0.2
 _SCORE_RE = re.compile(
     r"^[ \t]*SCORE\s*:\s*([0-9]*\.?[0-9]+)", re.IGNORECASE | re.MULTILINE
 )
+
+
+@dataclass
+class Signals:
+    """Signals (gate, metric, rubric) for a run, used for fair comparison."""
+    gate_ok: Optional[bool] = None     # None = not measured
+    gate_weak: bool = False            # True if gate EvalResult.weak
+    metric: Optional[float] = None      # None = not measured
+    rubric: Optional[float] = None      # None = not measured
 
 
 @contextmanager
@@ -104,6 +115,172 @@ def decide(score: float, main_score: float, margin: float = MARGIN) -> str:
     """Return ``"keep"`` when ``score`` beats ``main_score`` by ``margin``."""
     return "keep" if float(score) - float(main_score) >= margin else "discard"
 
+def compare_signals(
+    exp_gate_ok: Optional[bool], exp_gate_weak: bool,
+    main_gate_ok: Optional[bool], main_gate_weak: bool,
+    exp_metric: Optional[float], main_metric: Optional[float],
+    exp_rubric: Optional[float], main_rubric: Optional[float],
+    margin: float = MARGIN,
+) -> tuple:
+    """Compare experiment signals against main signals on the same basis.
+
+    Returns (outcome, reason) where outcome is "keep" or "discard".
+    Only signals measured on BOTH sides take part in the comparison;
+    a signal missing on either side is left out on both.
+    """
+    # A red experiment is discarded first, before any other rule.
+    if exp_gate_ok is False:
+        return "discard", "experiment gate red"
+
+    # Greenfield: main gate weak or red, experiment gate real and green = keep.
+    if (main_gate_ok is False or main_gate_weak) and exp_gate_ok is True and not exp_gate_weak:
+        return "keep", "greenfield: main gate weak or red, experiment gate green"
+
+    # An overnight success with only the gate measured: both green and nothing
+    # measured against it, so it commits (round 1 M3).
+    if (
+        exp_gate_ok is True and main_gate_ok is True
+        and not exp_gate_weak and not main_gate_weak
+        and exp_metric is None and main_metric is None
+        and exp_rubric is None and main_rubric is None
+    ):
+        return "keep", "both gates green; no metric or rubric measured"
+
+    # Weak against weak: decided by metric/rubric only (no gate weight).
+    both_weak = exp_gate_weak and main_gate_weak
+
+    # Use only signals measured on both sides.
+    exp_total = 0.0
+    main_total = 0.0
+    signals_used = []
+
+    if not both_weak and exp_gate_ok is not None and main_gate_ok is not None:
+        exp_total += WEIGHT_GATE * (1.0 if exp_gate_ok else 0.0)
+        main_total += WEIGHT_GATE * (1.0 if main_gate_ok else 0.0)
+        signals_used.append("gate")
+
+    if exp_metric is not None and main_metric is not None:
+        exp_total += WEIGHT_METRIC * _clamp(exp_metric)
+        main_total += WEIGHT_METRIC * _clamp(main_metric)
+        signals_used.append("metric")
+
+    if exp_rubric is not None and main_rubric is not None:
+        exp_total += WEIGHT_RUBRIC * _clamp(exp_rubric)
+        main_total += WEIGHT_RUBRIC * _clamp(main_rubric)
+        signals_used.append("rubric")
+
+    # No signal measured on both sides and gates equal: discard.
+    if not signals_used:
+        return "discard", "no comparable signal"
+
+    reason = f"score {exp_total:.3f} vs main {main_total:.3f} (margin {margin:.3f}, signals: {', '.join(signals_used)})"
+    if exp_total - main_total >= margin:
+        return "keep", reason
+    return "discard", reason
+
+
+def _baseline_worktree(root: Path):
+    """A throwaway worktree of main to score the baseline in, or None."""
+    import subprocess
+    import tempfile
+
+    wt: Optional[Path] = None
+    try:
+        wt_dir = root / ".clk" / "worktrees"
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        wt = Path(tempfile.mkdtemp(prefix="baseline-", dir=str(wt_dir)))
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), "HEAD"],
+            cwd=str(root), check=True, capture_output=True, text=True,
+        )
+        return wt
+    except Exception as exc:
+        log_exception("orchestration.scoring.score_main.worktree", exc)
+        if wt is not None:
+            try:
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(wt)],
+                    cwd=str(root), capture_output=True,
+                )
+            except Exception:
+                pass
+        return None
+
+
+def _measure_main(
+    runner: Any,
+    evaluator: Any,
+    role: str,
+    root: Path,
+    metric_cmd: Optional[str],
+) -> Signals:
+    """One baseline measurement: the gate, the metric, then the rubric."""
+    main_gate = evaluator.run()
+    main_metric = run_metric(root, metric_cmd) if metric_cmd and main_gate.ok else None
+    main_rubric = None
+    r1 = runner.run(
+        role,
+        "Score the current state of the project against the rubric.",
+        extra={"loop": "baseline", "baseline": True},
+        dry_run=False,
+    )
+    main_rubric = parse_score(r1.response.text or "")
+    if main_rubric is None:
+        # Ask once more, then the rubric is unmeasured.
+        r2 = runner.run(
+            role,
+            "Score the current state of the project against the rubric. Reply with SCORE: <0..1>.",
+            extra={"loop": "baseline", "baseline": True, "retry": True},
+            dry_run=False,
+        )
+        main_rubric = parse_score(r2.response.text or "")
+    return Signals(
+        gate_ok=bool(main_gate.ok),
+        gate_weak=bool(getattr(main_gate, "weak", False)),
+        metric=main_metric,
+        rubric=main_rubric,
+    )
+
+
+def score_main(
+    runner: Any,
+    evaluator: Any,
+    role: str,
+    root: Path,
+    metric_cmd: Optional[str],
+    dry_run: bool = False,
+) -> Signals:
+    """Score main with the same signals as an experiment, at loop start.
+
+    The rubric comes from [role], the same agent role that scores each
+    experiment's rubric (critic in autoresearch, qa in ralph). One dispatch,
+    charged to the budget by the caller. A dry run measures nothing and
+    dispatches nothing.
+
+    The baseline runs in its own worktree, as an experiment does, so a gate
+    or a provider that writes files leaves the main tree as it was (round 2
+    H5).
+    """
+    if dry_run:
+        return Signals()
+    root = Path(root)
+    wt = _baseline_worktree(root)
+    try:
+        if wt is None:
+            return _measure_main(runner, evaluator, role, root, metric_cmd)
+        with bind_worktree(runner, evaluator, wt):
+            return _measure_main(runner, evaluator, role, wt, metric_cmd)
+    finally:
+        if wt is not None:
+            import subprocess
+
+            try:
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(wt)],
+                    cwd=str(root), capture_output=True,
+                )
+            except Exception:
+                pass
 
 def parse_score(text: str) -> Optional[float]:
     """Read a critic's ``SCORE: <0..1>`` line, or ``None`` when absent."""

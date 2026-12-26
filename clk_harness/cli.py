@@ -73,7 +73,7 @@ from .orchestration import (
     remove_role,
     render_roster_summary,
 )
-from .orchestration.scoring import MARGIN, metric_command, run_metric, score
+from .orchestration.scoring import MARGIN
 from .providers import available_providers
 from .templates import PROMPTS, WORKFLOWS
 
@@ -208,21 +208,6 @@ def _setup_local_venv(paths: Paths) -> bool:
         log_exception("cli._setup_local_venv", exc)
         return False
 
-
-def _score_main_branch(
-    runner, evaluator, metric_cmd, root: Path,
-) -> float:
-    """Score main with the gate and the project's metric, when one is configured."""
-    resolved = metric_cmd if metric_cmd is not None else metric_command(root)
-    """Score main through the same gate and metric as an experiment.
-
-    The rubric is scored by the critic on a branch, so main gets no rubric
-    term; the comparison stays apples to apples because a run's rubric weight
-    only ever adds to its own score.
-    """
-    result = evaluator.run()
-    metric_value = run_metric(root, resolved) if resolved and result.ok else None
-    return score(result, metric_value, None)
 
 def _make_runner(paths: Paths) -> AgentRunner:
     return AgentRunner(
@@ -1000,14 +985,14 @@ def cmd_loop(args: argparse.Namespace) -> int:
     margin = MARGIN if margin_value is None else margin_value
     # A dry run never touches the gate or the metric command, so it cannot
     # score a baseline either.
+    # An explicit --main-score decides by number alone; a dry run measures
+    # nothing. Otherwise the loop scores main itself at start.
     if getattr(args, "main_score", None) is not None:
         main_score = float(args.main_score)
     elif args.dry_run:
         main_score = 0.0
     else:
-        main_score = _score_main_branch(
-            runner, evaluator, getattr(args, "metric_command", None), paths.root
-        )
+        main_score = None
 
     if args.mode == "ralph":
         loop = RalphLoop(

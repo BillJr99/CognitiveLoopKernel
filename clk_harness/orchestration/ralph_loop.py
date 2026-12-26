@@ -34,7 +34,18 @@ from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import Evaluator
-from .scoring import MARGIN, bind_worktree, decide, metric_command, parse_score, run_metric, score
+from .scoring import (
+    MARGIN,
+    Signals,
+    bind_worktree,
+    compare_signals,
+    decide,
+    metric_command,
+    parse_score,
+    run_metric,
+    score,
+    score_main,
+)
 
 logger = get_logger(__name__)
 
@@ -54,6 +65,7 @@ class IterationOutcome:
     main_score: float = 0.0
     reason: str = ""
     branch: Optional[str] = None
+    signals: Optional["Signals"] = None
 
 
 class RalphLoop:
@@ -71,7 +83,7 @@ class RalphLoop:
         margin: float = MARGIN,
         metric_cmd: Optional[str] = None,
         objective: str = "",
-        main_score: float = 0.0,
+        main_score: Optional[float] = None,
     ) -> None:
         self.paths = paths
         self.runner = runner
@@ -120,6 +132,19 @@ class RalphLoop:
         plateau_streak = 0
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective
+        # Score main once at loop start when the caller passed no main score.
+        # No baseline dispatch when the budget is already exhausted (M1).
+        if self.main_score is None and not dry_run and not self.budget.exhausted():
+            before = self._session_totals()
+            self.main_signals = score_main(
+                self.runner, self.evaluator, "qa",
+                self.paths.root, self.metric_cmd, dry_run=dry_run,
+            )
+            self._charge_budget(before)
+        else:
+            # An explicit main_score decides by number alone (H2); a dry run
+            # measures nothing.
+            self.main_signals = Signals()
         for i in range(1, self.max_iterations + 1):
             reason = self.budget.exhausted()
             if reason:
@@ -143,16 +168,30 @@ class RalphLoop:
             self._charge_budget(before)
             self._record(outcome)
             if active is not None:
-                decided = (
-                    "keep"
-                    if outcome.committed and decide(outcome.score, self.main_score, self.margin) == "keep"
-                    else "discard"
-                )
+                if self.main_score is not None:
+                    # Explicit main_score decides by numeric comparison.
+                    decided = "keep" if decide(outcome.score, self.main_score, self.margin) == "keep" else "discard"
+                    if decided == "keep" and not outcome.committed:
+                        decided = "discard"
+                else:
+                    exp_signals = outcome.signals or Signals()
+                    main_signals = getattr(self, "main_signals", None) or Signals()
+                    decided, cmp_reason = compare_signals(
+                        exp_signals.gate_ok, exp_signals.gate_weak,
+                        main_signals.gate_ok, main_signals.gate_weak,
+                        exp_signals.metric, main_signals.metric,
+                        exp_signals.rubric, main_signals.rubric,
+                        self.margin,
+                    )
+                    if decided == "keep" and not outcome.committed:
+                        decided = "discard"
                 try:
                     if decided == "keep":
                         api.keep(active.n, outcome.score, outcome.reason)
-                        # main now holds this line, so later comparisons use it.
-                        self.main_score = max(self.main_score, outcome.score)
+                        # main takes the kept experiment's signals, not only its number.
+                        if self.main_score is None and outcome.signals is not None:
+                            self.main_signals = outcome.signals
+                        self.main_score = max(self.main_score or 0.0, outcome.score)
                     else:
                         api.discard(active.n, outcome.score, outcome.reason)
                 except Exception as exc:
@@ -440,12 +479,23 @@ class RalphLoop:
         )
         rubric_score = parse_score(qa.response.text or "")
         value = score(eval_result, metric_value, rubric_score)
-        outcome = decide(value, self.main_score, self.margin)
-        reason = (
-            "gate failed" if not eval_result.ok
-            else f"score {value:.3f} vs main {self.main_score:.3f} "
-                 f"(margin {self.margin:.3f})"
+        # Fair comparison: only signals measured on both sides take part.
+        exp_signals = Signals(
+            gate_ok=bool(eval_result.ok),
+            gate_weak=bool(getattr(eval_result, "weak", False)),
+            metric=metric_value,
+            rubric=rubric_score,
         )
+        main_signals = getattr(self, "main_signals", None) or Signals()
+        outcome, reason = compare_signals(
+            exp_signals.gate_ok, exp_signals.gate_weak,
+            main_signals.gate_ok, main_signals.gate_weak,
+            exp_signals.metric, main_signals.metric,
+            exp_signals.rubric, main_signals.rubric,
+            self.margin,
+        )
+        if not eval_result.ok:
+            reason = "gate failed"
 
         # Work lands on the experiment's own branch, so a discard leaves it for
         # reference and a keep merges exactly that line into main.
@@ -477,7 +527,7 @@ class RalphLoop:
             n,
             idea=eng_obj_text,
             score=value,
-            main_score=self.main_score,
+            main_score=self.main_score or 0.0,
             outcome=outcome,
             reason=reason,
         )
@@ -493,7 +543,8 @@ class RalphLoop:
             sha_before=before,
             sha_after=head_sha(commit_root),
             score=value,
-            main_score=self.main_score,
+            main_score=self.main_score or 0.0,
+            signals=exp_signals,
             reason=reason,
             branch=(experiment.branch if experiment is not None else None),
         )
@@ -504,8 +555,17 @@ class RalphLoop:
     def _record(self, outcome: IterationOutcome) -> None:
         try:
             self.paths.state.mkdir(parents=True, exist_ok=True)
+            record = dict(outcome.__dict__)
+            # Signals is a dataclass; convert to a plain dict so json can write it.
+            if isinstance(record.get("signals"), Signals):
+                record["signals"] = {
+                    "gate_ok": record["signals"].gate_ok,
+                    "gate_weak": record["signals"].gate_weak,
+                    "metric": record["signals"].metric,
+                    "rubric": record["signals"].rubric,
+                }
             with (self.paths.state / "experiments.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(outcome.__dict__) + "\n")
+                fh.write(json.dumps(record) + "\n")
             # Write PROGRESS.md to the project root so agents can read and
             # append to it (agents cannot write .clk/state/ via ACTIONs).
             progress = self.paths.root / "PROGRESS.md"

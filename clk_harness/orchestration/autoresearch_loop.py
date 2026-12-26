@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..budget import Budget, BudgetError, load_budget
@@ -30,7 +29,18 @@ from ..utils.activity_log import log_event
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import EvalResult, Evaluator
-from .scoring import MARGIN, bind_worktree, decide, metric_command, parse_score, run_metric, score
+from .scoring import (
+    MARGIN,
+    Signals,
+    bind_worktree,
+    compare_signals,
+    decide,
+    metric_command,
+    parse_score,
+    run_metric,
+    score,
+    score_main,
+)
 
 logger = get_logger(__name__)
 
@@ -47,6 +57,7 @@ class Experiment:
     main_score: float = 0.0
     reason: str = ""
     branch: Optional[str] = None
+    signals: Optional["Signals"] = None
 
 
 class AutoresearchLoop:
@@ -60,7 +71,7 @@ class AutoresearchLoop:
         margin: float = MARGIN,
         metric_cmd: Optional[str] = None,
         objective: str = "",
-        main_score: float = 0.0,
+        main_score: Optional[float] = None,
     ) -> None:
         self.paths = paths
         self.runner = runner
@@ -90,6 +101,19 @@ class AutoresearchLoop:
         out: List[Experiment] = []
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective
+        # Score main once at loop start when the caller passed no main score.
+        # No baseline dispatch when the budget is already exhausted (M1).
+        if self.main_score is None and not dry_run and not self.budget.exhausted():
+            before = self._session_totals()
+            self.main_signals = score_main(
+                self.runner, self.evaluator, "critic",
+                self.paths.root, self.metric_cmd, dry_run=dry_run,
+            )
+            self._charge_budget(before)
+        else:
+            # An explicit main_score decides by number alone (H2); a dry run
+            # measures nothing.
+            self.main_signals = Signals()
         for i in range(1, self.max_iterations + 1):
             reason = self.budget.exhausted()
             if reason:
@@ -106,22 +130,39 @@ class AutoresearchLoop:
             if active is not None:
                 # Every real experiment is decided, committed or not: a failed gate
                 # still records a discard with its branch kept for reference.
-                outcome = (
-                    "keep"
-                    if exp.committed and decide(exp.score, self.main_score, self.margin) == "keep"
-                    else "discard"
-                )
-                if outcome == "keep":
-                    try:
+                if self.main_score is not None:
+                    # Explicit main_score decides outcome by numeric comparison.
+                    outcome = "keep" if decide(exp.score, self.main_score, self.margin) == "keep" else "discard"
+                    if outcome == "keep" and not exp.committed:
+                        outcome = "discard"
+                    if outcome == "keep":
                         api.keep(active.n, exp.score, exp.reason)
+                        # Main takes the kept experiment's score for the next iteration.
                         self.main_score = max(self.main_score, exp.score)
-                    except Exception as exc:
-                        log_exception("autoresearch.keep", exc)
-                else:
-                    try:
+                    else:
                         api.discard(active.n, exp.score, exp.reason)
-                    except Exception as exc:
-                        log_exception("autoresearch.discard", exc)
+                else:
+                    exp_signals = exp.signals or Signals()
+                    main_signals = getattr(self, "main_signals", None) or Signals()
+                    outcome, cmp_reason = compare_signals(
+                        exp_signals.gate_ok, exp_signals.gate_weak,
+                        main_signals.gate_ok, main_signals.gate_weak,
+                        exp_signals.metric, main_signals.metric,
+                        exp_signals.rubric, main_signals.rubric,
+                        self.margin,
+                    )
+                    if outcome == "keep" and not exp.committed:
+                        outcome = "discard"
+                    if outcome == "keep":
+                        try:
+                            api.keep(active.n, exp.score, exp.reason)
+                            # Main takes the kept experiment's signals, not only its number.
+                            self.main_signals = exp_signals
+                            self.main_score = max(self.main_score or 0.0, exp.score)
+                        except Exception as exc:
+                            log_exception("autoresearch.keep", exc)
+                    else:
+                        api.discard(active.n, exp.score, exp.reason)
             if (self.paths.state / "done.md").exists():
                 break
         return out
@@ -161,48 +202,51 @@ class AutoresearchLoop:
     ) -> Experiment:
         started = datetime.now().isoformat(timespec="seconds")
         min_chars = int(self._robustness_cfg().get("min_response_chars") or 40)
-        self._observer_log(f"autoresearch #{idx} :: survey :: dispatching ralph")
-        survey = self.runner.run(
-            "ralph",
-            f"Autoresearch step #{idx}: survey state and propose next experiment.",
-            extra={"iteration": idx, "loop": "autoresearch"},
-            dry_run=dry_run,
-        )
-        survey_quality = _response_quality.score(survey.response.text, min_chars=min_chars)
-        if not survey_quality.ok and not survey_quality.recoverable:
-            log_event(
-                self.paths,
-                "autoresearch_step_skipped_low_quality",
-                agent="ralph",
-                iteration=idx,
-                survey_quality=survey_quality.summary(),
-                flags=list(survey_quality.flags),
-            )
-            log(
-                f"autoresearch #{idx}: skipping — survey returned no usable text",
-                level="WARN",
-            )
-            finished = datetime.now().isoformat(timespec="seconds")
-            return Experiment(
-                index=idx,
-                started_at=started,
-                finished_at=finished,
-                question="(survey produced no question; step skipped)",
-                finding="",
-                committed=False,
-            )
-        question_lines = (survey.response.text or "").strip().splitlines()
-        question = next(
-            (ln for ln in question_lines if ln.strip().startswith(("Q:", "Question:", "Hypothesis:"))),
-            f"Open question #{idx}",
-        )
 
         # Everything the score depends on must run and be measured in the
-        # experiment's own worktree, not main.
+        # experiment's own worktree, not main: the survey too, so the shell
+        # stubs and any state it writes land on the experiment's tree and the
+        # main tree stays as it was (round 2 H5).
         measure_root = experiment.worktree if experiment is not None else self.paths.root
         wt_override = experiment.worktree if experiment is not None else None
         eval_result: Optional[Any] = None
         with bind_worktree(self.runner, self.evaluator, wt_override):
+            self._observer_log(f"autoresearch #{idx} :: survey :: dispatching ralph")
+            survey = self.runner.run(
+                "ralph",
+                f"Autoresearch step #{idx}: survey state and propose next experiment.",
+                extra={"iteration": idx, "loop": "autoresearch"},
+                dry_run=dry_run,
+            )
+            survey_quality = _response_quality.score(survey.response.text, min_chars=min_chars)
+            if not survey_quality.ok and not survey_quality.recoverable:
+                log_event(
+                    self.paths,
+                    "autoresearch_step_skipped_low_quality",
+                    agent="ralph",
+                    iteration=idx,
+                    survey_quality=survey_quality.summary(),
+                    flags=list(survey_quality.flags),
+                )
+                log(
+                    f"autoresearch #{idx}: skipping — survey returned no usable text",
+                    level="WARN",
+                )
+                finished = datetime.now().isoformat(timespec="seconds")
+                return Experiment(
+                    index=idx,
+                    started_at=started,
+                    finished_at=finished,
+                    question="(survey produced no question; step skipped)",
+                    finding="",
+                    committed=False,
+                )
+            question_lines = (survey.response.text or "").strip().splitlines()
+            question = next(
+                (ln for ln in question_lines if ln.strip().startswith(("Q:", "Question:", "Hypothesis:"))),
+                f"Open question #{idx}",
+            )
+
             self._observer_log(f"autoresearch #{idx} :: analyst :: investigating: {question[:60]}")
             analyst = self.runner.run(
                 "analyst",
@@ -236,12 +280,32 @@ class AutoresearchLoop:
             metric_value,
             rubric_score,
         )
-        outcome = decide(value, self.main_score, self.margin)
-        reason = (
-            "gate failed" if eval_result is not None and not eval_result.ok
-            else f"score {value:.3f} vs main {self.main_score:.3f} "
-                 f"(margin {self.margin:.3f})"
+        # Fair comparison: only signals measured on both sides take part.
+        exp_signals = Signals(
+            gate_ok=bool(eval_result.ok) if eval_result is not None else None,
+            gate_weak=bool(getattr(eval_result, "weak", False)) if eval_result is not None else False,
+            metric=metric_value,
+            rubric=rubric_score,
         )
+        if self.main_score is not None:
+            # Explicit main_score decides by numeric comparison.
+            outcome = "keep" if decide(value, self.main_score, self.margin) == "keep" else "discard"
+            reason = (
+                "gate failed" if eval_result is not None and not eval_result.ok
+                else f"score {value:.3f} vs main {self.main_score:.3f} "
+                     f"(margin {self.margin:.3f})"
+            )
+        else:
+            main_signals = getattr(self, "main_signals", None) or Signals()
+            outcome, reason = compare_signals(
+                exp_signals.gate_ok, exp_signals.gate_weak,
+                main_signals.gate_ok, main_signals.gate_weak,
+                exp_signals.metric, main_signals.metric,
+                exp_signals.rubric, main_signals.rubric,
+                self.margin,
+            )
+        if eval_result is not None and not eval_result.ok:
+            reason = "gate failed"
 
         # Work lands on the experiment's own branch, so a discard leaves it for
         # reference and a keep has exactly that line to merge into main.
@@ -286,32 +350,36 @@ class AutoresearchLoop:
             finding=finding_preview,
             committed=committed,
             score=value,
-            main_score=self.main_score,
+            main_score=self.main_score or 0.0,
             reason=reason,
             branch=(experiment.branch if experiment is not None else None),
+            signals=exp_signals,
         )
         self.experiments.log_run(
             n,
             idea=question,
             score=value,
-            main_score=self.main_score,
+            main_score=self.main_score or 0.0,
             outcome=outcome,
             reason=reason,
         )
         return exp_record
 
-    @staticmethod
-    def _score_main_branch(runner: Any, evaluator: Any, metric_cmd: Optional[str],
-                           root: Path) -> float:
-        """Score main with the same gate, metric and critic as an experiment."""
-        result = evaluator.run()
-        metric_value = run_metric(root, metric_cmd) if metric_cmd and result.ok else None
-        return score(result, metric_value, None)
+
 
     def _record(self, exp: Experiment) -> None:
         try:
             self.paths.state.mkdir(parents=True, exist_ok=True)
+            record = dict(exp.__dict__)
+            # Signals is a dataclass; convert to a plain dict so json can write it.
+            if isinstance(record.get("signals"), Signals):
+                record["signals"] = {
+                    "gate_ok": record["signals"].gate_ok,
+                    "gate_weak": record["signals"].gate_weak,
+                    "metric": record["signals"].metric,
+                    "rubric": record["signals"].rubric,
+                }
             with (self.paths.state / "experiments.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(exp.__dict__) + "\n")
+                fh.write(json.dumps(record) + "\n")
         except Exception as exc:
             log_exception("orchestration.autoresearch_loop._record", exc)
