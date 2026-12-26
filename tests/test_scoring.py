@@ -1139,6 +1139,7 @@ def _run_regression_loop(
     worktree_allowed: list = None,
     max_iterations: int = 1,
     main_score: float = None,
+    exp_metrics: list = None,
     monkeypatch: pytest.MonkeyPatch,
 ):
     from types import SimpleNamespace
@@ -1162,7 +1163,7 @@ def _run_regression_loop(
         (project / ".clk" / "allowed-test-removals.json").write_text(
             json.dumps(allowed), encoding="utf-8")
 
-    state = {"round": 0}
+    state = {"round": 0, "writer": 0}
 
     class Runner:
         def __init__(self) -> None:
@@ -1175,7 +1176,11 @@ def _run_regression_loop(
                 txt = "Question: improve app.txt."
             elif agent == writer:
                 (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
-                (self.paths.root / "metric.txt").write_text("0.9", encoding="utf-8")
+                metrics = list(exp_metrics or [])
+                idx = state["writer"]
+                state["writer"] = idx + 1
+                metric = metrics[min(idx, len(metrics) - 1)] if metrics else 0.9
+                (self.paths.root / "metric.txt").write_text(str(metric), encoding="utf-8")
                 if worktree_allowed is not None:
                     d = self.paths.root / ".clk"
                     d.mkdir(parents=True, exist_ok=True)
@@ -1335,3 +1340,37 @@ def test_a_kept_run_without_ids_leaves_main_tests_alone(
     assert [o.outcome for o in outcomes] == ["keep", "discard"]
     assert outcomes[0].regressions == "not checked"
     assert outcomes[1].regressions == ["a::c"]
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_keep_without_ids_still_moves_the_other_signals(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    round1 = EvalResult(ok=True, tests={}, weak=False)
+    round2 = EvalResult(ok=True, tests={}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "noidsmove", loop_name,
+        main_tests={"a::b": "passed"}, exp_results=[round1, round2],
+        exp_metrics=[0.9, 0.6], max_iterations=2, monkeypatch=monkeypatch,
+    )
+    assert [o.outcome for o in outcomes] == ["keep", "discard"]
+    assert outcomes[0].regressions == "not checked"
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_main_without_ids_takes_the_kept_tests(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    round1 = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    round2 = EvalResult(ok=True, tests={"a::b": "failed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "noidsmain", loop_name, main_tests={},
+        exp_results=[round1, round2], max_iterations=2, monkeypatch=monkeypatch,
+    )
+    assert [o.outcome for o in outcomes] == ["keep", "discard"]
+    assert outcomes[0].regressions == "not checked"
+    assert outcomes[1].regressions == ["a::b"]

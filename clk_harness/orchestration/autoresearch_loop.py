@@ -15,7 +15,7 @@ autoresearch step.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
@@ -165,8 +165,15 @@ class AutoresearchLoop:
                         # number; the number is for display only. A kept run with
                         # no ids (or another kind) leaves main's tests alone, so
                         # they stay protected (review M1).
-                        if exp.signals is not None and exp.regressions != "not checked":
-                            self.main_signals = exp.signals
+                        if exp.signals is not None:
+                            if exp.regressions == "not checked" and self.main_signals.tests:
+                                # A kept run with no ids (or another kind) leaves
+                                # main's tests alone, but the other signals still
+                                # move on. Main with no tests takes the new ones,
+                                # so protection starts (review M1 round 2).
+                                self.main_signals = replace(exp.signals, tests=self.main_signals.tests)
+                            else:
+                                self.main_signals = exp.signals
                         self.main_kept = True
                         if self.main_score is not None:
                             self.main_score = max(self.main_score, exp.score)
