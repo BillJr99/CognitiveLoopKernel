@@ -999,3 +999,278 @@ def test_dry_run_dispatches_nothing_for_main_scoring() -> None:
         score_main(runner, ev, "critic", paths.root, None, dry_run=True)
         assert runner.calls == [], "a dry run must not dispatch a baseline critic"
         assert ev.calls == 0, "a dry run must not run the gate"
+
+
+# ---------------------------------------------------------------------------
+# test-by-test regression gate (slice 2b: clk-omega-ideas)
+# ---------------------------------------------------------------------------
+
+
+def _sig(gate_ok=True, tests=None, metric=None, rubric=None):
+    from clk_harness.orchestration.scoring import Signals
+
+    return Signals(gate_ok=gate_ok, gate_weak=False, metric=metric, rubric=rubric,
+                   tests=dict(tests or {}))
+
+
+def test_a_test_that_passed_on_main_and_now_fails_discards() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    exp = _sig(tests={"a::b": "failed"}, metric=0.9, rubric=0.9)
+    main = _sig(tests={"a::b": "passed"}, metric=0.5, rubric=0.5)
+    outcome, reason, regressions = decide_run(0.98, exp, main, None)
+    assert outcome == "discard"
+    assert regressions == ["a::b"]
+    assert "a::b" in reason and "1" in reason
+
+
+def test_a_test_now_skipped_or_missing_discards() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    # skipped
+    outcome, reason, regressions = decide_run(
+        0.98, _sig(tests={"a::b": "skipped"}),
+        _sig(tests={"a::b": "passed"}), None,
+    )
+    assert outcome == "discard" and regressions == ["a::b"]
+    # missing, while other tests still report
+    outcome, reason, regressions = decide_run(
+        0.98, _sig(tests={"a::c": "passed"}),
+        _sig(tests={"a::b": "passed", "a::c": "passed"}), None,
+    )
+    assert outcome == "discard" and regressions == ["a::b"]
+
+
+def test_a_new_test_is_fine() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    outcome, reason, regressions = decide_run(
+        0.98, _sig(tests={"a::b": "passed", "a::new": "passed"}, metric=0.9, rubric=0.9),
+        _sig(tests={"a::b": "passed"}, metric=0.5, rubric=0.5), None,
+    )
+    assert outcome == "keep"
+    assert regressions == []
+
+
+def test_no_ids_on_one_side_is_not_checked() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    outcome, reason, regressions = decide_run(
+        0.98, _sig(tests={"a::b": "passed"}, metric=0.9, rubric=0.9),
+        _sig(tests={}, metric=0.5, rubric=0.5), None,
+    )
+    assert outcome == "keep"
+    assert regressions == "not checked"
+
+
+def test_different_id_kinds_are_not_checked() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    outcome, reason, regressions = decide_run(
+        0.98, _sig(tests={"a::b": "passed"}, metric=0.9, rubric=0.9),
+        _sig(tests={"command:true": "passed"}, metric=0.5, rubric=0.5), None,
+    )
+    assert outcome == "keep"
+    assert regressions == "not checked"
+
+
+def test_an_allowed_removal_excuses_and_is_named() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    outcome, reason, regressions = decide_run(
+        0.98, _sig(tests={"a::b": "failed"}, metric=0.9, rubric=0.9),
+        _sig(tests={"a::b": "passed"}, metric=0.5, rubric=0.5), None,
+        allowed_removals={"a::b": "dropped on purpose"},
+    )
+    assert outcome == "keep"
+    assert regressions == []
+    assert "allowed removals: a::b (dropped on purpose)" in reason
+
+
+def test_an_explicit_main_score_does_not_outvote_a_regression() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    outcome, reason, regressions = decide_run(
+        0.98, _sig(tests={"a::b": "failed"}, metric=0.9, rubric=0.9),
+        _sig(tests={"a::b": "passed"}, metric=0.5, rubric=0.5), 0.0,
+    )
+    assert outcome == "discard"
+    assert regressions == ["a::b"]
+
+
+def test_the_reason_names_up_to_five_ids_and_the_count() -> None:
+    from clk_harness.orchestration.scoring import decide_run
+
+    ids = {f"a::{i}": "passed" for i in range(7)}
+    exp = {f"a::{i}": "failed" for i in range(7)}
+    outcome, reason, regressions = decide_run(0.98, _sig(tests=exp), _sig(tests=ids), None)
+    assert outcome == "discard"
+    assert regressions == sorted(exp)
+    assert "regressions: 7" in reason
+    assert "+2 more" in reason
+    assert reason.count("a::") == 5
+
+
+def test_load_allowed_removals_ignores_entries_without_a_reason(tmp_path: Path) -> None:
+    from clk_harness.orchestration.scoring import load_allowed_removals
+
+    (tmp_path / ".clk").mkdir()
+    (tmp_path / ".clk" / "allowed-test-removals.json").write_text(
+        json.dumps([
+            {"id": "a::b", "reason": "intentional"},
+            {"id": "a::c"},
+            {"reason": "no id"},
+            "not a dict",
+        ]),
+        encoding="utf-8",
+    )
+    assert load_allowed_removals(tmp_path) == {"a::b": "intentional"}
+    # A missing or broken file is empty, never an error.
+    assert load_allowed_removals(tmp_path / "nope") == {}
+
+
+def _run_regression_loop(
+    tmp_path: Path,
+    loop_name: str,
+    *,
+    main_tests: dict,
+    exp_results: list,
+    allowed: list = None,
+    worktree_allowed: list = None,
+    max_iterations: int = 1,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration import autoresearch_loop as al
+    from clk_harness.orchestration import ralph_loop as rl
+    from clk_harness.orchestration.scoring import Signals
+
+    if loop_name == "ralph":
+        module, cls, writer = rl, rl.RalphLoop, "engineer"
+    else:
+        module, cls, writer = al, al.AutoresearchLoop, "analyst"
+
+    project = _make_git_project(tmp_path / f"regr_{loop_name}")
+    paths = Paths(project)
+    paths.ensure()
+    (project / "metric.txt").write_text("0.5", encoding="utf-8")
+    subprocess.run(["git", "add", "metric.txt"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "add metric.txt"], cwd=project, check=True)
+    if allowed is not None:
+        (project / ".clk" / "allowed-test-removals.json").write_text(
+            json.dumps(allowed), encoding="utf-8")
+
+    state = {"round": 0}
+
+    class Runner:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent, objective, **kwargs):
+            if agent == "ralph":
+                txt = "Question: improve app.txt."
+            elif agent == writer:
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                (self.paths.root / "metric.txt").write_text("0.9", encoding="utf-8")
+                if worktree_allowed is not None:
+                    d = self.paths.root / ".clk"
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / "allowed-test-removals.json").write_text(
+                        json.dumps(worktree_allowed), encoding="utf-8")
+                txt = "Updated app.txt."
+            else:
+                txt = "Reviewed.\nSCORE: 0.9"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == writer else [],
+            )
+
+    class Evaluator:
+        def __init__(self, results) -> None:
+            self.results = list(results)
+
+        def run(self):
+            i = min(state["round"], len(self.results) - 1)
+            state["round"] += 1
+            return self.results[i]
+
+    main_signals = Signals(gate_ok=True, gate_weak=False, metric=0.5, rubric=0.5,
+                           tests=dict(main_tests))
+    monkeypatch.setattr(module, "score_main", lambda *a, **k: main_signals)
+    loop = cls(
+        paths, Runner(), Evaluator(exp_results), max_iterations=max_iterations,
+        margin=0.02, metric_cmd="python3 -c \"print(open('metric.txt').read())\"",
+    )
+    outcomes = loop.run(dry_run=False)
+    return project, paths, outcomes
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_loop_test_by_test_rules(tmp_path: Path, monkeypatch, loop_name: str) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    def run(name, *, main_tests, exp_tests, allowed=None, worktree_allowed=None):
+        exp = EvalResult(ok=True, tests=exp_tests, weak=False)
+        return _run_regression_loop(
+            tmp_path / name, loop_name, main_tests=main_tests, exp_results=[exp],
+            allowed=allowed, worktree_allowed=worktree_allowed, monkeypatch=monkeypatch,
+        )
+
+    # a lost test discards
+    _, _, o = run("lost", main_tests={"a::b": "passed", "a::c": "passed"},
+                  exp_tests={"a::c": "passed"})
+    assert o[0].outcome == "discard" and o[0].regressions == ["a::b"]
+
+    # a test that now fails discards even when the metric is far better
+    _, _, o = run("fails", main_tests={"a::b": "passed"}, exp_tests={"a::b": "failed"})
+    assert o[0].outcome == "discard" and o[0].regressions == ["a::b"]
+
+    # a test that is now skipped discards
+    _, _, o = run("skipped", main_tests={"a::b": "passed"}, exp_tests={"a::b": "skipped"})
+    assert o[0].outcome == "discard" and o[0].regressions == ["a::b"]
+
+    # a new test is fine
+    _, _, o = run("new", main_tests={"a::b": "passed"},
+                  exp_tests={"a::b": "passed", "a::new": "passed"})
+    assert o[0].outcome == "keep" and o[0].regressions == []
+
+    # an allowed removal excuses the test and is named in the reason
+    _, _, o = run("allowed", main_tests={"a::b": "passed"}, exp_tests={"a::b": "failed"},
+                  allowed=[{"id": "a::b", "reason": "dropped on purpose"}])
+    assert o[0].outcome == "keep" and o[0].regressions == []
+    assert "allowed removals: a::b" in o[0].reason
+
+    # an excuse written only in the experiment worktree does not count
+    _, _, o = run("wtallowed", main_tests={"a::b": "passed"}, exp_tests={"a::b": "failed"},
+                  worktree_allowed=[{"id": "a::b", "reason": "worktree excuse"}])
+    assert o[0].outcome == "discard" and o[0].regressions == ["a::b"]
+
+    # no ids on one side: not checked, and the run can still be kept
+    _, _, o = run("noids", main_tests={}, exp_tests={"a::b": "passed"})
+    assert o[0].outcome == "keep" and o[0].regressions == "not checked"
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_loop_main_tests_move_on_after_a_keep(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    round1 = EvalResult(ok=True, tests={"a::b": "passed", "a::c": "passed"}, weak=False)
+    round2 = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "moveon", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[round1, round2], max_iterations=2, monkeypatch=monkeypatch,
+    )
+    assert [o.outcome for o in outcomes] == ["keep", "discard"]
+    assert outcomes[0].regressions == []
+    assert outcomes[1].regressions == ["a::c"]
+    rows = [
+        json.loads(line)
+        for line in (paths.state / "experiments.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert rows[-1]["regressions"] == ["a::c"]
+    assert rows[-1]["signals"]["tests"] == {"a::b": "passed"}

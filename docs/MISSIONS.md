@@ -259,6 +259,19 @@ Both modes respect `max_iterations` and stop early when
 `.clk/state/done.md` is created. Both also auto-detect plateau and
 regression and adapt - see **Robustness loops** below.
 
+### Test-by-test regression gate
+
+When the gate can name tests (pytest junit ids, else one `command:<cmd>` id),
+the loops compare the experiment's tests with main's. A test that passed on
+main and now fails, is skipped or is missing discards the run, even when the
+metric or rubric is far better and even when `--main-score` is set. Ids are
+compared only when both sides have ids of the same kind; otherwise the record
+says `regressions: "not checked"`. To remove a test on purpose, list it in
+`.clk/allowed-test-removals.json` as `{"id": ..., "reason": ...}`; the file is
+read only from the main tree, and used entries are named in the run record.
+After a keep, main takes the kept run's tests, so the next round is compared
+against them.
+
 ## Robustness loops
 
 CLK leans into the loop: every dispatch is wrapped in self-correcting

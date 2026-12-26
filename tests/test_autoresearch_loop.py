@@ -131,6 +131,7 @@ def test_experiment_fields_and_record_shape() -> None:
         "branch": None,
         "signals": None,
         "outcome": "",
+        "regressions": "not checked",
     }
 
 

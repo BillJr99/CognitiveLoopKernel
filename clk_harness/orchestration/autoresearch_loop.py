@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from ..budget import Budget, BudgetError, load_budget
 from ..config import Paths
@@ -34,6 +34,7 @@ from .scoring import (
     Signals,
     bind_worktree,
     decide_run,
+    load_allowed_removals,
     metric_command,
     parse_score,
     run_metric,
@@ -58,6 +59,7 @@ class Experiment:
     branch: Optional[str] = None
     signals: Optional["Signals"] = None
     outcome: str = ""
+    regressions: Union[List[str], str] = "not checked"
 
 
 class AutoresearchLoop:
@@ -105,6 +107,9 @@ class AutoresearchLoop:
         out: List[Experiment] = []
         api = ExperimentsAPI(self.paths.root)
         api._objective = self.objective
+        # Allowed test removals are read from the main tree only, never from
+        # an experiment's worktree (slice 2b).
+        self.allowed_removals = load_allowed_removals(self.paths.root)
         # Score main once at loop start when the caller passed no main score.
         # No baseline dispatch when the budget is already exhausted (M1).
         if self.main_score is None and not dry_run and not self.budget.exhausted():
@@ -284,9 +289,13 @@ class AutoresearchLoop:
             gate_weak=bool(getattr(eval_result, "weak", False)) if eval_result is not None else False,
             metric=metric_value,
             rubric=rubric_score,
+            tests=dict(getattr(eval_result, "tests", {}) or {}) if eval_result is not None else {},
         )
         main_signals = getattr(self, "main_signals", None) or Signals()
-        outcome, reason = decide_run(value, exp_signals, main_signals, self.main_score, self.margin, self.main_kept)
+        outcome, reason, regressions = decide_run(
+            value, exp_signals, main_signals, self.main_score, self.margin,
+            self.main_kept, allowed_removals=self.allowed_removals,
+        )
         if eval_result is not None and not eval_result.ok:
             reason = "gate failed"
 
@@ -338,6 +347,7 @@ class AutoresearchLoop:
             branch=(experiment.branch if experiment is not None else None),
             signals=exp_signals,
             outcome=outcome,
+            regressions=regressions,
         )
         self.experiments.log_run(
             n,
@@ -362,6 +372,7 @@ class AutoresearchLoop:
                     "gate_weak": record["signals"].gate_weak,
                     "metric": record["signals"].metric,
                     "rubric": record["signals"].rubric,
+                    "tests": dict(record["signals"].tests),
                 }
             with (self.paths.state / "experiments.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record) + "\n")

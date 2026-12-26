@@ -14,14 +14,17 @@ An experiment is kept only when it beats ``main_score`` by at least
 
 from __future__ import annotations
 
+import json
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from ..config import Paths
+from ..log import log
 from ..utils.logging_utils import log_exception
+from .evaluator import EvalResult, regressions
 
 #: Default keep threshold over main: keep only on >= 0.02 improvement.
 MARGIN = 0.02
@@ -44,6 +47,7 @@ class Signals:
     gate_weak: bool = False            # True if gate EvalResult.weak
     metric: Optional[float] = None      # None = not measured
     rubric: Optional[float] = None      # None = not measured
+    tests: Dict[str, str] = field(default_factory=dict)  # id -> passed|failed|skipped
 
 
 @contextmanager
@@ -242,6 +246,7 @@ def _measure_main(
         gate_weak=bool(getattr(main_gate, "weak", False)),
         metric=main_metric,
         rubric=main_rubric,
+        tests=dict(getattr(main_gate, "tests", {}) or {}),
     )
 
 
@@ -285,6 +290,82 @@ def score_main(
             except Exception:
                 pass
 
+def _test_kind(tests: Dict[str, str]) -> Optional[str]:
+    """The kind of ids in [tests], or None when there are none.
+
+    ``command:<cmd>`` ids come from a non-pytest command; everything else is a
+    per-test id. Only ids of the same kind are comparable.
+    """
+    if not tests:
+        return None
+    return "command" if all(t.startswith("command:") for t in tests) else "test"
+
+
+def _name_ids(ids: List[str]) -> str:
+    """Name up to five ids, then the count still hidden."""
+    shown = ", ".join(ids[:5])
+    if len(ids) > 5:
+        shown += f", +{len(ids) - 5} more"
+    return shown
+
+
+def regression_check(
+    exp_tests: Dict[str, str],
+    main_tests: Dict[str, str],
+    allowed: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[List[str]], str]:
+    """Apply the test-by-test rule (slice 2b).
+
+    Returns ``(blocking, note)``. ``blocking`` is None when the rule does not
+    apply (a side has no ids, or the id kinds differ), else the sorted ids that
+    passed on main and now failed, were skipped or went missing, minus the
+    allowed removals. ``note`` names the allowed removals that were used.
+    """
+    allowed = allowed or {}
+    kind_exp = _test_kind(exp_tests)
+    kind_main = _test_kind(main_tests)
+    if kind_exp is None or kind_main is None or kind_exp != kind_main:
+        log("test regressions not checked: both sides need ids of the same kind")
+        return None, ""
+    raw = regressions(
+        EvalResult(ok=True, tests=dict(main_tests)),
+        EvalResult(ok=True, tests=dict(exp_tests)),
+    )
+    used = [(tid, allowed[tid]) for tid in raw if tid in allowed]
+    blocking = [tid for tid in raw if tid not in allowed]
+    note = ""
+    if used:
+        note = "allowed removals: " + ", ".join(f"{tid} ({why})" for tid, why in used)
+    return blocking, note
+
+
+def load_allowed_removals(root: Path) -> Dict[str, str]:
+    """Read ``.clk/allowed-test-removals.json`` from the main tree.
+
+    The file is a list of ``{id, reason}``. An entry without an id or a reason
+    is ignored with a log line. Only the main tree is read, never an
+    experiment's worktree, so the agent under test cannot excuse itself.
+    """
+    path = Path(root) / ".clk" / "allowed-test-removals.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, list):
+        return {}
+    out: Dict[str, str] = {}
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        tid = entry.get("id")
+        why = entry.get("reason")
+        if not tid or not why:
+            log("allowed-test-removals: ignored an entry without an id or a reason")
+            continue
+        out[str(tid)] = str(why)
+    return out
+
+
 def decide_run(
     exp_score: float,
     exp_signals: Signals,
@@ -292,24 +373,43 @@ def decide_run(
     main_score: Optional[float],
     margin: float = MARGIN,
     main_kept: bool = False,
-) -> Tuple[str, str]:
+    allowed_removals: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, Union[List[str], str]]:
     """Decide one run once, for the record and for the loop's action.
 
     An explicit number decides by number alone; otherwise the same
     :func:`compare_signals` gives both the outcome and its reason, so the two
-    can never disagree (round 3 M1).
+    can never disagree (round 3 M1). A test that passed on main and now
+    failed, was skipped or went missing discards first, after a red experiment
+    gate, and no score, rubric or explicit number outvotes it (slice 2b). The
+    third value is the record's ``regressions``: a list of blocking ids, or
+    ``"not checked"`` when the rule did not apply.
     """
+    if exp_signals.gate_ok is False:
+        return "discard", "experiment gate red", "not checked"
+    blocking, note = regression_check(
+        exp_signals.tests, main_signals.tests, allowed_removals
+    )
+    if blocking:
+        reason = f"regressions: {len(blocking)} ({_name_ids(blocking)})"
+        if note:
+            reason = f"{reason}; {note}"
+        return "discard", reason, blocking
     if main_score is not None:
         outcome = "keep" if decide(exp_score, main_score, margin) == "keep" else "discard"
-        return outcome, f"score {exp_score:.3f} vs main {main_score:.3f} (margin {margin:.3f})"
-    return compare_signals(
-        exp_signals.gate_ok, exp_signals.gate_weak,
-        main_signals.gate_ok, main_signals.gate_weak,
-        exp_signals.metric, main_signals.metric,
-        exp_signals.rubric, main_signals.rubric,
-        margin,
-        main_kept,
-    )
+        reason = f"score {exp_score:.3f} vs main {main_score:.3f} (margin {margin:.3f})"
+    else:
+        outcome, reason = compare_signals(
+            exp_signals.gate_ok, exp_signals.gate_weak,
+            main_signals.gate_ok, main_signals.gate_weak,
+            exp_signals.metric, main_signals.metric,
+            exp_signals.rubric, main_signals.rubric,
+            margin,
+            main_kept,
+        )
+    if note:
+        reason = f"{reason}; {note}"
+    return outcome, reason, blocking if blocking is not None else "not checked"
 
 
 def parse_score(text: str) -> Optional[float]:

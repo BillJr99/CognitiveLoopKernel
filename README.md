@@ -230,6 +230,13 @@ Each experiment ends with a score from 0 to 1, in three layers:
 The improvement step reads `.clk/runs/log.jsonl` (what was tried, the score, why it won or
 lost) so it does not repeat failed ideas.
 
+The gate names each test, and a test that passed on `main` and now fails, is skipped or is
+missing discards the run, whatever the metric or rubric says, and even when `--main-score`
+is set. Remove a test on purpose by listing it in `.clk/allowed-test-removals.json` as
+`{"id": ..., "reason": ...}`; that file is read only from `main`, and a used entry is
+named in the run record. After a keep, main takes the kept run's tests, so the next round
+is compared against them.
+
 ## Budgets
 
 Budget caps are on by default: dollars, iterations, hours and tokens. A hard stop halts the
