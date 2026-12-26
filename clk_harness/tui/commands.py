@@ -77,6 +77,9 @@ SLASH_COMMANDS = {
     "model",
     "models",
     "mcp",
+    "prompt",
+    "prompts",
+    "board",
     "history",
     "keep",
     "discard",
@@ -986,6 +989,10 @@ class Worker(threading.Thread):
             self._do_model(["list"])
         elif cmd == "mcp":
             self._do_mcp(args)
+        elif cmd == "board":
+            self._do_board(args)
+        elif cmd in ("prompt", "prompts"):
+            self._do_prompt(args)
         elif cmd == "history":
             self._do_history()
         elif cmd == "keep":
@@ -1009,6 +1016,66 @@ class Worker(threading.Thread):
         elif cmd == "stop":
             self.state.request_stop()
             self.state.add_system_message("stop requested: the loop ends after the current cycle.")
+
+    def _do_prompt(self, args: List[str]) -> None:
+        """`/prompt add ...`, `/prompts`, `/prompt drop <n>`, `/prompt priority`."""
+        from ..orchestrator import Orchestrator
+
+        action = args[0] if args else "list"
+        try:
+            orch = Orchestrator(self.paths)
+            if action == "add":
+                item = orch.add_prompt(" ".join(args[1:]))
+                self.state.add_system_message(f"queued {item['id']}: {item['prompt']}")
+                return
+            if action == "drop":
+                target = args[1]
+                remaining = orch.drop_prompt(target)
+                self.state.add_system_message(
+                    f"dropped {target}; {len(remaining)} prompt(s) remain"
+                )
+                return
+            if action == "priority":
+                item = orch.set_priority(args[1], int(args[2]))
+                self.state.add_system_message(f"{item['id']} priority {item['priority']}")
+                return
+            for index, goal in enumerate(orch.schedule(), start=1):
+                self.state.add_system_message(
+                    f"{index}. {goal['id']} [{', '.join(goal['files']) or '-'}]"
+                )
+            for item in orch.prompts():
+                self.state.add_system_message(
+                    f"{item['id']} p{item['priority']} {item['folder']} :: {item['prompt']}"
+                )
+        except Exception as exc:  # noqa: BLE001 - a slash command reports, never crashes
+            self.state.add_log(str(exc), level="WARN")
+
+    def _do_board(self, args: List[str]) -> None:
+        """`/board` shows the columns; `/board <id>` shows one card."""
+        from .. import board as board_mod
+
+        try:
+            board = board_mod.Board(self.paths)
+            if not args:
+                board.print_view()
+                return
+            card = board.show(args[0])
+        except board_mod.BoardError as exc:
+            self.state.add_log(str(exc), level="WARN")
+            return
+        lines = [
+            f"{card['id']} [{card['status']}] {card['title']}",
+            f"goal: {card.get('goal') or '-'}  owner: {card.get('owner') or '-'}"
+            f"  provider: {card.get('provider') or '-'}",
+        ]
+        if card.get("depends_on"):
+            lines.append("waits on: " + ", ".join(card["depends_on"]))
+        for entry in card.get("notes") or []:
+            lines.append(f"note {entry['at']}: {entry['text']}")
+        evidence = card.get("evidence") or {}
+        if evidence:
+            lines.append(f"evidence: sha={evidence.get('sha')} reviewer={evidence.get('reviewer')}")
+        self.state.add_system_message("\n".join(lines))
 
     def _do_provider(self, args: List[str]) -> None:
         action = (args[0] if args else "list").lower()

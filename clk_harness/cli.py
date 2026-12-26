@@ -80,7 +80,9 @@ from .templates import PROMPTS, WORKFLOWS
 KNOWN_SUBCMDS = frozenset({
     "prompt", "init", "kickoff", "idea", "cast", "roles", "plan",
     "run", "mission", "auto", "loop", "tui", "web", "watch",
-    "status", "providers", "configure", "doctor", "diag",
+    "status", "providers", "configure", "doctor", "diag", "board",
+    "prompts",
+    "explain",
 })
 
 logger = get_logger(__name__)
@@ -1352,6 +1354,122 @@ def cmd_diag(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prompts(args: argparse.Namespace) -> int:
+    """Queue prompts into the orchestrator and show the run order."""
+    from .orchestrator import Orchestrator
+
+    paths = project_paths()
+    orch = Orchestrator(paths, separate=bool(getattr(args, "separate", False)))
+    action = getattr(args, "prompt_action", None)
+
+    if action == "add":
+        item = orch.add_prompt(
+            args.text,
+            priority=getattr(args, "priority", 50),
+            files=getattr(args, "files", None) or [],
+            acceptance=getattr(args, "acceptance", None) or [],
+        )
+        print(f"queued {item['id']}: {args.text}")
+        return 0
+    if action == "drop":
+        orch.drop_prompt(args.id)
+        print(f"dropped {args.id}")
+        return 0
+    if action == "priority":
+        orch.set_priority(args.id, args.priority)
+        print(f"{args.id} priority {args.priority}")
+        return 0
+    if action == "order":
+        for index, goal in enumerate(orch.schedule(), start=1):
+            files = ", ".join(goal["files"]) or "-"
+            print(f"{index}. {goal['id']} [{files}]")
+        return 0
+    for item in orch.prompts():
+        print(f"{item['id']} p{item['priority']} {item['folder']} :: {item['prompt']}")
+    return 0
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    """Print docs/HOW-IT-WORKS.md, the page that explains the system."""
+    from pathlib import Path as _Path
+
+    target = _Path(__file__).resolve().parent.parent / "docs" / "HOW-IT-WORKS.md"
+    if not target.exists():
+        print(f"HOW-IT-WORKS.md not found at {target}", file=sys.stderr)
+        return 1
+    sys.stdout.write(target.read_text(encoding="utf-8"))
+    return 0
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    """Kanban board: list, show, new, move, note, wait, block and close."""
+    from . import board as board_mod
+
+    paths = project_paths()
+    board = board_mod.Board(paths)
+    action = getattr(args, "board_action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "list":
+        if as_json:
+            print(board.to_json())
+        else:
+            board.print_view()
+        return 0
+    if as_json:
+        print(board.to_json())
+        return 0
+    if action == "show":
+        card = board.show(args.id)
+        for key in ("id", "title", "goal", "status", "owner", "provider", "depends_on"):
+            print(f"{key}: {card.get(key)}")
+        for entry in card.get("notes") or []:
+            print(f"note {entry['at']}: {entry['text']}")
+        return 0
+    if action == "new":
+        goal = getattr(args, "goal", None)
+        if goal:
+            board.new_goal(goal, getattr(args, "title", None) or goal)
+        board.new(args.id, args.title, goal=goal)
+        print(f"created {args.id}")
+        return 0
+    if action == "move":
+        board.move(
+            args.id,
+            args.to,
+            owner=getattr(args, "owner", None),
+            provider=getattr(args, "provider", None),
+            reason=getattr(args, "reason", "") or "",
+            on=getattr(args, "on", None),
+            force=getattr(args, "force", False),
+        )
+        print(f"{args.id} -> {args.to}")
+        return 0
+    if action == "note":
+        board.note(args.id, args.text)
+        print(f"noted on {args.id}")
+        return 0
+    if action == "wait":
+        board.wait(args.id, args.on)
+        print(f"{args.id} waits on {','.join(args.on)}")
+        return 0
+    if action == "block":
+        board.block(args.id, args.reason)
+        print(f"{args.id} blocked")
+        return 0
+    if action == "close":
+        board.close(
+            args.id,
+            sha=getattr(args, "sha", None),
+            gate=getattr(args, "gate", None),
+            reviewer=getattr(args, "reviewer", None),
+        )
+        print(f"{args.id} done")
+        return 0
+    print(f"unknown board action: {action}", file=sys.stderr)
+    return 2
+
+
 def cmd_configure(args: argparse.Namespace) -> int:
     paths = project_paths()
     if not _ensure_initialized(paths):
@@ -1435,6 +1553,14 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[_g],
     )
     p.add_argument("--version", action="version", version=__version__)
+    p.add_argument(
+        "--no-hook",
+        action="store_true",
+        help=(
+            "Run this invocation with the safety hook off. "
+            "Equivalent to setting team.hook: false for one run."
+        ),
+    )
     p.add_argument(
         "--no-api",
         action="store_true",
@@ -1680,6 +1806,65 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bundle logs + state + redacted .env into a tarball for bug reports.",
     )
     p_diag.set_defaults(func=cmd_diag)
+
+    p_board = sub.add_parser("board", help="Kanban board: cards, moves and evidence.")
+    p_board.add_argument("--json", action="store_true", help="Print the board as JSON.")
+    p_board_sub = p_board.add_subparsers(dest="board_action")
+    p_board_list = p_board_sub.add_parser("list", help="Show cards grouped by column.")
+    p_board_list.add_argument("--json", action="store_true")
+    p_board_show = p_board_sub.add_parser("show", help="Show one card.")
+    p_board_show.add_argument("id")
+    p_board_new = p_board_sub.add_parser("new", help="Create a card.")
+    p_board_new.add_argument("id")
+    p_board_new.add_argument("title")
+    p_board_new.add_argument("--goal", help="Goal (epic) id this slice belongs to.")
+    p_board_move = p_board_sub.add_parser("move", help="Move a card between columns.")
+    p_board_move.add_argument("id")
+    p_board_move.add_argument("to", choices=["backlog", "doing", "waiting", "blocked"])
+    p_board_move.add_argument("--owner")
+    p_board_move.add_argument("--provider", help="provider that authored the card's work")
+    p_board_move.add_argument("--reason", help="outside condition for blocked")
+    p_board_move.add_argument("--on", nargs="+", help="card ids for waiting")
+    p_board_move.add_argument("--force", action="store_true")
+    p_board_note = p_board_sub.add_parser("note", help="Append a timestamped note.")
+    p_board_note.add_argument("id")
+    p_board_note.add_argument("text")
+    p_board_wait = p_board_sub.add_parser("wait", help="Put a card on waiting for other card ids.")
+    p_board_wait.add_argument("id")
+    p_board_wait.add_argument("on", nargs="+")
+    p_board_block = p_board_sub.add_parser("block", help="Block a card on an outside condition.")
+    p_board_block.add_argument("id")
+    p_board_block.add_argument("reason")
+    p_board_close = p_board_sub.add_parser("close", help="Close a card with its evidence.")
+    p_board_close.add_argument("id")
+    p_board_close.add_argument("--sha", required=True)
+    p_board_close.add_argument("--gate", required=True)
+    p_board_close.add_argument("--reviewer", required=True)
+    p_board.set_defaults(func=cmd_board)
+
+    p_explain = sub.add_parser(
+        "explain", help="Print docs/HOW-IT-WORKS.md: roles, board, pipeline and defaults."
+    )
+    p_explain.set_defaults(func=cmd_explain)
+
+    p_prompts = sub.add_parser(
+        "prompts", help="Queue prompts into the orchestrator."
+    )
+    p_prompts.add_argument("--separate", action="store_true",
+                           help="One project folder and git repo per prompt.")
+    p_prompts_sub = p_prompts.add_subparsers(dest="prompt_action")
+    p_prompts_add = p_prompts_sub.add_parser("add", help="Queue a prompt.")
+    p_prompts_add.add_argument("text")
+    p_prompts_add.add_argument("--priority", type=int, default=50)
+    p_prompts_add.add_argument("--files", nargs="+")
+    p_prompts_add.add_argument("--acceptance", nargs="+")
+    p_prompts_drop = p_prompts_sub.add_parser("drop", help="Remove a queued prompt.")
+    p_prompts_drop.add_argument("id")
+    p_prompts_priority = p_prompts_sub.add_parser("priority", help="Set a prompt's priority.")
+    p_prompts_priority.add_argument("id")
+    p_prompts_priority.add_argument("priority", type=int)
+    p_prompts_sub.add_parser("order", help="Show the run order.")
+    p_prompts.set_defaults(func=cmd_prompts)
 
     return p
 

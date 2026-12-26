@@ -120,6 +120,9 @@ The dashboard and the headless stdin both take slash commands. Type `/help` in t
 | `/provider add\|list\|remove` | Edit providers in the config file |
 | `/model add\|list\|use` | Edit models; `/models` is shorthand for `/model list` |
 | `/mcp add\|list\|remove` | Edit MCP servers |
+| `/board [id]` | Show the kanban columns, or one card's evidence |
+| `/prompts` | Show the queued prompts and the run order |
+| `/prompt add \|drop \|priority` | Add, drop or reprioritize one prompt |
 | `/history` | List experiments with score and outcome |
 | `/keep [n]` | Keep an experiment now (merges to `main`) |
 | `/discard [n]` | Discard an experiment now |
@@ -133,6 +136,62 @@ The dashboard and the headless stdin both take slash commands. Type `/help` in t
 The older commands stay: `/abort`, `/undo`, `/doctor`, `/gauntlet`, `/help`, `/install`,
 `/configure`, `/loop`, `/watch`, `/web`, `/run`, `/overnight`, `/workspaces`, `/tutorial`.
 
+## Reading order
+
+`clk explain` prints `docs/HOW-IT-WORKS.md`, which names the roles, the board,
+the pipeline and every default. `docs/config-reference.md` lists each config key
+with its default, and `examples/team.yml` is a starting team configuration with
+placeholder providers only.
+
+## Team mode is off until you ask for it
+
+Team mode (several providers taking cards from the board) starts only when a project sets
+`team.enabled: true` in `.clk/config/clk.config.json`, or passes the matching flag. It is off by
+default because a real run on two providers has not been proven yet; a project that never mentions
+a team keeps single-provider behaviour. `examples/team.yml` shows the block.
+
+## Team rules and the safety hook
+
+`.clk/rules/AGENTS.md` holds the rule book for every worker: terse replies between
+agents, smallest-change coding with tests still required. Each worktree gets symlinks to
+it under the names its CLI reads (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`). A name the
+project already owns is left alone, and those links are written into that worktree's
+`info/exclude` so they never reach a commit.
+
+### What the hook sees
+
+The permission policy judges **only the command line this program runs itself**: a provider
+launch, a worker start in any multiplexer, a gate, a merge or rebase, and a card command. It
+reads argv, never a prompt. The program and its flags are the launch; the prompt argument and
+standard input are data, so a prompt that says "sudo is not allowed here", "Set MAX_TOKEN=100"
+or "read the .env file" runs normally.
+
+What it does:
+
+- Reading a credential path (`.ssh`, `.aws`, `.gnupg`, `.netrc`, `.config/gh`, `.env`) or
+  writing a credential assignment such as `API_KEY=value` is refused outright. A value that is
+  only digits, such as `MAX_TOKEN=100`, is not treated as a secret.
+- A destructive command stops and asks. Programs are read by basename with environment
+  assignments, wrappers (`env`, `command`, `nohup`, `time`, `timeout`, `nice`, `ionice`,
+  `stdbuf`, `setsid`, each with its own options) and git's own `-c`/`-C`/`--git-dir` stripped
+  first, so a configured push is still seen as the push it runs. A newline separates commands,
+  so `echo a<newline>rm -rf x` is read as two.
+- A download piped into a shell or interpreter, `dd ... of=/dev/...`, `mkfs*`, a recursive
+  `chmod`/`chown` on `/` or the home folder, and any `git -c alias.*` invocation also ask.
+- Shell syntax this module cannot resolve with confidence also asks: command substitution,
+  backticks, a subshell, `eval`, `source`, dotting a file, `xargs`, `find -exec` or `-delete`,
+  and an interpreter reading code from `-c`.
+- At a terminal, an ask really asks and defaults to no. Without a terminal, an ask refuses.
+- A plain file delete moves to `.clk/recycle/` and appends a provenance line naming what moved
+  where.
+
+What it does not see: commands an agent CLI runs by itself. Those are limited by that CLI's own
+permission settings and by the container, not by this hook. For unattended work, run the team
+inside the container.
+
+The hook defaults to ON for native runs and OFF inside the container; `clk --no-hook` turns it
+off for one invocation and `team.hook: false` in `.clk/config/clk.config.json` sets the project
+default.
 ## MCP
 
 CLK reads a standard `mcpServers` block, the shape Claude Code's `.mcp.json` uses:
@@ -190,7 +249,7 @@ arrives with phase 2.
 
 ## CLI reference
 
-Global flags: `--version`, `--no-api`, `--gauntlet`, `--no-gauntlet`,
+Global flags: `--version`, `--no-hook`, `--no-api`, `--gauntlet`, `--no-gauntlet`,
 `--gauntlet-preset`, `--gauntlet-rounds`, `--gauntlet-max-dispatches`.
 
 | Subcommand | Flags |
@@ -211,6 +270,25 @@ Global flags: `--version`, `--no-api`, `--gauntlet`, `--no-gauntlet`,
 | `clk status` | |
 | `clk providers` | |
 | `clk configure` | `--set`, `--show` |
+| `clk board [list\|show\|new\|move\|note\|wait\|block\|close]` | `--json`, `--goal`, `--owner`, `--provider`, `--reason`, `--on`, `--force`, `--sha`, `--gate`, `--reviewer` |
+| `clk prompts [add\|drop\|priority\|order]` | `--separate`, `--priority`, `--files`, `--acceptance` |
+
+## Orchestrator
+
+Queue several prompts and run them as goals. In shared mode every prompt uses one
+folder named after the first prompt; `--separate` makes one folder and git repo per
+prompt under the same base directory. Goals that write a common file are serialized,
+and kept experiments merge one at a time while the rest rebase onto each tip.
+
+```
+clk prompts                                # queued prompts, highest priority first
+clk prompts add "add a greeting" --priority 10 --files src/a.py --acceptance "pytest -q"
+clk prompts order                          # the run order, with file overlaps resolved
+clk prompts drop <id>
+clk prompts priority <id> <n>
+```
+
+<longcat_arg_value>
 | `clk doctor` | `--fix` |
 | `clk diag` | |
 | `clk tui` | |
