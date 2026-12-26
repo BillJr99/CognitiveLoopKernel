@@ -391,9 +391,10 @@ overnight loop (the `notes.md` memory, the failure and wait rules,
 Their MIT notices are reproduced in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 Recording the result of each test in the gate, comparing the experiment's
-tests with main's test by test, and keeping a receipt per verified result
-follows ideas from [omega](https://github.com/future-agi/omega) (Apache-2.0) by
-Future AGI. No code was copied.
+tests with main's test by test, keeping a receipt per verified result, and
+having a separate checker write a test for a kept result follow ideas from
+[omega](https://github.com/future-agi/omega) (Apache-2.0) by Future AGI. No
+code was copied.
 
 ## License
 
