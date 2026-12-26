@@ -151,9 +151,12 @@ unless you turn it on.
 
 The checker sees only the requirement and where the result is, never the
 producer's text, reasoning or score. Its script runs through
-`orchestration/sandbox.py` in the experiment worktree, with the project policy
-applied; a FAIL blocks the keep before the commit. A crash, a timeout or no
-explicit PASS or FAIL is insufficient and leaves no receipt.
+`orchestration/sandbox.py` only behind a real boundary: inside CLK's
+container, or a throwaway container with no network, the worktree mounted
+read-only, a writable scratch dir and a short allow-list environment. With no
+container the checker is insufficient and the script does not run. A FAIL
+blocks the keep before the commit. A crash, a timeout or no explicit PASS or
+FAIL is insufficient and leaves no receipt.
 
 ## Crew dispatch profiles
 

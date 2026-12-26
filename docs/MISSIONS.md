@@ -294,8 +294,11 @@ With `checker.enabled` (default `false`), a keep also dispatches a separate
 checker agent. Its prompt holds only the requirement and where the result is,
 never the producer's text, reasoning or score. The checker writes one script,
 saved under `.clk/runs/checker/`, which runs through
-`orchestration/sandbox.py` in the experiment worktree with a timeout and the
-project policy applied, never in main's folder. The last non-empty output line
+`orchestration/sandbox.py` only behind a real boundary: inside CLK's
+container, or a throwaway container with no network, the worktree mounted
+read-only, a writable scratch dir and a short allow-list environment
+(`PATH`, `HOME`, `LANG`; never provider keys). With no container the checker
+is insufficient and the script does not run. The last non-empty output line
 must be exactly PASS or FAIL, and PASS needs exit 0. A FAIL blocks the keep
 before the commit and leaves a command receipt with verifier `checker` and the
 script path. A crash, a timeout or no verdict is insufficient: no receipt,

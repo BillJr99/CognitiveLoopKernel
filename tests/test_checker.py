@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -117,6 +118,7 @@ def test_the_script_runs_in_the_worktree_not_main(tmp_path: Path) -> None:
     )
     r = sandbox.run_sandboxed(
         script, worktree, policy=Policy(paths=Paths(root=worktree)),
+        in_container_fn=lambda **k: True,
     )
     assert not r.insufficient
     assert (worktree / "marker.txt").read_text(encoding="utf-8") == "hi"
@@ -127,7 +129,10 @@ def test_a_timeout_is_insufficient(tmp_path: Path) -> None:
     from clk_harness.policy import Policy
 
     script = _script(tmp_path, "import time\ntime.sleep(5)\nprint('PASS')\n")
-    r = sandbox.run_sandboxed(script, tmp_path, timeout=1, policy=Policy(paths=_paths(tmp_path)))
+    r = sandbox.run_sandboxed(
+        script, tmp_path, timeout=1, policy=Policy(paths=_paths(tmp_path)),
+        in_container_fn=lambda **k: True,
+    )
     assert r.insufficient and r.reason == "timeout"
 
 
@@ -157,7 +162,10 @@ def test_a_passing_checker_saves_the_script(tmp_path: Path) -> None:
     worktree = tmp_path / "wt"
     worktree.mkdir()
     runner = _FakeRunner("```python\nprint('PASS')\n```")
-    result = checker.run_checker(paths, worktree, "req", "001", runner=runner)
+    result = checker.run_checker(
+        paths, worktree, "req", "001", runner=runner,
+        in_container_fn=lambda **k: True,
+    )
     assert result.verdict == "pass"
     assert result.script_path and Path(result.script_path).is_file()
     assert runner.prompts[0][0] == "checker"
@@ -169,7 +177,9 @@ def test_a_failing_checker_returns_fail(tmp_path: Path) -> None:
     worktree = tmp_path / "wt"
     worktree.mkdir()
     result = checker.run_checker(
-        paths, worktree, "req", "001", runner=_FakeRunner("```python\nprint('FAIL')\n```"),
+        paths, worktree, "req", "001",
+        runner=_FakeRunner("```python\nprint('FAIL')\n```"),
+        in_container_fn=lambda **k: True,
     )
     assert result.verdict == "fail"
 
@@ -181,5 +191,110 @@ def test_a_crashing_checker_is_insufficient(tmp_path: Path) -> None:
     result = checker.run_checker(
         paths, worktree, "req", "001",
         runner=_FakeRunner("```python\nimport sys\nsys.exit(1)\n```"),
+        in_container_fn=lambda **k: True,
     )
     assert result.verdict is None and result.reason == "no verdict"
+
+
+# --- the confinement itself ------------------------------------------------
+
+
+def test_the_script_does_not_see_the_parent_environment(tmp_path, monkeypatch) -> None:
+    from clk_harness.policy import Policy
+
+    monkeypatch.setenv("CLK_CHECKER_SECRET", "parent-value")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    script = _script(
+        tmp_path,
+        "import os\nprint('secret=' + os.environ.get('CLK_CHECKER_SECRET', 'absent'))\n",
+    )
+    r = sandbox.run_sandboxed(
+        script, worktree, policy=Policy(paths=Paths(root=worktree)),
+        in_container_fn=lambda **k: True,
+    )
+    assert not r.insufficient
+    assert "secret=absent" in r.output
+
+
+def test_outside_a_container_without_a_container_tool_is_insufficient(tmp_path) -> None:
+    from clk_harness.policy import Policy
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    script = _script(
+        tmp_path,
+        "from pathlib import Path\nPath('ran.txt').write_text('x')\nprint('PASS')\n",
+    )
+    r = sandbox.run_sandboxed(
+        script, worktree, policy=Policy(paths=Paths(root=worktree)),
+        in_container_fn=lambda **k: False, docker_available_fn=lambda: False,
+    )
+    assert r.insufficient and r.reason == "no sandbox"
+    assert not (worktree / "ran.txt").exists()
+
+
+def test_the_container_command_is_confined(tmp_path) -> None:
+    cmd = sandbox._checker_container_command(
+        tmp_path / "wt", "check.py", tmp_path / "scratch", "clk",
+    )
+    joined = " ".join(cmd)
+    assert "--network none" in joined
+    assert "--read-only" in joined
+    assert "target=/work,readonly" in joined
+    envs = [cmd[i + 1] for i, part in enumerate(cmd[:-1]) if part == "--env"]
+    assert envs
+    assert all(e.startswith(("PATH=", "HOME=/scratch", "LANG=")) for e in envs)
+
+
+def test_stderr_does_not_become_the_verdict(tmp_path) -> None:
+    from clk_harness.policy import Policy
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    script = _script(
+        tmp_path,
+        "import sys\nsys.stderr.write('warning\\n')\nprint('PASS')\n",
+    )
+    r = sandbox.run_sandboxed(
+        script, worktree, policy=Policy(paths=Paths(root=worktree)),
+        in_container_fn=lambda **k: True,
+    )
+    assert not r.insufficient
+    assert r.output.strip() == "PASS"
+
+
+@pytest.mark.docker
+def test_a_script_cannot_write_outside_the_worktree_in_a_container(tmp_path) -> None:
+    import os
+    import shutil
+
+    if shutil.which("docker") is None:
+        pytest.skip("docker not available")
+    image = f"clk-checker-test-{os.getpid()}"
+    build = subprocess.run(
+        ["docker", "build", "-t", image, str(Path(__file__).resolve().parents[1])],
+        capture_output=True, text=True, check=False,
+    )
+    if build.returncode != 0:
+        pytest.skip("image build failed")
+    from clk_harness.policy import Policy
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / "app.txt").write_text("base\n", encoding="utf-8")
+    script = _script(
+        tmp_path,
+        "from pathlib import Path\n"
+        "try:\n"
+        "    Path('/tmp/clk_checker_evil').write_text('x')\n"
+        "    print('FAIL')\n"
+        "except Exception:\n"
+        "    print('PASS')\n",
+    )
+    r = sandbox.run_sandboxed(
+        script, worktree, policy=Policy(paths=Paths(root=worktree)),
+        in_container_fn=lambda **k: False, image=image,
+    )
+    assert not r.insufficient
+    assert r.output.strip() == "PASS"

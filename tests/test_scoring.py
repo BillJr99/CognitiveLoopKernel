@@ -1150,8 +1150,20 @@ def _run_regression_loop(
     from types import SimpleNamespace
 
     from clk_harness.orchestration import autoresearch_loop as al
+    from clk_harness.orchestration import checker as checker_module
     from clk_harness.orchestration import ralph_loop as rl
     from clk_harness.orchestration.scoring import Signals
+
+    if checker_enabled:
+        # The test host has no container; run the checker script directly with
+        # the allow-list environment, as if CLK were already inside its box.
+        _real_run_checker = checker_module.run_checker
+
+        def _run_checker(*a, **k):
+            k["in_container_fn"] = lambda **kw: True
+            return _real_run_checker(*a, **k)
+
+        monkeypatch.setattr(checker_module, "run_checker", _run_checker)
 
     if loop_name == "ralph":
         module, cls, writer = rl, rl.RalphLoop, "engineer"

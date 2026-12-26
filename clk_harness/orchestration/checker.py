@@ -27,9 +27,6 @@ logger = get_logger(__name__)
 
 _FENCE_RE = re.compile(r"```(?:python|py|bash|sh)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
-#: The default checker reply when a fake model does not provide one.
-DEFAULT_SCRIPT = "print('PASS')"
-
 
 @dataclass
 class CheckerResult:
@@ -106,6 +103,10 @@ def run_checker(
     *,
     runner: Any,
     timeout: int = 120,
+    in_container_fn: Any = None,
+    docker_available_fn: Any = None,
+    container_runner: Any = None,
+    image: str = "clk",
 ) -> CheckerResult:
     """Dispatch the checker, save its script, run it sandboxed, read the verdict."""
     if worktree is None:
@@ -128,7 +129,11 @@ def run_checker(
     from ..policy import Policy
 
     policy = Policy(paths=Paths(root=worktree))
-    result = _sandbox.run_sandboxed(script_path, worktree, timeout=timeout, policy=policy)
+    result = _sandbox.run_sandboxed(
+        script_path, worktree, timeout=timeout, policy=policy,
+        in_container_fn=in_container_fn, docker_available_fn=docker_available_fn,
+        container_runner=container_runner, image=image,
+    )
     if result.insufficient:
         return CheckerResult(None, script_path=str(script_path), reason=result.reason)
     verdict = parse_output(result.output, result.returncode)

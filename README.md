@@ -248,10 +248,13 @@ receipt for a commit outside HEAD's history does not count.
 A kept result can also be checked by a separate agent that writes one test script. This is
 off by default (`checker.enabled` in `clk.config.json`), because it costs a model call per
 keep. When on, the checker sees only the requirement and where the result is, never the
-producer's text, reasoning or score. Its script runs through `orchestration/sandbox.py` in
-the experiment worktree, with a timeout and the project policy applied. A FAIL blocks the
-keep before the commit; a crash, a timeout or no explicit PASS or FAIL is insufficient, so
-it leaves no receipt and never blocks.
+producer's text, reasoning or score. Its script runs through `orchestration/sandbox.py`
+only behind a real boundary: inside CLK's container, or a throwaway container with no
+network, the worktree mounted read-only, a writable scratch dir and a short allow-list
+environment (PATH, HOME, LANG; never provider keys). With no container the checker is
+insufficient and the script does not run. A FAIL blocks the keep before the commit; a
+crash, a timeout or no explicit PASS or FAIL is insufficient, so it leaves no receipt and
+never blocks.
 
 ## Budgets
 
