@@ -1456,6 +1456,23 @@ def test_a_timed_out_model_leaves_only_the_command_receipt(
 
 
 @pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_normal_critic_answer_is_not_a_failure(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration import receipts
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "receiptnormal", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], verifier_text="0 failed, one failure mode to watch",
+        monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    assert [r.kind for r in receipts.read(paths)] == ["command"]
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
 def test_a_fail_blocks_before_any_commit_without_a_worktree(
     tmp_path: Path, monkeypatch, loop_name: str
 ) -> None:

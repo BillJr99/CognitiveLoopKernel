@@ -28,25 +28,31 @@ from ..log import get_logger, log_exception
 
 logger = get_logger(__name__)
 
-#: An explicit PASS in a verifier's text (QA writes "PASS / FAIL with reasons").
-_VERDICT_PASS_RE = re.compile(r"\bPASS(ED)?\b", re.IGNORECASE)
-#: An explicit FAIL wins over a PASS in the same text.
-_VERDICT_FAIL_RE = re.compile(r"\bFAIL(ED|URE)?\b", re.IGNORECASE)
+#: A verdict only at the START of a line, with an optional label before it.
+#: "12 passed, 0 failed", "no failures" and "Fail rate 0%" are not verdicts.
+_VERDICT_RE = re.compile(
+    r"^[\s>#*_`-]*(?:(?:final\s+)?(?:verdict|result|status|qa)[\s*_`]*[:=-][\s*_`]*)?"
+    r"(PASS|FAIL)(?:ED)?(?![\w/])(?!\s*/\s*(?:PASS|FAIL))"
+    r"(?!\s*(?:rate|criteria|modes?|cases?)\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def parse_verdict(text: str) -> Optional[str]:
     """Read a verifier's explicit verdict: ``"pass"``, ``"fail"`` or None.
 
-    FAIL wins when both appear. No explicit verdict means no model receipt at
-    all: an insufficient opinion is never a pass and never a fail.
+    A verdict counts only at the start of a line ("FAIL: login" yes,
+    "12 passed, 0 failed" no). Any fail line wins. No verdict line means no model
+    receipt at all: an insufficient opinion is never a pass and never a fail.
     """
     if not text:
         return None
-    if _VERDICT_FAIL_RE.search(text):
+    verdicts = [m.group(1).upper() for m in _VERDICT_RE.finditer(text)]
+    if not verdicts:
+        return None
+    if any(v.startswith("FAIL") for v in verdicts):
         return "fail"
-    if _VERDICT_PASS_RE.search(text):
-        return "pass"
-    return None
+    return "pass"
 
 
 @dataclass

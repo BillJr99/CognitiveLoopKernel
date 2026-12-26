@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from clk_harness.config import Paths
 from clk_harness.orchestration import receipts
 from clk_harness.orchestration.receipts import Receipt
@@ -140,16 +142,25 @@ def test_receipt_time_field(tmp_path: Path) -> None:
 # --- verdict parsing -------------------------------------------------------
 
 
-def test_fail_wins_over_pass() -> None:
-    assert receipts.parse_verdict("PASS but FAIL: one test broken") == "fail"
-    assert receipts.parse_verdict("PASS: all green") == "pass"
-    assert receipts.parse_verdict("FAIL: broken") == "fail"
-
-
-def test_no_explicit_verdict_is_none() -> None:
-    assert receipts.parse_verdict("looks good overall") is None
-    assert receipts.parse_verdict("") is None
-    assert receipts.parse_verdict(None) is None
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("PASS", "pass"),
+        ("**PASS** all good, 0 failed", "pass"),
+        ("Verdict: FAIL\nlogin broken", "fail"),
+        ("12 passed, 0 failed", None),
+        ("The failure mode is X", None),
+        ("Failure modes considered", None),
+        ("PASS / FAIL with reasons", None),
+        ("## Result: PASS\nno failures", "pass"),
+        ("PASS\nFAIL: login", "fail"),
+        ("- FAILED: build", "fail"),
+        ("Tests pass.", None),
+        ("Fail rate 0%", None),
+    ],
+)
+def test_parse_verdict_table(text, expected) -> None:
+    assert receipts.parse_verdict(text) == expected
 
 
 # --- the rules -------------------------------------------------------------

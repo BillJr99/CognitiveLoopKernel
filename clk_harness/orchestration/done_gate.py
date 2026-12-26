@@ -40,6 +40,9 @@ logger = get_logger(__name__)
 _EXCLUDE_TOP = {".clk", ".git", "node_modules", "__pycache__", ".pytest_cache", "venv", ".venv"}
 _STATEISH_ROOT_FILES = {"PROGRESS.md", "DECISIONS.md", "MISSION.md", "CHARTER.md"}
 _TODO_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK|PLACEHOLDER)\b", re.IGNORECASE)
+#: The done-gate's own QA body patterns, unchanged from before receipts.
+_QA_PASS_RE = re.compile(r"\bPASS(ED)?\b", re.IGNORECASE)
+_QA_FAIL_RE = re.compile(r"\bFAIL(ED|URE)?\b", re.IGNORECASE)
 
 
 @dataclass
@@ -105,7 +108,8 @@ def has_qa_pass(paths: Paths) -> bool:
         return False
     if not qa_posts:
         return False
-    return _receipts.parse_verdict(qa_posts[-1].body or "") == "pass"
+    body = qa_posts[-1].body or ""
+    return bool(_QA_PASS_RE.search(body)) and not _QA_FAIL_RE.search(body)
 
 
 def _head_sha(root: Path) -> Optional[str]:

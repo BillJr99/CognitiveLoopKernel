@@ -279,9 +279,9 @@ subject (experiment n), the commit sha, the producer agent, the verifier (the
 gate command, or the critic/qa agent), the kind (command or model), the
 strength (strong for a command that ran, weak for a model opinion), the
 verdict and the time. The gate command is a strong receipt. A verifier's
-explicit PASS or FAIL is a weak one; a verifier that returns no explicit
-verdict leaves no model receipt, so an outage does not throw away a good
-result. A receipt where the producer equals the verifier does not count, so
+explicit PASS or FAIL at the start of a line is a weak one; a verifier that
+returns no explicit verdict leaves no model receipt, so an outage does not
+throw away a good result. A receipt where the producer equals the verifier does not count, so
 the producer's own pass never verifies itself. A FAIL blocks a keep, passes do
 not outvote, and a receipt for a commit outside HEAD's history does not count.
 The done-gate's ralph pass looks for a counting, passing receipt for the newest
