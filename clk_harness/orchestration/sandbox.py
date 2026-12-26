@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Tuple
@@ -95,11 +96,11 @@ _CHECKER_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
 def _checker_container_command(
-    worktree: Path, script_name: str, scratch: Path, image: str
+    worktree: Path, script_name: str, scratch: Path, image: str, name: str
 ) -> list:
     """The throwaway container: no network, read-only worktree, scratch writable."""
     return [
-        "docker", "run", "--rm",
+        "docker", "run", "--rm", "--name", name,
         "--network", "none",
         "--read-only",
         "--cap-drop", "ALL",
@@ -176,11 +177,17 @@ def run_sandboxed(
             staged.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
         except Exception as exc:
             return SandboxedRun(None, "", True, f"could not stage the script: {exc}")
-        cmd = _checker_container_command(worktree, staged.name, scratch, image)
+        name = f"clk-checker-{uuid.uuid4().hex}"
+        cmd = _checker_container_command(worktree, staged.name, scratch, image, name)
         runner = container_runner or _default_container_runner
         try:
             r = runner(cmd, timeout=timeout)
         except subprocess.TimeoutExpired:
+            # The timeout ends only the docker client; the container runs on.
+            try:
+                runner(["docker", "kill", name], timeout=30)
+            except Exception as exc:
+                logger.warning("checker: could not stop container %s: %s", name, exc)
             return SandboxedRun(None, "", True, "timeout")
         except Exception as exc:
             return SandboxedRun(None, "", True, str(exc))

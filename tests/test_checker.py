@@ -155,7 +155,7 @@ def test_no_container_tool_is_insufficient_and_the_script_does_not_run(tmp_path:
 
 def test_the_container_command_is_confined(tmp_path: Path) -> None:
     cmd = sandbox._checker_container_command(
-        tmp_path / "wt", "check.py", tmp_path / "scratch", "clk",
+        tmp_path / "wt", "check.py", tmp_path / "scratch", "clk", "clk-checker-x",
     )
     joined = " ".join(cmd)
     assert "--network none" in joined
@@ -213,6 +213,28 @@ def test_a_timeout_is_insufficient(tmp_path: Path) -> None:
 
 
 # --- run_checker -----------------------------------------------------------
+
+
+def test_a_timeout_stops_the_container_not_only_the_docker_client(tmp_path: Path) -> None:
+    from clk_harness.policy import Policy
+
+    script = tmp_path / "loop.py"
+    script.write_text("while True: pass", encoding="utf-8")
+    calls = []
+
+    def runner(cmd, timeout=None):
+        calls.append([str(part) for part in cmd])
+        if cmd[1] == "run":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    r = sandbox.run_sandboxed(
+        script, tmp_path, policy=Policy(paths=_paths(tmp_path)), timeout=1,
+        docker_available_fn=lambda: True, container_runner=runner,
+    )
+    assert r.insufficient and r.reason == "timeout"
+    name = calls[0][calls[0].index("--name") + 1]
+    assert calls[1:] == [["docker", "kill", name]]
 
 
 def test_no_worktree_is_insufficient(tmp_path: Path) -> None:
