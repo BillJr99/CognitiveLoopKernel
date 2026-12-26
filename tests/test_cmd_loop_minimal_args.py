@@ -23,7 +23,6 @@ def test_cmd_loop_minimal_namespace_has_no_missing_attrs(tmp_path: Path, monkeyp
     monkeypatch.setattr(cli, "init_log_file", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_make_runner", lambda p: object())
     monkeypatch.setattr(cli, "_make_evaluator", lambda p: object())
-    monkeypatch.setattr(cli, "_score_main_branch", lambda *a, **k: 0.0)
     try:
         cli.cmd_loop(argparse.Namespace(mode="ralph", max_iterations=1, dry_run=False))
     except AttributeError as exc:  # the regression under test
