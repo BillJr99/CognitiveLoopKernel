@@ -18,7 +18,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from ..config import Paths
 from ..utils.logging_utils import log_exception
@@ -121,6 +121,7 @@ def compare_signals(
     exp_metric: Optional[float], main_metric: Optional[float],
     exp_rubric: Optional[float], main_rubric: Optional[float],
     margin: float = MARGIN,
+    main_kept: bool = False,
 ) -> tuple:
     """Compare experiment signals against main signals on the same basis.
 
@@ -137,9 +138,11 @@ def compare_signals(
         return "keep", "greenfield: main gate weak or red, experiment gate green"
 
     # An overnight success with only the gate measured: both green and nothing
-    # measured against it, so it commits (round 1 M3).
+    # measured against it, so it commits once (round 1 M3). A later round with
+    # the same bare signals is not an improvement.
     if (
-        exp_gate_ok is True and main_gate_ok is True
+        not main_kept
+        and exp_gate_ok is True and main_gate_ok is True
         and not exp_gate_weak and not main_gate_weak
         and exp_metric is None and main_metric is None
         and exp_rubric is None and main_rubric is None
@@ -281,6 +284,33 @@ def score_main(
                 )
             except Exception:
                 pass
+
+def decide_run(
+    exp_score: float,
+    exp_signals: Signals,
+    main_signals: Signals,
+    main_score: Optional[float],
+    margin: float = MARGIN,
+    main_kept: bool = False,
+) -> Tuple[str, str]:
+    """Decide one run once, for the record and for the loop's action.
+
+    An explicit number decides by number alone; otherwise the same
+    :func:`compare_signals` gives both the outcome and its reason, so the two
+    can never disagree (round 3 M1).
+    """
+    if main_score is not None:
+        outcome = "keep" if decide(exp_score, main_score, margin) == "keep" else "discard"
+        return outcome, f"score {exp_score:.3f} vs main {main_score:.3f} (margin {margin:.3f})"
+    return compare_signals(
+        exp_signals.gate_ok, exp_signals.gate_weak,
+        main_signals.gate_ok, main_signals.gate_weak,
+        exp_signals.metric, main_signals.metric,
+        exp_signals.rubric, main_signals.rubric,
+        margin,
+        main_kept,
+    )
+
 
 def parse_score(text: str) -> Optional[float]:
     """Read a critic's ``SCORE: <0..1>`` line, or ``None`` when absent."""

@@ -38,8 +38,7 @@ from .scoring import (
     MARGIN,
     Signals,
     bind_worktree,
-    compare_signals,
-    decide,
+    decide_run,
     metric_command,
     parse_score,
     run_metric,
@@ -66,6 +65,7 @@ class IterationOutcome:
     reason: str = ""
     branch: Optional[str] = None
     signals: Optional["Signals"] = None
+    outcome: str = ""
 
 
 class RalphLoop:
@@ -94,6 +94,10 @@ class RalphLoop:
         self.metric_cmd = metric_cmd if metric_cmd is not None else metric_command(paths.root)
         self.objective = objective
         self.main_score = main_score
+        # The number to show for main: the explicit score, or the best kept
+        # run. It never drives the decision in signals mode (round 3 H1).
+        self.main_display: Optional[float] = main_score
+        self.main_kept = False
         self.experiments = ExperimentsAPI(paths.root)
         self.experiments._objective = objective
         # Slice 7: caps on by default; the file-backed store resumes with the
@@ -136,10 +140,16 @@ class RalphLoop:
         # No baseline dispatch when the budget is already exhausted (M1).
         if self.main_score is None and not dry_run and not self.budget.exhausted():
             before = self._session_totals()
-            self.main_signals = score_main(
-                self.runner, self.evaluator, "qa",
-                self.paths.root, self.metric_cmd, dry_run=dry_run,
-            )
+            try:
+                self.main_signals = score_main(
+                    self.runner, self.evaluator, "qa",
+                    self.paths.root, self.metric_cmd, dry_run=dry_run,
+                )
+            except Exception as exc:
+                # A baseline that cannot be measured leaves the signals empty;
+                # the loop goes on (round 3 M2).
+                log_exception("orchestration.ralph_loop.score_main", exc)
+                self.main_signals = Signals()
             self._charge_budget(before)
         else:
             # An explicit main_score decides by number alone (H2); a dry run
@@ -168,30 +178,24 @@ class RalphLoop:
             self._charge_budget(before)
             self._record(outcome)
             if active is not None:
-                if self.main_score is not None:
-                    # Explicit main_score decides by numeric comparison.
-                    decided = "keep" if decide(outcome.score, self.main_score, self.margin) == "keep" else "discard"
-                    if decided == "keep" and not outcome.committed:
-                        decided = "discard"
-                else:
-                    exp_signals = outcome.signals or Signals()
-                    main_signals = getattr(self, "main_signals", None) or Signals()
-                    decided, cmp_reason = compare_signals(
-                        exp_signals.gate_ok, exp_signals.gate_weak,
-                        main_signals.gate_ok, main_signals.gate_weak,
-                        exp_signals.metric, main_signals.metric,
-                        exp_signals.rubric, main_signals.rubric,
-                        self.margin,
-                    )
-                    if decided == "keep" and not outcome.committed:
-                        decided = "discard"
+                # The decision was made once, in _iterate, by the one rule for
+                # both modes; here it is only acted on (round 3 M1).
+                decided = outcome.outcome or "discard"
+                if decided == "keep" and not outcome.committed:
+                    decided = "discard"
                 try:
                     if decided == "keep":
                         api.keep(active.n, outcome.score, outcome.reason)
-                        # main takes the kept experiment's signals, not only its number.
-                        if self.main_score is None and outcome.signals is not None:
-                            self.main_signals = outcome.signals
-                        self.main_score = max(self.main_score or 0.0, outcome.score)
+                        # main takes the kept experiment's signals, not only its
+                        # number; the number is for display only. An explicit
+                        # main_score stays the number it was and moves with it.
+                        if self.main_score is None:
+                            if outcome.signals is not None:
+                                self.main_signals = outcome.signals
+                                self.main_kept = True
+                        else:
+                            self.main_score = max(self.main_score, outcome.score)
+                        self.main_display = max(self.main_display or 0.0, outcome.score)
                     else:
                         api.discard(active.n, outcome.score, outcome.reason)
                 except Exception as exc:
@@ -487,13 +491,7 @@ class RalphLoop:
             rubric=rubric_score,
         )
         main_signals = getattr(self, "main_signals", None) or Signals()
-        outcome, reason = compare_signals(
-            exp_signals.gate_ok, exp_signals.gate_weak,
-            main_signals.gate_ok, main_signals.gate_weak,
-            exp_signals.metric, main_signals.metric,
-            exp_signals.rubric, main_signals.rubric,
-            self.margin,
-        )
+        outcome, reason = decide_run(value, exp_signals, main_signals, self.main_score, self.margin, self.main_kept)
         if not eval_result.ok:
             reason = "gate failed"
 
@@ -543,8 +541,9 @@ class RalphLoop:
             sha_before=before,
             sha_after=head_sha(commit_root),
             score=value,
-            main_score=self.main_score or 0.0,
+            main_score=self.main_display or 0.0,
             signals=exp_signals,
+            outcome=outcome,
             reason=reason,
             branch=(experiment.branch if experiment is not None else None),
         )

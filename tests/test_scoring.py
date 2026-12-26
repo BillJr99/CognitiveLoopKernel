@@ -770,6 +770,184 @@ def test_weak_against_weak_decided_by_metric_rubric_only() -> None:
     assert outcome == "keep", reason
 
 
+def test_ralph_fair_scoring_keeps_using_signals_after_a_keep(tmp_path: Path, monkeypatch) -> None:
+    """A kept round must not turn later rounds into the number-only comparison."""
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration import scoring
+    from clk_harness.orchestration.evaluator import Evaluator
+    from clk_harness.orchestration.ralph_loop import RalphLoop
+
+    project = _make_git_project(tmp_path / "ralph_fair")
+    paths = Paths(project)
+    paths.ensure()
+    (project / "metric.txt").write_text("0.5", encoding="utf-8")
+    subprocess.run(["git", "add", "metric.txt"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "add metric.txt"], cwd=project, check=True)
+    rounds = ["improved", "improved", "better"]
+    scores = {"improved": 0.5, "better": 0.6}
+    state = {"i": 0}
+
+    class Runner:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent, objective, **kwargs):
+            extra = kwargs.get("extra") or {}
+            if agent == "ralph":
+                txt = "Objective: improve app.txt."
+            elif agent == "engineer":
+                content = rounds[min(state["i"], len(rounds) - 1)]
+                state["i"] += 1
+                (self.paths.root / "app.txt").write_text(content + "\n", encoding="utf-8")
+                (self.paths.root / "metric.txt").write_text(
+                    str({"improved": 0.9, "better": 0.95}.get(content, 0.5)), encoding="utf-8"
+                )
+                txt = "Updated app.txt."
+            elif extra.get("baseline"):
+                txt = "Reviewed the baseline."
+            else:
+                content = (self.paths.root / "app.txt").read_text(encoding="utf-8").strip()
+                txt = f"Reviewed.\nSCORE: {scores.get(content, 0.0)}"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "engineer" else [],
+            )
+
+    metric_cmd = "python3 -c \"print(open('metric.txt').read())\""
+    gate_cmd = "python3 -c \"open('app.txt').read()\""
+    calls = []
+    original = scoring.compare_signals
+
+    def counted(*a, **k):
+        calls.append(1)
+        return original(*a, **k)
+
+    monkeypatch.setattr(scoring, "compare_signals", counted)
+    loop = RalphLoop(
+        paths, Runner(), Evaluator(project, default_checks=[gate_cmd]),
+        max_iterations=3, margin=0.02, metric_cmd=metric_cmd,
+    )
+    outcomes = loop.run(dry_run=False)
+    assert [o.outcome for o in outcomes] == ["keep", "discard", "keep"]
+    assert len(calls) == 3, "each round must be decided by compare_signals"
+    assert loop.main_score is None, "signals mode keeps main_score None"
+
+
+def test_autoresearch_fair_scoring_keeps_using_signals_after_a_keep(tmp_path: Path, monkeypatch) -> None:
+    """A kept round must not turn later rounds into the number-only comparison."""
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration import scoring
+    from clk_harness.orchestration.autoresearch_loop import AutoresearchLoop
+    from clk_harness.orchestration.evaluator import Evaluator
+
+    project = _make_git_project(tmp_path / "auto_fair")
+    paths = Paths(project)
+    paths.ensure()
+    (project / "metric.txt").write_text("0.5", encoding="utf-8")
+    subprocess.run(["git", "add", "metric.txt"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "add metric.txt"], cwd=project, check=True)
+    rounds = ["improved", "improved", "better"]
+    scores = {"improved": 0.5, "better": 0.6}
+    state = {"i": 0}
+
+    class Runner:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent, objective, **kwargs):
+            extra = kwargs.get("extra") or {}
+            if agent == "ralph":
+                txt = "Question: improve app.txt?"
+            elif agent == "analyst":
+                content = rounds[min(state["i"], len(rounds) - 1)]
+                state["i"] += 1
+                (self.paths.root / "app.txt").write_text(content + "\n", encoding="utf-8")
+                (self.paths.root / "metric.txt").write_text(
+                    str({"improved": 0.9, "better": 0.95}.get(content, 0.5)), encoding="utf-8"
+                )
+                txt = "Applied the edit."
+            elif extra.get("baseline"):
+                txt = "Reviewed the baseline."
+            else:
+                content = (self.paths.root / "app.txt").read_text(encoding="utf-8").strip()
+                txt = f"Critique complete.\nSCORE: {scores.get(content, 0.0)}"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "analyst" else [],
+            )
+
+    metric_cmd = "python3 -c \"print(open('metric.txt').read())\""
+    gate_cmd = "python3 -c \"open('app.txt').read()\""
+    calls = []
+    original = scoring.compare_signals
+
+    def counted(*a, **k):
+        calls.append(1)
+        return original(*a, **k)
+
+    monkeypatch.setattr(scoring, "compare_signals", counted)
+    loop = AutoresearchLoop(
+        paths, Runner(), Evaluator(project, default_checks=[gate_cmd]),
+        max_iterations=3, margin=0.02, metric_cmd=metric_cmd,
+    )
+    exps = loop.run(dry_run=False)
+    assert [e.outcome for e in exps] == ["keep", "discard", "keep"]
+    assert len(calls) == 3, "each round must be decided by compare_signals"
+    assert loop.main_score is None, "signals mode keeps main_score None"
+
+
+def test_a_baseline_that_raises_does_not_stop_the_loop(tmp_path: Path, monkeypatch) -> None:
+    """A worktree or runner failure while scoring main leaves it unmeasured."""
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration import ralph_loop as rl
+    from clk_harness.orchestration.evaluator import Evaluator
+    from clk_harness.orchestration.ralph_loop import RalphLoop
+
+    project = _make_git_project(tmp_path / "ralph_baseline_raise")
+    paths = Paths(project)
+    paths.ensure()
+
+    class Runner:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent, objective, **kwargs):
+            if agent == "engineer":
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                (self.paths.root / "metric.txt").write_text("0.9", encoding="utf-8")
+                txt = "Updated app.txt."
+            elif agent == "ralph":
+                txt = "Objective: improve app.txt."
+            else:
+                txt = "Reviewed.\nSCORE: 0.5"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "engineer" else [],
+            )
+
+    def boom(*a, **k):
+        raise RuntimeError("baseline exploded")
+
+    monkeypatch.setattr(rl, "score_main", boom)
+    loop = RalphLoop(
+        paths, Runner(), Evaluator(project, default_checks=["python3 -c \"open('app.txt').read()\""]),
+        max_iterations=1, margin=0.02, metric_cmd="python3 -c \"print(open('metric.txt').read())\"",
+    )
+    outcomes = loop.run(dry_run=False)
+    assert len(outcomes) == 1
+    assert loop.main_signals.gate_ok is None
+    assert outcomes[0].outcome in ("keep", "discard")
+
+
 def test_explicit_main_score_decides() -> None:
     """With an explicit number, experiment's score must beat it by the margin."""
     from clk_harness.orchestration.scoring import decide

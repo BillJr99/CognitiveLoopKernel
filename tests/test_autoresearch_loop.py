@@ -130,6 +130,7 @@ def test_experiment_fields_and_record_shape() -> None:
         "reason": "",
         "branch": None,
         "signals": None,
+        "outcome": "",
     }
 
 

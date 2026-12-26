@@ -33,8 +33,7 @@ from .scoring import (
     MARGIN,
     Signals,
     bind_worktree,
-    compare_signals,
-    decide,
+    decide_run,
     metric_command,
     parse_score,
     run_metric,
@@ -58,6 +57,7 @@ class Experiment:
     reason: str = ""
     branch: Optional[str] = None
     signals: Optional["Signals"] = None
+    outcome: str = ""
 
 
 class AutoresearchLoop:
@@ -82,6 +82,10 @@ class AutoresearchLoop:
         self.metric_cmd = metric_cmd if metric_cmd is not None else metric_command(paths.root)
         self.objective = objective
         self.main_score = main_score
+        # The number to show for main: the explicit score, or the best kept
+        # run. It never drives the decision in signals mode (round 3 H1).
+        self.main_display: Optional[float] = main_score
+        self.main_kept = False
         self.experiments = ExperimentsAPI(paths.root)
         self.experiments._objective = objective
         # Slice 7: caps on by default; resumed from .clk/state/budget.json.
@@ -105,10 +109,16 @@ class AutoresearchLoop:
         # No baseline dispatch when the budget is already exhausted (M1).
         if self.main_score is None and not dry_run and not self.budget.exhausted():
             before = self._session_totals()
-            self.main_signals = score_main(
-                self.runner, self.evaluator, "critic",
-                self.paths.root, self.metric_cmd, dry_run=dry_run,
-            )
+            try:
+                self.main_signals = score_main(
+                    self.runner, self.evaluator, "critic",
+                    self.paths.root, self.metric_cmd, dry_run=dry_run,
+                )
+            except Exception as exc:
+                # A baseline that cannot be measured leaves the signals empty;
+                # the loop goes on (round 3 M2).
+                log_exception("orchestration.autoresearch_loop.score_main", exc)
+                self.main_signals = Signals()
             self._charge_budget(before)
         else:
             # An explicit main_score decides by number alone (H2); a dry run
@@ -128,41 +138,29 @@ class AutoresearchLoop:
             self._charge_budget(before)
             self._record(exp)
             if active is not None:
-                # Every real experiment is decided, committed or not: a failed gate
-                # still records a discard with its branch kept for reference.
-                if self.main_score is not None:
-                    # Explicit main_score decides outcome by numeric comparison.
-                    outcome = "keep" if decide(exp.score, self.main_score, self.margin) == "keep" else "discard"
-                    if outcome == "keep" and not exp.committed:
-                        outcome = "discard"
-                    if outcome == "keep":
+                # Every real experiment is decided, committed or not: a failed
+                # gate still records a discard with its branch kept for
+                # reference. The decision was made once, in _step (round 3 M1).
+                outcome = exp.outcome or "discard"
+                if outcome == "keep" and not exp.committed:
+                    outcome = "discard"
+                if outcome == "keep":
+                    try:
                         api.keep(active.n, exp.score, exp.reason)
-                        # Main takes the kept experiment's score for the next iteration.
-                        self.main_score = max(self.main_score, exp.score)
-                    else:
-                        api.discard(active.n, exp.score, exp.reason)
+                        # Main takes the kept experiment's signals, not only its
+                        # number; the number is for display only. An explicit
+                        # main_score stays the number it was and moves with it.
+                        if self.main_score is None:
+                            if exp.signals is not None:
+                                self.main_signals = exp.signals
+                                self.main_kept = True
+                        else:
+                            self.main_score = max(self.main_score, exp.score)
+                        self.main_display = max(self.main_display or 0.0, exp.score)
+                    except Exception as exc:
+                        log_exception("autoresearch.keep", exc)
                 else:
-                    exp_signals = exp.signals or Signals()
-                    main_signals = getattr(self, "main_signals", None) or Signals()
-                    outcome, cmp_reason = compare_signals(
-                        exp_signals.gate_ok, exp_signals.gate_weak,
-                        main_signals.gate_ok, main_signals.gate_weak,
-                        exp_signals.metric, main_signals.metric,
-                        exp_signals.rubric, main_signals.rubric,
-                        self.margin,
-                    )
-                    if outcome == "keep" and not exp.committed:
-                        outcome = "discard"
-                    if outcome == "keep":
-                        try:
-                            api.keep(active.n, exp.score, exp.reason)
-                            # Main takes the kept experiment's signals, not only its number.
-                            self.main_signals = exp_signals
-                            self.main_score = max(self.main_score or 0.0, exp.score)
-                        except Exception as exc:
-                            log_exception("autoresearch.keep", exc)
-                    else:
-                        api.discard(active.n, exp.score, exp.reason)
+                    api.discard(active.n, exp.score, exp.reason)
             if (self.paths.state / "done.md").exists():
                 break
         return out
@@ -287,23 +285,8 @@ class AutoresearchLoop:
             metric=metric_value,
             rubric=rubric_score,
         )
-        if self.main_score is not None:
-            # Explicit main_score decides by numeric comparison.
-            outcome = "keep" if decide(value, self.main_score, self.margin) == "keep" else "discard"
-            reason = (
-                "gate failed" if eval_result is not None and not eval_result.ok
-                else f"score {value:.3f} vs main {self.main_score:.3f} "
-                     f"(margin {self.margin:.3f})"
-            )
-        else:
-            main_signals = getattr(self, "main_signals", None) or Signals()
-            outcome, reason = compare_signals(
-                exp_signals.gate_ok, exp_signals.gate_weak,
-                main_signals.gate_ok, main_signals.gate_weak,
-                exp_signals.metric, main_signals.metric,
-                exp_signals.rubric, main_signals.rubric,
-                self.margin,
-            )
+        main_signals = getattr(self, "main_signals", None) or Signals()
+        outcome, reason = decide_run(value, exp_signals, main_signals, self.main_score, self.margin, self.main_kept)
         if eval_result is not None and not eval_result.ok:
             reason = "gate failed"
 
@@ -337,7 +320,7 @@ class AutoresearchLoop:
                 agent="autoresearch",
                 iteration=idx,
                 score=value,
-                main_score=self.main_score,
+                main_score=self.main_display or 0.0,
                 reason=reason,
             )
             log(f"autoresearch #{idx}: discarded ({reason}); branch kept", level="WARN")
@@ -350,16 +333,17 @@ class AutoresearchLoop:
             finding=finding_preview,
             committed=committed,
             score=value,
-            main_score=self.main_score or 0.0,
+            main_score=self.main_display or 0.0,
             reason=reason,
             branch=(experiment.branch if experiment is not None else None),
             signals=exp_signals,
+            outcome=outcome,
         )
         self.experiments.log_run(
             n,
             idea=question,
             score=value,
-            main_score=self.main_score or 0.0,
+            main_score=self.main_display or 0.0,
             outcome=outcome,
             reason=reason,
         )
