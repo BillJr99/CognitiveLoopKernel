@@ -207,30 +207,6 @@ def _setup_local_venv(paths: Paths) -> bool:
         return False
 
 
-def _score_main_branch(
-    runner, evaluator, metric_cmd, root: Path,
-) -> float:
-    """Score main with the gate and the project's metric, when one is configured."""
-    resolved = metric_cmd if metric_cmd is not None else metric_command(root)
-    """Score main through the same gate and metric as an experiment.
-
-    The rubric is scored by the critic on a branch, so main gets no rubric
-    term; the comparison stays apples to apples because a run's rubric weight
-    only ever adds to its own score.
-    """
-    result = evaluator.run()
-    metric_value = run_metric(root, resolved) if resolved and result.ok else None
-    return score(result, metric_value, None)
-
-def _make_runner(paths: Paths) -> AgentRunner:
-    return AgentRunner(
-        paths=paths,
-        agents_cfg=load_agents_config(paths),
-        providers_cfg=load_providers_config(paths),
-        clk_cfg=load_clk_config(paths),
-    )
-
-
 def _make_evaluator(paths: Paths) -> Evaluator:
     cfg = load_clk_config(paths)
     checks = cfg.get("validation_checks") or []
@@ -1004,7 +980,7 @@ def cmd_loop(args: argparse.Namespace) -> int:
         main_score = 0.0  # dry run uses 0.0 as baseline; no scoring
     else:
         main_score = None  # loop will score main itself
-        # No _score_main_branch call: the loop will score main itself
+        # The loop will score main itself
 
     if args.mode == "ralph":
         loop = RalphLoop(

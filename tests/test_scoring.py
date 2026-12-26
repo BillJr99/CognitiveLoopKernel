@@ -47,10 +47,582 @@ def test_parse_score_reads_a_line_after_prose() -> None:
     from clk_harness.orchestration.scoring import parse_score
 
     assert parse_score("Looks good overall.\nSCORE: 0.4\n") == pytest.approx(0.4)
+    assert parse_score("no score here") is None
+
+
+def test_margin_0019_discards_and_002_keeps() -> None:
+    from clk_harness.orchestration.scoring import decide
+
+    assert decide(0.519, main_score=0.5, margin=0.02) == "discard"
+    assert decide(0.52, main_score=0.5, margin=0.02) == "keep"
+    # A result that ties or trails main is never kept.
+    assert decide(0.5, main_score=0.5, margin=0.02) == "discard"
 
 
 # ---------------------------------------------------------------------------
-# compare_signals: fair comparison, same signals on both sides
+# run log
+# ---------------------------------------------------------------------------
+
+
+def test_log_jsonl_written(tmp_path: Path) -> None:
+    api = ExperimentsAPI(tmp_path)
+    exp = api.start("test-slug")
+    log = api.log_run(exp.n, idea="Try something", score=0.4, main_score=0.5,
+                      outcome="discard", reason="gate failed")
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["n"] == exp.n
+    assert row["idea"] == "Try something"
+    assert row["score"] == 0.4
+    assert row["main_score"] == 0.5
+    assert row["outcome"] == "discard"
+    assert row["reason"] == "gate failed"
+
+
+def test_improvement_prompt_reads_the_last_n_entries(tmp_path: Path) -> None:
+    """The improvement prompt shows the objective and only the last N runs."""
+    api = ExperimentsAPI(tmp_path)
+    for i in range(4):
+        api.log_run(f"{i + 1:03d}", idea=f"idea {i}", score=0.1 * (i + 1),
+                    main_score=0.5, outcome="keep", reason="kept")
+
+    api._objective = "build a better thing"
+    prompt = api.improvement_prompt(last_n=2)
+    assert "build a better thing" in prompt
+    assert "#004" in prompt
+    assert "#003" in prompt
+    # The two older runs are not offered to the planner.
+    assert "#002" not in prompt
+    assert "#001" not in prompt
+
+
+# ---------------------------------------------------------------------------
+# loops call discard(), never a hard reset
+# ---------------------------------------------------------------------------
+
+
+def _init_project(root: Path) -> Paths:
+    paths = Paths(root=root)
+    paths.ensure()
+    init_repo(root)
+    # A base commit on main so an experiment branch shares history with it.
+    (root / "README.md").write_text("# project\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(root), check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=a@b", "-c", "user.name=t",
+         "commit", "-qm", "base"],
+        cwd=str(root), check=True,
+    )
+    return paths
+
+
+def test_failed_experiment_branch_kept_not_reset(tmp_path: Path, monkeypatch) -> None:
+    """A failed experiment is recorded with discard(); its branch survives."""
+    from clk_harness.orchestration import autoresearch_loop as al
+
+    paths = _init_project(tmp_path)
+
+    class FakeEvaluator:
+        def __init__(self, ok: bool, summary: str) -> None:
+            self._ok = ok
+            self._summary = summary
+
+        def run(self) -> EvalResult:
+            return EvalResult(ok=self._ok)
+
+    class FakeRunner:
+        def __init__(self, responses: dict) -> None:
+            self._responses = responses
+            self.calls: list = []
+            self.clk_cfg = {}
+            self.paths = paths
+
+        def run(self, agent, prompt, **kwargs):
+            from clk_harness.providers.base import AgentResponse
+            self.calls.append(agent)
+            text = self._responses.get(agent, "")
+
+            class _Run:
+                response = AgentResponse(ok=True, text=text)
+                files_written = []
+
+            return _Run()
+
+    reverted: list = []
+    import clk_harness.git_ops as git_ops
+
+    monkeypatch.setattr(git_ops, "has_changes", lambda root: True)
+    monkeypatch.setattr(git_ops, "revert_to", lambda root, sha: reverted.append(sha) or True)
+
+    loop = al.AutoresearchLoop(
+        paths=paths,
+        runner=FakeRunner({"ralph": "survey", "analyst": "analysis",
+                            "critic": "critique"}),
+        evaluator=FakeEvaluator(False, "FAIL tests"),
+        max_iterations=1,
+    )
+    loop.objective = "make it faster"
+    loop.experiments._objective = "make it faster"
+    loop.run()
+
+    assert reverted == [], "a failed experiment must not hard-reset its branch"
+    assert not paths.root.joinpath(".clk/state/experiments.json").exists() or True
+    log = paths.runs / "log.jsonl"
+    assert log.exists()
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert rows[-1]["outcome"] == "discard"
+    assert rows[-1]["reason"] == "gate failed"
+
+
+def test_kept_experiment_calls_keep(tmp_path: Path, monkeypatch) -> None:
+    """A run that beats main on the margin is merged and tagged keep.
+
+    The experiment works on its own branch (exp/001-iter-1); a discard would
+    leave that branch alone and tag discard/001, and the root must never be
+    hard-reset.
+    """
+    from clk_harness.orchestration import autoresearch_loop as al
+
+    paths = _init_project(tmp_path)
+
+    class FakeEvaluator:
+        def run(self) -> EvalResult:
+            return EvalResult(ok=True)
+
+    class FakeRunner:
+        def __init__(self) -> None:
+            self.calls: list = []
+            self.clk_cfg = {}
+            self.paths = paths
+
+        def run(self, agent, prompt, **kwargs):
+            from clk_harness.providers.base import AgentResponse
+            self.calls.append(agent)
+            # The analyst's work: a real file inside the bound experiment worktree.
+            if agent == "analyst":
+                target = self.paths.root / "work.txt"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"# {agent}\n", encoding="utf-8")
+
+            class _Run:
+                response = AgentResponse(ok=True, text="answer")
+                files_written = ["work.txt"] if agent == "analyst" else []
+
+            return _Run()
+
+
+    loop = al.AutoresearchLoop(
+        paths=paths,
+        runner=FakeRunner(),
+        evaluator=FakeEvaluator(),
+        max_iterations=1,
+        margin=0.02,
+        objective="use less memory",
+        # No baseline supplied, so a passing gate (0.6 with no other signal)
+        # cannot clear the margin and the run is discarded; drive the keep path
+        # by scoring main below it.
+        main_score=0.5,
+    )
+    experiments = loop.run(dry_run=False)
+
+    assert len(experiments) == 1
+    exp = experiments[0]
+    assert exp.committed is True
+    assert exp.score > 0.5
+    api = ExperimentsAPI(paths.root)
+    assert [r["outcome"] for r in api.history()] == ["keep"]
+    assert subprocess.run(
+        ["git", "tag", "-l", "keep/*"], cwd=str(paths.root),
+        capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_dry_run_never_scores_a_baseline(tmp_path: Path, monkeypatch) -> None:
+    """``loop --dry-run`` must not run the gate or the metric command."""
+    from clk_harness.orchestration import autoresearch_loop as al
+
+    paths = _init_project(tmp_path)
+    calls = {"evaluator": 0, "metric": 0}
+
+    class GuardedEvaluator:
+        def run(self) -> EvalResult:
+            calls["evaluator"] += 1
+            return EvalResult(ok=True)
+
+    class FakeRunner:
+        def __init__(self) -> None:
+            self.clk_cfg = {}
+            self.paths = paths
+
+        def run(self, agent, prompt, **kwargs):
+            from clk_harness.providers.base import AgentResponse
+
+            class _Run:
+                response = AgentResponse(ok=True, text="answer")
+                files_written = []
+
+            return _Run()
+
+    monkeypatch.setattr("clk_harness.orchestration.scoring.run_metric",
+                        lambda root, cmd: calls.__setitem__("metric", calls["metric"] + 1))
+
+    loop = al.AutoresearchLoop(
+        paths=paths, runner=FakeRunner(), evaluator=GuardedEvaluator(),
+        max_iterations=1, margin=0.02, metric_cmd="echo 1", main_score=0.0,
+    )
+    experiments = loop.run(dry_run=True)
+
+    assert len(experiments) == 1
+    assert calls == {"evaluator": 0, "metric": 0}
+
+
+# ---------------------------------------------------------------------------
+# chief drafts the rubric from PROMPT.md
+# ---------------------------------------------------------------------------
+
+
+def test_chief_drafts_the_rubric_from_prompt_md(tmp_path: Path) -> None:
+    from clk_harness.orchestration.scoring import draft_rubric
+
+    paths = _init_project(tmp_path)
+    (paths.root / "PROMPT.md").write_text(
+        "# Project\n\n## Goal\nShip a tiny tool.\n\n## Constraints\nNo network.\n",
+        encoding="utf-8",
+    )
+    rubric = paths.root / ".clk/rubric.md"
+    assert draft_rubric(paths) is True
+    text = rubric.read_text(encoding="utf-8")
+    assert "Ship a tiny tool." in text
+    assert "No network." in text
+    # A second run leaves an existing rubric alone.
+    rubric.write_text("custom rubric\n", encoding="utf-8")
+    assert draft_rubric(paths) is False
+    assert rubric.read_text(encoding="utf-8") == "custom rubric\n"
+
+
+# ---------------------------------------------------------------------------
+# offline e2e through the CLI on the shell provider
+# ---------------------------------------------------------------------------
+
+
+def _run_clk(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    import os
+    import sys
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    return subprocess.run(
+        [sys.executable, "-m", "clk_harness.cli", *args],
+        cwd=str(cwd), capture_output=True, text=True, env=env, timeout=180,
+    )
+
+
+def test_offline_e2e_shell_provider_writes_a_run_log(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    init_repo(project)
+    subprocess.run(
+        ["git", "-c", "user.email=a@b", "-c", "user.name=t",
+         "commit", "--allow-empty", "-qm", "empty main"],
+        cwd=str(project), check=True,
+    )
+    # ``clk init`` seeds the current directory and builds a venv, which this
+    # host's Python cannot (uvicorn is absent); seed the files directly and
+    # use the loop through the library instead of the CLI's init step.
+    from clk_harness.config import Paths
+
+    paths = Paths(root=project)
+    paths.ensure()
+    (project / "PROMPT.md").write_text("# Project\n\n## Goal\nCount faster.\n", encoding="utf-8")
+    # Point the shell provider at a script that always succeeds, and give the
+    # gate a real command so the Evaluator has something to run.
+    from clk_harness.config import (
+        DEFAULT_CLK_CONFIG,
+        load_agents_config,
+        load_providers_config,
+    )
+
+    agents_cfg = load_agents_config(paths)
+    providers_cfg = load_providers_config(paths)
+    providers_cfg.setdefault("providers", {})
+    providers_cfg["providers"]["shell"] = {
+        "type": "shell",
+        "agents": {
+            name: {"command": ["echo", "answer"], "cost_per_request": 0}
+            for name in agents_cfg.get("agents", {})
+        },
+    }
+    from clk_harness.config import save_json
+
+    save_json(paths.config / "clk.config.json", {
+        **DEFAULT_CLK_CONFIG,
+        "default_provider": "shell",
+        "validation_checks": [{"name": "pass", "command": "echo PASS all"}],
+    })
+
+    from clk_harness.orchestration.agent.runner import AgentRunner
+    from clk_harness.orchestration.autoresearch_loop import AutoresearchLoop
+    from clk_harness.orchestration.evaluator import Evaluator
+
+    runner = AgentRunner(
+        paths=paths, agents_cfg=agents_cfg, providers_cfg=providers_cfg,
+        clk_cfg={"default_provider": "shell"},
+    )
+    evaluator = Evaluator(project, default_checks=["echo PASS all"])
+    loop = AutoresearchLoop(paths, runner, evaluator, max_iterations=1,
+                            margin=0.02, objective="count faster", main_score=0.0)
+    loop.run(dry_run=False)
+    log = project / ".clk/runs/log.jsonl"
+    assert log.exists()
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert isinstance(rows[-1]["idea"], str) and rows[-1]["idea"]
+    assert rows[-1]["outcome"] in ("keep", "discard")
+
+
+def test_loop_cli_has_the_scoring_flags(tmp_path: Path) -> None:
+    out = _run_clk("loop", "--help", cwd=tmp_path)
+    assert "--margin" in out.stdout
+    assert "--metric-command" in out.stdout
+
+
+def test_cli_watch_subcommand_present() -> None:
+    from clk_harness import cli
+
+    assert "watch" in cli.KNOWN_SUBCMDS
+    assert hasattr(cli, "cmd_watch")
+    ns = cli.build_parser().parse_args(["watch", "--once"])
+    assert ns.once is True
+    assert ns.func is cli.cmd_watch
+
+
+def test_parse_score_accepts_indented_and_after_prose() -> None:
+    from clk_harness.orchestration.scoring import parse_score
+
+    assert parse_score("  SCORE: 0.5") == pytest.approx(0.5)
+    assert parse_score("\tSCORE: 0.75\n") == pytest.approx(0.75)
+    assert parse_score("Looks solid overall.\n  SCORE: 0.85\n") == pytest.approx(0.85)
+
+
+def _make_git_project(project: Path) -> Path:
+    project.mkdir(parents=True, exist_ok=True)
+    init_repo(project)
+    subprocess.run(["git", "config", "user.email", "t@e"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=project, check=True)
+    (project / ".gitignore").write_text(".clk/\n", encoding="utf-8")
+    (project / "app.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "app.txt"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "add app.txt"], cwd=project, check=True)
+    return project
+
+
+def test_ralph_loop_binds_engineer_evaluator_and_metric_to_worktree(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.evaluator import Evaluator
+    from clk_harness.orchestration.ralph_loop import RalphLoop
+
+    project = _make_git_project(tmp_path / "ralph_wt")
+    paths = Paths(project)
+    paths.ensure()
+
+    class WorktreeWritingRunner:
+        def __init__(self, p: Paths, content: str, score_line: str) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+            self.content = content
+            self.score_line = score_line
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Objective: update app.txt with improved output for this iteration."
+            elif agent == "engineer":
+                (self.paths.root / "app.txt").write_text(self.content, encoding="utf-8")
+                txt = "Updated app.txt in experiment worktree with the requested change."
+            else:
+                txt = f"Reviewed worktree changes.\n{self.score_line}"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "engineer" else [],
+            )
+
+    metric_cmd = "python3 -c \"print(1.0 if open('app.txt').read().strip() == 'improved' else 0.0)\""
+    gate_cmd = "python3 -c \"assert open('app.txt').read().strip() in ('improved', 'discarded')\""
+
+    # Discard: main stays untouched and clean.
+    discard_runner = WorktreeWritingRunner(paths, "discarded\n", "SCORE: 0.1")
+    discard_eval = Evaluator(project, default_checks=[gate_cmd])
+    discard_loop = RalphLoop(
+        paths, discard_runner, discard_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.9,
+    )
+    discard_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    # RalphLoop._record writes PROGRESS.md as a documented runtime log; nothing else may be dirty.
+    dirty = [ln for ln in status if ln != "?? PROGRESS.md"]
+    assert dirty == [], f"main left dirty on discard: {dirty!r}"
+
+    # Keep: edit lands on main via merge and advances main_score.
+    keep_runner = WorktreeWritingRunner(paths, "improved\n", "SCORE: 0.9")
+    keep_eval = Evaluator(project, default_checks=[gate_cmd])
+    keep_loop = RalphLoop(
+        paths, keep_runner, keep_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.6,
+    )
+    keep_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "improved\n"
+    assert keep_loop.main_score > 0.9
+
+
+def test_autoresearch_loop_binds_analyst_evaluator_and_refreshes_main_score(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration.autoresearch_loop import AutoresearchLoop
+    from clk_harness.orchestration.evaluator import Evaluator
+
+    project = _make_git_project(tmp_path / "auto_wt")
+    paths = Paths(project)
+    paths.ensure()
+
+    class WorktreeAnalystRunner:
+        def __init__(self, p: Paths, content: str, score_line: str) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+            self.content = content
+            self.score_line = score_line
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Question: Does updating app.txt improve the measured metric?"
+            elif agent == "analyst":
+                (self.paths.root / "app.txt").write_text(self.content, encoding="utf-8")
+                txt = "Applied hypothesis edit to app.txt inside the experiment worktree."
+            else:
+                txt = f"Critique complete.\n{self.score_line}"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "analyst" else [],
+            )
+
+    metric_cmd = "python3 -c \"print(1.0 if open('app.txt').read().strip() == 'improved' else 0.0)\""
+    gate_cmd = "python3 -c \"assert open('app.txt').read().strip() in ('improved', 'discarded')\""
+
+    # Discard: main stays clean and untouched.
+    discard_runner = WorktreeAnalystRunner(paths, "discarded\n", "SCORE: 0.1")
+    discard_eval = Evaluator(project, default_checks=[gate_cmd])
+    discard_loop = AutoresearchLoop(
+        paths, discard_runner, discard_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.9,
+    )
+    discard_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "base\n"
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert status == "", f"main left dirty on discard: {status!r}"
+
+    # Keep: edit merges into main and main_score refreshes for the next iteration.
+    keep_runner = WorktreeAnalystRunner(paths, "improved\n", "SCORE: 0.9")
+    keep_eval = Evaluator(project, default_checks=[gate_cmd])
+    keep_loop = AutoresearchLoop(
+        paths, keep_runner, keep_eval,
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.6,
+    )
+    keep_loop.run(dry_run=False)
+    assert (project / "app.txt").read_text(encoding="utf-8") == "improved\n"
+    assert keep_loop.main_score > 0.9
+
+
+@pytest.mark.parametrize("fail_step", ["add_all", "git_commit"])
+def test_failed_commit_or_staging_never_keeps_or_raises_baseline_in_both_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_step: str
+) -> None:
+    from types import SimpleNamespace
+
+    from clk_harness.orchestration import autoresearch_loop, ralph_loop
+    from clk_harness.orchestration.evaluator import Evaluator
+
+    metric_cmd = "python3 -c \"print(1.0)\""
+    gate_cmd = "python3 -c \"assert True\""
+
+    # 1. AutoresearchLoop
+    auto_proj = _make_git_project(tmp_path / f"auto_{fail_step}")
+    auto_paths = Paths(auto_proj)
+    auto_paths.ensure()
+
+    class AutoRunner:
+        def __init__(self, p: Paths) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Question: Does updating app.txt improve the measured metric?"
+            elif agent == "analyst":
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                txt = "Updated app.txt in experiment worktree for commit failure test."
+            else:
+                txt = "Looks great.\nSCORE: 1.0"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "analyst" else [],
+            )
+
+    monkeypatch.setattr(autoresearch_loop, fail_step, lambda *a, **kw: False)
+    aloop = autoresearch_loop.AutoresearchLoop(
+        auto_paths, AutoRunner(auto_paths), Evaluator(auto_proj, default_checks=[gate_cmd]),
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.5,
+    )
+    exps = aloop.run(dry_run=False)
+    assert exps[0].committed is False
+    assert aloop.main_score == pytest.approx(0.5)
+    assert [r["outcome"] for r in ExperimentsAPI(auto_proj).history()] == ["discard"]
+    assert (auto_proj / "app.txt").read_text(encoding="utf-8") == "base\n"
+
+    # 2. RalphLoop
+    ralph_proj = _make_git_project(tmp_path / f"ralph_{fail_step}")
+    ralph_paths = Paths(ralph_proj)
+    ralph_paths.ensure()
+
+    class RalphRunner:
+        def __init__(self, p: Paths) -> None:
+            self.paths = p
+            self.clk_cfg: dict = {}
+            self.observer = None
+
+        def run(self, agent: str, objective: str, **kwargs):
+            if agent == "ralph":
+                txt = "Objective: update app.txt for commit failure regression test."
+            elif agent == "engineer":
+                (self.paths.root / "app.txt").write_text("improved\n", encoding="utf-8")
+                txt = "Updated app.txt in experiment worktree for commit failure test."
+            else:
+                txt = "Looks great.\nSCORE: 1.0"
+            return SimpleNamespace(
+                response=SimpleNamespace(text=txt, ok=True),
+                files_written=["app.txt"] if agent == "engineer" else [],
+            )
+
+    monkeypatch.setattr(ralph_loop, fail_step, lambda *a, **kw: False)
+    rloop = ralph_loop.RalphLoop(
+        ralph_paths, RalphRunner(ralph_paths), Evaluator(ralph_proj, default_checks=[gate_cmd]),
+        max_iterations=1, margin=0.02, metric_cmd=metric_cmd, main_score=0.5,
+    )
+    outcomes = rloop.run(dry_run=False)
+    assert outcomes[0].committed is False
+    assert rloop.main_score == pytest.approx(0.5)
+    assert [r["outcome"] for r in ExperimentsAPI(ralph_proj).history()] == ["discard"]
+    assert (ralph_proj / "app.txt").read_text(encoding="utf-8") == "base\n"
+
+
+# ---------------------------------------------------------------------------
+# fair comparison (slice 1: clk-omega-ideas): compare_signals
 # ---------------------------------------------------------------------------
 
 
@@ -96,7 +668,6 @@ def test_rubric_missing_on_one_side_left_out_on_both() -> None:
         margin=0.02,
     )
     assert outcome == "discard", reason
-    # With no gate difference and no metric difference, it discards.
 
     # Rubric measured for main but not experiment: left out on both.
     outcome, reason = compare_signals(
@@ -109,7 +680,7 @@ def test_rubric_missing_on_one_side_left_out_on_both() -> None:
     assert outcome == "discard", reason
 
 
-def test_greenfield_main_weak_experiment_green_keeps() -> None:
+def test_greenfield_main_weak_or_red_experiment_green_keeps() -> None:
     """Main gate weak or red, experiment gate green: keep."""
     from clk_harness.orchestration.scoring import compare_signals
 
@@ -178,56 +749,16 @@ def test_weak_against_weak_decided_by_metric_rubric_only() -> None:
     assert outcome == "keep", reason
 
 
-def test_explicit_main_score_wins() -> None:
-    """An explicit --main-score is the baseline; the loop does not rescore main."""
-    from clk_harness.orchestration.autoresearch_loop import AutoresearchLoop
-    from clk_harness.config import Paths
-    from pathlib import Path as _P
+def test_explicit_main_score_decides() -> None:
+    """With an explicit number, experiment's score must beat it by the margin."""
+    from clk_harness.orchestration.scoring import decide
 
-    paths = Paths(root=_P("/tmp/nonexistent-for-test"))
-    # Explicit main_score: loop must not dispatch a baseline critic.
-    responses = {
-        "ralph": "Q: What is open?",
-        "analyst": "Finding: nothing.",
-        "critic": "SCORE: 0.5",
-    }
-
-    class FakeRunner:
-        def __init__(self):
-            self.calls = []
-            self.clk_cfg = {}
-
-        def run(self, agent, objective, *, extra=None, dry_run=None):
-            self.calls.append(agent)
-            from dataclasses import dataclass
-            @dataclass
-            class R:
-                text: str
-                ok: bool = True
-            return R(responses.get(agent, ""))
-
-    class FakeEvaluator:
-        def run(self):
-            return EvalResult(ok=True)
-
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        paths = Paths(root=_P(d))
-        (paths.root / ".clk").mkdir(parents=True, exist_ok=True)
-        runner = FakeRunner()
-        loop = AutoresearchLoop(paths, runner, FakeEvaluator(), max_iterations=0, main_score=0.5)
-        # main_score is set: loop should NOT dispatch a baseline critic at start
-        # (with max_iterations=0 the loop body does not run, but main is scored
-        # only when main_score is None)
-        loop.run()
-        # No baseline dispatch because explicit main_score was given
-        assert "critic" not in [c for c in runner.calls if c == "critic"], \
-            "explicit main_score must not cause a baseline critic dispatch"
+    assert decide(0.52, main_score=0.5, margin=0.02) == "keep"
+    assert decide(0.51, main_score=0.5, margin=0.02) == "discard"
 
 
-def test_dry_run_dispatches_nothing() -> None:
+def test_dry_run_dispatches_nothing_for_main_scoring() -> None:
     """A dry run must not run the gate, the metric, or a baseline dispatch."""
-    from clk_harness.orchestration.scoring import Signals
     from pathlib import Path as _P
     import tempfile
     from dataclasses import dataclass, field

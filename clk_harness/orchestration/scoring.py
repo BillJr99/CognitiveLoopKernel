@@ -110,34 +110,6 @@ def score(
     return _clamp(total / weight_sum)
 
 
-def _score_main(gate_ok: Optional[bool], gate_weak: bool, metric: Optional[float], rubric: Optional[float]) -> float:
-    """Score main with all three signals (gate, metric, rubric).
-
-    Unlike the experiment score, main always has all three potentially available,
-    but any may be None/unmeasured.
-    """
-    total = WEIGHT_GATE  # gate always contributes its full weight when present
-    
-    if metric is not None:
-        total += WEIGHT_METRIC * _clamp(metric)
-    if rubric is not None:
-        total += WEIGHT_RUBRIC * _clamp(rubric)
-    
-    weight_sum = WEIGHT_GATE + WEIGHT_METRIC + WEIGHT_RUBRIC  # = 1.0
-    return _clamp(total / weight_sum)
-
-
-def _signals_from_result(gate_ok: Optional[bool], gate_weak: bool, 
-                         metric: Optional[float], rubric: Optional[float]) -> dict:
-    """Convert scoring inputs to a dict of signal presences."""
-    return {
-        'gate_ok': gate_ok,
-        'gate_weak': gate_weak,
-        'metric': metric,
-        'rubric': rubric,
-    }
-
-
 def decide(score: float, main_score: float, margin: float = MARGIN) -> str:
     """Return ``"keep"`` when ``score`` beats ``main_score`` by ``margin``."""
     return "keep" if float(score) - float(main_score) >= margin else "discard"
@@ -191,6 +163,50 @@ def compare_signals(
     if exp_total - main_total >= margin:
         return "keep", reason
     return "discard", reason
+
+
+def score_main(
+    runner: Any,
+    evaluator: Any,
+    role: str,
+    root: Path,
+    metric_cmd: Optional[str],
+    dry_run: bool = False,
+) -> Signals:
+    """Score main with the same signals as an experiment, at loop start.
+
+    The rubric comes from [role], the same agent role that scores each
+    experiment's rubric (critic in autoresearch, qa in ralph). One dispatch,
+    charged to the budget by the caller. A dry run measures nothing and
+    dispatches nothing.
+    """
+    if dry_run:
+        return Signals()
+    main_gate = evaluator.run()
+    main_metric = run_metric(root, metric_cmd) if metric_cmd and main_gate.ok else None
+    main_rubric = None
+    r1 = runner.run(
+        role,
+        "Score the current state of the project against the rubric.",
+        extra={"loop": "baseline", "baseline": True},
+        dry_run=False,
+    )
+    main_rubric = parse_score(r1.response.text or "")
+    if main_rubric is None:
+        # Ask once more, then the rubric is unmeasured.
+        r2 = runner.run(
+            role,
+            "Score the current state of the project against the rubric. Reply with SCORE: <0..1>.",
+            extra={"loop": "baseline", "baseline": True, "retry": True},
+            dry_run=False,
+        )
+        main_rubric = parse_score(r2.response.text or "")
+    return Signals(
+        gate_ok=bool(main_gate.ok),
+        gate_weak=bool(getattr(main_gate, "weak", False)),
+        metric=main_metric,
+        rubric=main_rubric,
+    )
 
 def parse_score(text: str) -> Optional[float]:
     """Read a critic's ``SCORE: <0..1>`` line, or ``None`` when absent."""
