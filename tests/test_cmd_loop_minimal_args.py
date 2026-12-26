@@ -29,3 +29,6 @@ def test_cmd_loop_minimal_namespace_has_no_missing_attrs(tmp_path: Path, monkeyp
         pytest.fail(f"cmd_loop needs args the caller does not pass: {exc}")
     except Exception:
         pass
+    # No --main-score and not a dry run: the loop scores main itself, so the
+    # baseline helper is gone and main_score stays None.
+    assert seen.get("main_score") is None
