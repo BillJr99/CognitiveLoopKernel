@@ -1140,6 +1140,7 @@ def _run_regression_loop(
     max_iterations: int = 1,
     main_score: float = None,
     exp_metrics: list = None,
+    model_ok: bool = True,
     monkeypatch: pytest.MonkeyPatch,
 ):
     from types import SimpleNamespace
@@ -1190,7 +1191,9 @@ def _run_regression_loop(
             else:
                 txt = "Reviewed.\nSCORE: 0.9"
             return SimpleNamespace(
-                response=SimpleNamespace(text=txt, ok=True),
+                response=SimpleNamespace(
+                    text=txt, ok=(model_ok if agent not in ("ralph", writer) else True)
+                ),
                 files_written=["app.txt"] if agent == writer else [],
             )
 
@@ -1374,3 +1377,50 @@ def test_main_without_ids_takes_the_kept_tests(
     assert [o.outcome for o in outcomes] == ["keep", "discard"]
     assert outcomes[0].regressions == "not checked"
     assert outcomes[1].regressions == ["a::b"]
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_kept_run_records_command_and_model_receipts(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration import receipts
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "receipts", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "keep"
+    rs = receipts.read(paths)
+    assert len(rs) == 2
+    cmd = [r for r in rs if r.kind == "command"]
+    mod = [r for r in rs if r.kind == "model"]
+    assert len(cmd) == 1 and len(mod) == 1
+    assert cmd[0].subject == mod[0].subject == "001"
+    assert cmd[0].sha == mod[0].sha
+    assert cmd[0].strength == "strong" and cmd[0].verdict == "pass"
+    assert mod[0].strength == "weak" and mod[0].verdict == "pass"
+    assert cmd[0].producer == mod[0].producer == (
+        "engineer" if loop_name == "ralph" else "analyst"
+    )
+    assert cmd[0].verifier == "command"
+    assert mod[0].verifier == ("qa" if loop_name == "ralph" else "critic")
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_failed_model_receipt_blocks_a_keep(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration import receipts
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "receiptfail", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], model_ok=False, monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "discard"
+    assert "receipt failed" in outcomes[0].reason
+    # the failed model receipt is on disk with verdict fail
+    assert any(r.verdict == "fail" for r in receipts.read(paths))

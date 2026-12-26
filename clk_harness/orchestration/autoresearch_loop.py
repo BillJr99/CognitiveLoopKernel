@@ -22,10 +22,11 @@ from typing import Any, Dict, List, Optional, Union
 from ..budget import Budget, BudgetError, load_budget
 from ..config import Paths
 from ..experiments import ExperimentsAPI
-from ..git_ops import add_all
+from ..git_ops import add_all, head_sha
 from ..git_ops import commit as git_commit
 from ..log import get_logger, log, log_exception
 from ..utils.activity_log import log_event
+from . import receipts as _receipts
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import EvalResult, Evaluator
@@ -337,6 +338,24 @@ class AutoresearchLoop:
         if not dry_run and outcome == "keep" and not committed:
             outcome = "discard"
             reason = "commit failed"
+
+        if not dry_run and outcome == "keep" and committed:
+            # A kept result records who verified it: the gate command (strong)
+            # and the critic (weak). A failed receipt blocks the keep.
+            sha = head_sha(commit_root)
+            if sha:
+                _receipts.record_keep(
+                    self.paths, n, sha,
+                    producer="analyst", verifier="critic",
+                    gate_ok=bool(eval_result is not None and eval_result.ok),
+                    model_ok=bool(getattr(getattr(critic, "response", None), "ok", False)),
+                )
+                failed = _receipts.failed(self.paths, sha)
+                if failed:
+                    outcome = "discard"
+                    reason = "receipt failed: " + ", ".join(
+                        sorted({r.verifier for r in failed})
+                    )
 
         if outcome == "discard":
             log_event(

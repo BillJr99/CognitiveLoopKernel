@@ -237,6 +237,12 @@ is set. Remove a test on purpose by listing it in `.clk/allowed-test-removals.js
 named in the run record. After a keep, main takes the kept run's tests, so the next round
 is compared against them.
 
+A kept result also leaves a receipt in `.clk/runs/receipts.jsonl`: who produced it, who
+verified it (the gate command, or the critic/qa agent), the kind and strength, the
+verdict and the time. A receipt where the producer equals the verifier does not count, a
+failed receipt blocks a keep, passes do not outvote, and a receipt for another commit
+does not count.
+
 ## Budgets
 
 Budget caps are on by default: dollars, iterations, hours and tokens. A hard stop halts the
@@ -374,10 +380,10 @@ overnight loop (the `notes.md` memory, the failure and wait rules,
 [gnhf](https://github.com/kunchenguid/gnhf), both MIT licensed, by Kun Chen.
 Their MIT notices are reproduced in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-Recording the result of each test in the gate, and comparing the experiment's
-tests with main's test by test, follows an idea from
-[omega](https://github.com/future-agi/omega) (Apache-2.0) by Future AGI. No code
-was copied.
+Recording the result of each test in the gate, comparing the experiment's
+tests with main's test by test, and keeping a receipt per verified result
+follows ideas from [omega](https://github.com/future-agi/omega) (Apache-2.0) by
+Future AGI. No code was copied.
 
 ## License
 

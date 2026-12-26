@@ -12,7 +12,7 @@ All signals are things the system already produces:
 * tests green   -> from the cycle's :class:`~clk_harness.orchestration.evaluator.EvalResult`
 * deliverables  -> real files exist under the project root
 * qa pass       -> a ``POST: qa`` blackboard entry whose body says PASS
-* ralph pass    -> ``.clk/state/experiments.jsonl`` has an entry (a refinement ran)
+* ralph pass    -> a receipt for the current HEAD (a kept, verified refinement)
 * no TODOs      -> changed files contain no TODO/FIXME/placeholder markers (opt-in)
 * charter       -> the chief's own machine-checkable success criteria
 
@@ -109,8 +109,33 @@ def has_qa_pass(paths: Paths) -> bool:
     return bool(_QA_PASS_RE.search(body)) and not _QA_FAIL_RE.search(body)
 
 
+def _head_sha(root: Path) -> Optional[str]:
+    """The current HEAD sha, or None when root is not a git repository."""
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(root), capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return (r.stdout or "").strip() or None
+
+
 def has_ralph_pass(paths: Paths) -> bool:
-    """True when at least one refinement iteration has been recorded."""
+    """True when a kept refinement left a receipt for the current HEAD.
+
+    A receipt ties the verification to one commit, so a receipt for another
+    sha does not count and no receipt means not done. Without a resolvable
+    HEAD (a bare folder or a unit test) there is no sha a receipt could name,
+    so the experiment log and the activity log remain the fallback.
+    """
+    sha = _head_sha(paths.root)
+    if sha:
+        from . import receipts
+
+        return receipts.has_verification(paths, sha)
     exp = paths.state / "experiments.jsonl"
     try:
         if exp.exists() and exp.stat().st_size > 0:

@@ -272,6 +272,18 @@ read only from the main tree, and used entries are named in the run record.
 After a keep, main takes the kept run's tests, so the next round is compared
 against them.
 
+### Receipts for kept results
+
+Every kept result leaves a receipt in `.clk/runs/receipts.jsonl` with the
+subject (experiment n), the commit sha, the producer agent, the verifier (the
+gate command, or the critic/qa agent), the kind (command or model), the
+strength (strong for a command that ran, weak for a model opinion), the
+verdict and the time. A receipt where the producer equals the verifier does not
+count, so the producer's own pass never verifies itself. A failed receipt
+blocks a keep, passes do not outvote, and a receipt for another sha does not
+count. The done-gate's ralph pass looks for a receipt for the current HEAD, so
+no receipt means not done.
+
 ## Robustness loops
 
 CLK leans into the loop: every dispatch is wrapped in self-correcting

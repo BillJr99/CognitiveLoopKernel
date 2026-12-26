@@ -31,6 +31,7 @@ from ..git_ops import add_all, has_changes, head_sha
 from ..git_ops import commit as git_commit
 from ..log import get_logger, log, log_exception
 from ..utils.activity_log import log_event
+from . import receipts as _receipts
 from . import response_quality as _response_quality
 from .agent import AgentRunner
 from .evaluator import Evaluator
@@ -545,6 +546,23 @@ class RalphLoop:
         if not dry_run and outcome == "keep" and not committed:
             outcome = "discard"
             reason = "commit failed"
+
+        if not dry_run and outcome == "keep" and committed:
+            # A kept result records who verified it: the gate command (strong)
+            # and the qa pass (weak). A failed receipt blocks the keep.
+            sha = head_sha(commit_root)
+            if sha:
+                _receipts.record_keep(
+                    self.paths, n, sha,
+                    producer="engineer", verifier="qa",
+                    gate_ok=bool(eval_result.ok), model_ok=bool(qa.response.ok),
+                )
+                failed = _receipts.failed(self.paths, sha)
+                if failed:
+                    outcome = "discard"
+                    reason = "receipt failed: " + ", ".join(
+                        sorted({r.verifier for r in failed})
+                    )
 
         self.experiments.log_run(
             n,
