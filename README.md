@@ -367,6 +367,10 @@ overnight loop (the `notes.md` memory, the failure and wait rules,
 [gnhf](https://github.com/kunchenguid/gnhf), both MIT licensed, by Kun Chen.
 Their MIT notices are reproduced in [THIRD_PARTY.md](THIRD_PARTY.md).
 
+Recording the result of each test in the gate follows an idea from
+[omega](https://github.com/future-agi/omega) (Apache-2.0) by Future AGI. No code
+was copied.
+
 ## License
 
-MIT.
+MIT. See [LICENSE](LICENSE).
