@@ -22,6 +22,13 @@ from ..utils.logging_utils import log_exception
 # A junit xml larger than this is project output, not a report to trust.
 JUNIT_MAX_BYTES = 20 * 1024 * 1024
 
+# A command with any of these is not one simple command: a pipeline, a
+# sequence, a redirect or a substitution. ``--junitxml`` is only appended to a
+# simple command, so it can never land on the wrong program (round 2 H1).
+_SHELL_METACHARS = ";&|><\n$`#"
+
+_SEVERITY = {"passed": 0, "skipped": 1, "failed": 2}
+
 
 @dataclass
 class CheckResult:
@@ -82,6 +89,11 @@ def _is_pytest(cmd: str) -> bool:
     return False
 
 
+def _is_simple_command(cmd: str) -> bool:
+    """Whether [cmd] is one simple command, with no shell metacharacters."""
+    return not any(c in cmd for c in _SHELL_METACHARS)
+
+
 def _junit_arg(cmd: str) -> Optional[str]:
     """The junit xml path already named in [cmd], or None."""
     try:
@@ -132,14 +144,27 @@ def _parse_junit(path: Optional[str]) -> Dict[str, str]:
         for child in case:
             tag = child.tag if isinstance(child.tag, str) else ""
             tag = tag.lower()
-            if tag == "skipped":
-                status = "skipped"
-                break
             if tag in ("failure", "error"):
                 status = "failed"
                 break
-        out[tid] = status
+            if tag == "skipped":
+                status = "skipped"
+        # failed beats skipped beats passed, and one id seen twice keeps the
+        # worst of its sightings (round 2 M1).
+        if tid not in out or _SEVERITY[status] > _SEVERITY[out[tid]]:
+            out[tid] = status
     return out
+
+
+def _written_this_run(path: str, before: Optional[tuple]) -> bool:
+    """Whether [path] changed during this run; an unchanged file is an old report."""
+    if before is None:
+        return True
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return False
+    return (st.st_mtime_ns, st.st_size) != before
 
 
 def derive_validation(root: Path) -> Tuple[List[str], bool]:
@@ -226,12 +251,27 @@ class Evaluator:
         for cmd in cmds:
             run_cmd = cmd
             tmp_junit: Optional[str] = None
-            junit = _junit_arg(cmd) if _is_pytest(cmd) else None
-            if _is_pytest(cmd) and junit is None:
-                fd, tmp_junit = tempfile.mkstemp(prefix="clk-junit-", suffix=".xml")
-                os.close(fd)
-                junit = tmp_junit
-                run_cmd = f"{cmd} --junitxml={shlex.quote(tmp_junit)}"
+            junit: Optional[str] = None
+            before: Optional[tuple] = None
+            pytest = _is_pytest(cmd)
+            simple = _is_simple_command(cmd)
+            if pytest and simple:
+                named = _junit_arg(cmd)
+                if named is not None:
+                    p = Path(named)
+                    if not p.is_absolute():
+                        p = Path(self.root) / p
+                    junit = str(p)
+                    try:
+                        st = p.stat()
+                        before = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        before = None
+                else:
+                    fd, tmp_junit = tempfile.mkstemp(prefix="clk-junit-", suffix=".xml")
+                    os.close(fd)
+                    junit = tmp_junit
+                    run_cmd = f"{cmd} --junitxml={shlex.quote(tmp_junit)}"
             try:
                 r = subprocess.run(
                     run_cmd,
@@ -243,10 +283,12 @@ class Evaluator:
                     env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
                 )
                 ok = r.returncode == 0
-                # A pytest run names each test; any other command is one id.
-                if _is_pytest(cmd):
-                    tests.update(_parse_junit(junit))
-                else:
+                # A simple pytest command names each test; a compound one runs
+                # unchanged and names nothing; any other command is one id.
+                if pytest and simple and junit is not None:
+                    if tmp_junit is not None or _written_this_run(junit, before):
+                        tests.update(_parse_junit(junit))
+                elif not pytest:
                     tests[f"command:{cmd}"] = "passed" if ok else "failed"
                 results.append(
                     CheckResult(
@@ -260,13 +302,13 @@ class Evaluator:
                     all_ok = False
             except subprocess.TimeoutExpired as exc:
                 log_exception("orchestration.evaluator.run.timeout", exc)
-                if not _is_pytest(cmd):
+                if not pytest:
                     tests[f"command:{cmd}"] = "failed"
                 results.append(CheckResult(command=cmd, ok=False, rc=-1, output=f"timeout: {exc}"))
                 all_ok = False
             except Exception as exc:
                 log_exception("orchestration.evaluator.run", exc)
-                if not _is_pytest(cmd):
+                if not pytest:
                     tests[f"command:{cmd}"] = "failed"
                 results.append(CheckResult(command=cmd, ok=False, rc=-1, output=str(exc)))
                 all_ok = False

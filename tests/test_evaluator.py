@@ -139,3 +139,40 @@ def test_regressions_name_failed_skipped_and_missing():
     before = EvalResult(ok=True, tests={"a::b": "passed", "a::c": "passed", "a::d": "passed", "a::e": "failed"})
     after = EvalResult(ok=False, tests={"a::b": "failed", "a::c": "skipped", "a::e": "failed"})
     assert regressions(before, after) == ["a::b", "a::c", "a::d"]
+
+
+def test_a_compound_command_is_run_unchanged(tmp_path):
+    root = project(tmp_path, """
+        def test_ok():
+            assert True
+    """)
+    (root / "test_a.py").write_text("# present\n", encoding="utf-8")
+    r = Evaluator(root, default_checks=[f"{PY} && ls test_a.py"]).run()
+    assert r.ok
+    assert r.tests == {}
+
+
+def test_a_stale_user_junit_is_not_a_pass(tmp_path):
+    root = project(tmp_path, """
+        def test_ok():
+            assert True
+    """)
+    stale = root / "stale.xml"
+    stale.write_text('<testsuite><testcase classname="a" name="b"/></testsuite>', encoding="utf-8")
+    r = Evaluator(root, default_checks=[f"{PY} missing_test_file.py --junitxml=stale.xml"]).run()
+    assert not r.ok
+    assert r.tests == {}
+    assert stale.is_file()
+
+
+def test_failed_beats_skipped_and_a_duplicate_id_keeps_the_worst(tmp_path):
+    p = tmp_path / "m.xml"
+    p.write_text(
+        '<testsuite>'
+        '<testcase classname="a" name="b"><skipped/><failure/></testcase>'
+        '<testcase classname="a" name="c"><skipped/></testcase>'
+        '<testcase classname="a" name="c"><failure/></testcase>'
+        '</testsuite>',
+        encoding="utf-8",
+    )
+    assert _parse_junit(str(p)) == {"a::b": "failed", "a::c": "failed"}
