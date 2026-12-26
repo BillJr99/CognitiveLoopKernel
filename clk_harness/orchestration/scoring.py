@@ -214,6 +214,21 @@ def _baseline_worktree(root: Path):
         return None
 
 
+def _remove_baseline(root: Path, wt: Optional[Path]) -> None:
+    """Remove a throwaway baseline worktree, ignoring a failure to do so."""
+    if wt is None:
+        return
+    import subprocess
+
+    try:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt)],
+            cwd=str(root), capture_output=True,
+        )
+    except Exception:
+        pass
+
+
 def _measure_main(
     runner: Any,
     evaluator: Any,
@@ -279,16 +294,37 @@ def score_main(
         with bind_worktree(runner, evaluator, wt):
             return _measure_main(runner, evaluator, role, wt, metric_cmd)
     finally:
-        if wt is not None:
-            import subprocess
+        _remove_baseline(root, wt)
 
-            try:
-                subprocess.run(
-                    ["git", "worktree", "remove", "--force", str(wt)],
-                    cwd=str(root), capture_output=True,
-                )
-            except Exception:
-                pass
+
+def measure_main_gate(evaluator: Any, root: Path) -> Signals:
+    """Measure main's gate alone, for the explicit ``--main-score`` mode.
+
+    No metric, no rubric and no model dispatch: the explicit number still
+    decides everything except the test-by-test rule, which needs main's test
+    ids. The gate runs in a throwaway worktree, as an experiment's does. A gate
+    that cannot be measured leaves the signals empty, so the record says
+    ``regressions: "not checked"`` and the loop goes on.
+    """
+    root = Path(root)
+    wt = _baseline_worktree(root)
+    try:
+        if wt is None:
+            gate = evaluator.run()
+        else:
+            with bind_worktree(None, evaluator, wt):
+                gate = evaluator.run()
+    except Exception as exc:
+        log_exception("orchestration.scoring.measure_main_gate", exc)
+        return Signals()
+    finally:
+        _remove_baseline(root, wt)
+    return Signals(
+        gate_ok=bool(getattr(gate, "ok", False)),
+        gate_weak=bool(getattr(gate, "weak", False)),
+        tests=dict(getattr(gate, "tests", {}) or {}),
+    )
+
 
 def _test_kind(tests: Dict[str, str]) -> Optional[str]:
     """The kind of ids in [tests], or None when there are none.

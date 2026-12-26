@@ -40,6 +40,7 @@ from .scoring import (
     bind_worktree,
     decide_run,
     load_allowed_removals,
+    measure_main_gate,
     metric_command,
     parse_score,
     run_metric,
@@ -156,9 +157,17 @@ class RalphLoop:
                 log_exception("orchestration.ralph_loop.score_main", exc)
                 self.main_signals = Signals()
             self._charge_budget(before)
+        elif not dry_run and not self.budget.exhausted():
+            # An explicit main_score decides by number alone, but the
+            # test-by-test rule still needs main's ids: measure the gate alone,
+            # with no metric, rubric or model dispatch (review H1).
+            try:
+                self.main_signals = measure_main_gate(self.evaluator, self.paths.root)
+            except Exception as exc:
+                log_exception("orchestration.ralph_loop.measure_main_gate", exc)
+                self.main_signals = Signals()
         else:
-            # An explicit main_score decides by number alone (H2); a dry run
-            # measures nothing.
+            # A dry run measures nothing.
             self.main_signals = Signals()
         for i in range(1, self.max_iterations + 1):
             reason = self.budget.exhausted()
@@ -192,13 +201,13 @@ class RalphLoop:
                     if decided == "keep":
                         api.keep(active.n, outcome.score, outcome.reason)
                         # main takes the kept experiment's signals, not only its
-                        # number; the number is for display only. An explicit
-                        # main_score stays the number it was and moves with it.
-                        if self.main_score is None:
-                            if outcome.signals is not None:
-                                self.main_signals = outcome.signals
-                                self.main_kept = True
-                        else:
+                        # number; the number is for display only. A kept run with
+                        # no ids (or another kind) leaves main's tests alone, so
+                        # they stay protected (review M1).
+                        if outcome.signals is not None and outcome.regressions != "not checked":
+                            self.main_signals = outcome.signals
+                        self.main_kept = True
+                        if self.main_score is not None:
                             self.main_score = max(self.main_score, outcome.score)
                         self.main_display = max(self.main_display or 0.0, outcome.score)
                     else:

@@ -1138,6 +1138,7 @@ def _run_regression_loop(
     allowed: list = None,
     worktree_allowed: list = None,
     max_iterations: int = 1,
+    main_score: float = None,
     monkeypatch: pytest.MonkeyPatch,
 ):
     from types import SimpleNamespace
@@ -1199,10 +1200,18 @@ def _run_regression_loop(
 
     main_signals = Signals(gate_ok=True, gate_weak=False, metric=0.5, rubric=0.5,
                            tests=dict(main_tests))
-    monkeypatch.setattr(module, "score_main", lambda *a, **k: main_signals)
+    if main_score is None:
+        monkeypatch.setattr(module, "score_main", lambda *a, **k: main_signals)
+    else:
+        def _no_baseline(*a, **k):
+            raise AssertionError("explicit main_score must not dispatch a baseline")
+
+        monkeypatch.setattr(module, "score_main", _no_baseline)
+        monkeypatch.setattr(module, "measure_main_gate", lambda *a, **k: main_signals)
     loop = cls(
         paths, Runner(), Evaluator(exp_results), max_iterations=max_iterations,
-        margin=0.02, metric_cmd="python3 -c \"print(open('metric.txt').read())\"",
+        margin=0.02, main_score=main_score,
+        metric_cmd="python3 -c \"print(open('metric.txt').read())\"",
     )
     outcomes = loop.run(dry_run=False)
     return project, paths, outcomes
@@ -1274,3 +1283,55 @@ def test_loop_main_tests_move_on_after_a_keep(
     ]
     assert rows[-1]["regressions"] == ["a::c"]
     assert rows[-1]["signals"]["tests"] == {"a::b": "passed"}
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_explicit_main_score_still_enforces_the_test_rule(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    exp = EvalResult(ok=True, tests={"a::b": "failed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "explicit", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[exp], main_score=0.1, monkeypatch=monkeypatch,
+    )
+    assert outcomes[0].outcome == "discard"
+    assert outcomes[0].regressions == ["a::b"]
+    assert "a::b" in outcomes[0].reason
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_explicit_main_score_tests_move_on_after_a_keep(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    round1 = EvalResult(ok=True, tests={"a::b": "passed", "a::c": "passed"}, weak=False)
+    round2 = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "explicit2", loop_name, main_tests={"a::b": "passed"},
+        exp_results=[round1, round2], max_iterations=2, main_score=0.1,
+        monkeypatch=monkeypatch,
+    )
+    assert [o.outcome for o in outcomes] == ["keep", "discard"]
+    assert outcomes[0].regressions == []
+    assert outcomes[1].regressions == ["a::c"]
+
+
+@pytest.mark.parametrize("loop_name", ["ralph", "autoresearch"])
+def test_a_kept_run_without_ids_leaves_main_tests_alone(
+    tmp_path: Path, monkeypatch, loop_name: str
+) -> None:
+    from clk_harness.orchestration.evaluator import EvalResult
+
+    round1 = EvalResult(ok=True, tests={}, weak=False)
+    round2 = EvalResult(ok=True, tests={"a::b": "passed"}, weak=False)
+    project, paths, outcomes = _run_regression_loop(
+        tmp_path / "noidskeep", loop_name,
+        main_tests={"a::b": "passed", "a::c": "passed"},
+        exp_results=[round1, round2], max_iterations=2, monkeypatch=monkeypatch,
+    )
+    assert [o.outcome for o in outcomes] == ["keep", "discard"]
+    assert outcomes[0].regressions == "not checked"
+    assert outcomes[1].regressions == ["a::c"]
